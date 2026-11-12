@@ -1,6 +1,7 @@
 """isaac_scene.py pure helpers (no Isaac import): camera config and the PD torque law of gear_sonic base_sim."""
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -141,6 +142,13 @@ def test_robot_look_follows_the_real_g1_finish():
     assert isc.robot_look("right_hand_index_1_link") == isc.robot_look("left_wrist_yaw_link") == "dex3_black"
     assert isc.robot_look("pelvis") == isc.robot_look("left_hip_pitch_link") == "g1_dark"
     assert isc.robot_look("right_elbow_link") == isc.robot_look("torso_link") == "g1_metal"
+
+
+def test_case_touch_links_are_urdf_links_ending_with_touch():
+    links = set(re.findall(r'<link name="([^"]+)"', isc.URDF.read_text())) if isc.URDF.exists() else None
+    assert isc.CASE_TOUCH[-len(isc.TOUCH):] == isc.TOUCH and len(isc.CASE_TOUCH) == 12 + len(isc.TOUCH)
+    if links is not None:
+        assert set(isc.CASE_TOUCH) <= links, set(isc.CASE_TOUCH) - links
 
 
 def test_head_camera_mount_matches_the_official_urdf():

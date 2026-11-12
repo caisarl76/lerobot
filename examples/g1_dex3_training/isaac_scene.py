@@ -68,6 +68,9 @@ COLLIDER = os.environ.get("URDF_COLLIDER", "convex_hull")
 BOTTLE_R, BOTTLE_H = 0.033, 0.155
 TOUCH = [f"{s}_{n}_link" for s in ("left", "right") for n in ("wrist_yaw", *(f"hand_{f}" for f in (
     "thumb_0", "thumb_1", "thumb_2", "index_0", "index_1", "middle_0", "middle_1")))]  # touch_force columns
+# table_force columns: each side's arm links up to the wrist, then TOUCH (wrist_yaw carries the merged palm, the fingers)
+CASE_TOUCH = [f"{s}_{n}_link" for s in ("left", "right") for n in (
+    "shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow", "wrist_roll", "wrist_pitch")] + TOUCH
 BOTTLE_PARTS = (  # (name, shape, radius, height, centre height above the base)
     ("body", "cylinder", BOTTLE_R, 0.110, 0.055),
     ("shoulder", "cone", BOTTLE_R, 0.050, 0.135),
@@ -296,7 +299,7 @@ class Scene:
                 prim_path="{ENV_REGEX_NS}/Table",
                 spawn=sim_utils.CuboidCfg(
                     size=CASE,
-                    rigid_props=sim_utils.RigidBodyPropertiesCfg(kinematic_enabled=True),
+                    rigid_props=sim_utils.RigidBodyPropertiesCfg(kinematic_enabled=True), activate_contact_sensors=True,
                     collision_props=sim_utils.CollisionPropertiesCfg(), physics_material=mats["CASE"],
                     visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.03, 0.03, 0.03), roughness=0.35),
                 ),
@@ -318,6 +321,9 @@ class Scene:
             )
             touch = ContactSensorCfg(  # the hands' push on the bottle (contact experiments)
                 prim_path="{ENV_REGEX_NS}/Bottle", filter_prim_paths_expr=[f"/World/envs/env_0/Robot/{n}" for n in TOUCH]
+            )
+            case_touch = ContactSensorCfg(  # the arms' and hands' push on the case
+                prim_path="{ENV_REGEX_NS}/Table", filter_prim_paths_expr=[f"/World/envs/env_0/Robot/{n}" for n in CASE_TOUCH]
             )
 
         self.sim = sim_utils.SimulationContext(sim_utils.SimulationCfg(dt=DT, render_interval=1, device=device))
@@ -391,6 +397,7 @@ class Scene:
         self.sim.reset()
         self.robot, self.table_obj = self.scene["robot"], self.scene["table"]
         self.bottle, self.feet, self.touch = self.scene["bottle"], self.scene["feet"], self.scene["touch"]
+        self.case_touch = self.scene["case_touch"]
         self._check_joints()
         self.body_ids, _ = self.robot.find_joints(BODY, preserve_order=True)
         self.hand_ids, _ = self.robot.find_joints(DEX3_MOTORS, preserve_order=True)
@@ -590,14 +597,18 @@ class Scene:
         return int((self.feet.data.net_forces_w[0].norm(dim=-1) > 1.0).sum())
 
     def table_clearance(self):
-        """Lowest wrist / palm-finger body origin above the table top (m) and 0 hits; nan/0 without a table.
-        ponytail: body origins, not collision geometry like the MuJoCo scene; add a hand contact sensor if the
-        clearance diagnostics are needed for Isaac runs."""
+        """Lowest wrist / palm-finger body origin above the table top (m) and the CASE_TOUCH links pushing on the case
+        (> 1 N); nan/0 without a table. ponytail: the clearance is body origins, not collision geometry like the MuJoCo
+        scene."""
         if self.table_gap is None:
             return np.nan, 0
         ids = self.wrist_ids + [i for pair in self.palm_ids for i in pair]
         z = self.robot.data.body_pos_w[0, ids, 2].cpu().numpy()
-        return float(z.min() - TABLE_TOP_Z), 0
+        return float(z.min() - TABLE_TOP_Z), int((self.table_force() > 1.0).sum())
+
+    def table_force(self) -> np.ndarray:
+        """N, per CASE_TOUCH link: its push on the case."""
+        return self.case_touch.data.force_matrix_w[0, 0].norm(dim=-1).cpu().numpy()
 
     def place_table(self) -> None:
         if self.table_gap is None:
@@ -670,6 +681,7 @@ class Scene:
                 "table_clear": clear, "table_hits": hits, "bottle_pos": bottle_pos, "bottle_quat": bottle_quat,
                 "cmd_q": self.cmd["q"][: len(BODY)].copy(),
                 "touch_force": self.touch.data.force_matrix_w[0, 0].norm(dim=-1).cpu().numpy(),  # N, per TOUCH link
+                "table_force": self.table_force(),  # N, per CASE_TOUCH link
                 "cmd_kp": self.cmd["kp"][: len(BODY)].copy(), "cmd_kd": self.cmd["kd"][: len(BODY)].copy(),  # the deploy's body setpoints (tracking vs the measured body_q)
             }  # fmt: skip
         row.update(extra)
