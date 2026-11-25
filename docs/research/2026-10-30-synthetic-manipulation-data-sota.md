@@ -378,6 +378,20 @@ four colliders, floor look, dome light, robot looks, foot contact sensor; reuses
 Same verdict on 15/20 (GR00T) and 16/20 (Pi0.5) placements; Arena still ranks Pi0.5 above GR00T he. Policy servers ran
 on h100_174 GPU 4; a trial takes 22-26 s of wall time on the workstation's RTX 3060 (startup ~1 min per session).
 
+**Full render (2026-11-25, user decision).** The composite pastes the rendered robot and bottle over one still photo
+of the real room, case included: when the head moves (the torso turned 16 deg and straightened 7 deg before the
+grasp in GR00T trial 0), the bottle slides over a fixed case, unlike the real view. So the evaluation moves to a fully
+rendered scene (case, floor, dome light; head camera at 30 fps); a 3D reconstruction of the real room waits for a
+team decision (cost). Same 20 placements and settings:
+
+| Policy   | Composite (still photo) | Full render       | Full-render failures            |
+| -------- | ----------------------- | ----------------- | ------------------------------- |
+| GR00T he | 9/20 (26-66%)           | **2/20** (3-30%)  | 17 knocked over, 1 grasp missed |
+| Pi0.5 he | 12/20 (39-78%)          | **8/20** (22-61%) | 12 knocked over                 |
+
+The plain render (uniform floor, a matte box for the case, no room) costs GR00T most, as the 5.1 render tests
+suggested; Pi0.5 keeps the higher rank. The scene's look is now the main gap to close before data generation.
+
 ### Risks
 
 - **Physics gap at contact:** friction, bottle mass distribution and arm stiffness against contact are still open
