@@ -345,6 +345,38 @@ environment `g1_sonic_replay`, policy `SonicReplayPolicy`), gate script `arena_s
 - Not ported yet: the deploy's token watchdog and startup ramp, the planner (walking), the head camera, foot contact
   sensing, the case and bottle (step 3).
 
+### Step 3 result: handover scene in Arena (2026-11-25, passed)
+
+Code: `arena_sonic/handover.py` (environment `g1_sonic_handover`: the measured flight case, the PET bottle with its
+four colliders, floor look, dome light, robot looks, foot contact sensor; reuses `isaac_scene.py`'s constants) and
+`arena_sonic/handover_trials.py` (trial runner, judged by `handover_success.Judge` as `sim_trials.py`).
+
+- **Lockstep, not real time.** With the head camera on, Arena runs one env at 0.71x real time, so the unchanged streamer
+  cannot drive it over ZMQ as it drove the C++ deploy. `handover_trials.py --mode policy` runs the streamer's episode
+  logic in sim time instead: `--start planner` take-over, 1.5 s rest, first chunk, 1 s blend in, replan every 0.4 s,
+  0.3 s cross-fade (the streamer's own `ChunkResampler`), 0.05 token slew limit, arm watchdog, 30 s limit, the finish
+  sequence; robot session s07's settings. The policy server (`sonic_policy_server.py`, unchanged) is called through
+  the streamer's `RemotePolicy`; inference costs no sim time and a fixed 0.19 s latency models it (5.1 runs: median
+  0.17-0.20 s). The policy sees the 28-D g1_debug state and the composited head frame, JPEG'd as the camera server does.
+- **Startup.** A cold start on the floor settles the robot deterministically at x +4.2 cm, y -0.7 cm, yaw 1.5 deg
+  (5.1 harness, band start + NVIDIA's planner: x +1.0, y -0.9, yaw 1.5); case and bottle are placed in the same pose
+  relative to the robot as in the 5.1 world (`REF_ROOT`). A band start with a constant planner token was worse
+  (6 cm, 9 deg), so the planner itself is still needed for walking (later).
+- **Isaac Sim 6.1 import differences** fixed on the way: link prims are nested along the kinematic chain under
+  `Robot/Geometry` (the head camera must sit under `.../torso_link`, otherwise it is a static prim 8 cm low inside
+  the head shell); link geometry is instanced (the robot looks are bound on each link's instance children); stage
+  edits after the physics start invalidate the physics view (looks are bound in a prestartup event).
+
+| Check                                                                                                  | 5.1 harness                                           | Arena                                                                                                                                     | Result    |
+| ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| Contact physics: real s03 commands replayed, bottle at 8 grid spots (each with its run's settled pose) | lifted at 6, knocked over at 2 (0.332, -0.07 / -0.09) | same 6 / same 2; lift heights within 0.2 cm                                                                                               | pass      |
+| Head frame at the standing pose, composite s03 background, same bottle spot                            | -                                                     | mean pixel difference 2.2 (bottle box only; 6.1 renders the glass differently, so the bottle is an opaque look fitted to the 5.1 colours) | pass      |
+| GR00T he (`groot_wbt50_he_full`), 20 seeded placements                                                 | 8/20 (95% CI 22-61%); left 6/9, right-centre 2/11     | **9/20**; left 6/9, right-centre 3/11; 11 knocked over                                                                                    | inside CI |
+| Pi0.5 he (`pi05_wbt50_he_full`, EMA), same placements                                                  | 14/20 (48-85%); left 8/9, right-centre 6/11           | **12/20**; left 7/9, right-centre 5/11; 6 knocked over, 2 dropped                                                                         | inside CI |
+
+Same verdict on 15/20 (GR00T) and 16/20 (Pi0.5) placements; Arena still ranks Pi0.5 above GR00T he. Policy servers ran
+on h100_174 GPU 4; a trial takes 22-26 s of wall time on the workstation's RTX 3060 (startup ~1 min per session).
+
 ### Risks
 
 - **Physics gap at contact:** friction, bottle mass distribution and arm stiffness against contact are still open

@@ -35,12 +35,14 @@ from isaaclab.managers import (
     SceneEntityCfg,
 )
 from isaaclab.managers.action_manager import ActionTerm, ActionTermCfg
+from isaaclab.sensors import CameraCfg
 from isaaclab.utils.configclass import configclass
 from isaaclab_arena.assets.register import register_asset, register_environment, register_policy
 from isaaclab_arena.embodiments.embodiment_base import EmbodimentBase
 from isaaclab_arena.environments.arena_environment_factory import ArenaEnvironmentCfg, ArenaEnvironmentFactory
 from isaaclab_arena.policy.policy_base import PolicyBase, PolicyCfg
 from isaaclab_arena.terms.events import reset_all_articulation_joints
+from isaaclab_arena.utils.cameras import ArenaCameraCfg
 from isaaclab_arena.utils.pose import Pose
 from sim_scene import HANDS  # noqa: E402  dataset Dex3 order
 from sonic_roundtrip_audit import BODY_NAMES, DEFAULT, KD, KP, Decoder  # noqa: E402  (PYTHONPATH=/code)
@@ -216,6 +218,47 @@ class G1SonicObservationsCfg:
     policy: PolicyCfg = PolicyCfg()
 
 
+HEAD_CAMERA = json.loads((Path(__file__).parent.parent / "cameras" / "d435i_head.json").read_text())
+HEAD_CAMERA_FPS = float(os.environ.get("HEAD_CAMERA_FPS", "30"))
+
+
+@configclass
+class G1SonicCameraCfg(ArenaCameraCfg):
+    """The D435i head camera as in isaac_scene.py (cameras/d435i_head.json: torso_link mount, nominal intrinsics)."""
+
+    head_cam: CameraCfg = CameraCfg(
+        # Isaac Sim 6.1's URDF importer nests the link prims under Robot/Geometry along the kinematic chain;
+        # Robot/<link> would be a new, static prim (the camera then sits 8 cm low, inside the head shell)
+        prim_path="{ENV_REGEX_NS}/Robot/Geometry/pelvis/waist_yaw_link/waist_roll_link/"
+        + HEAD_CAMERA["parent"]
+        + "/head_cam",
+        update_period=1.0 / HEAD_CAMERA_FPS,
+        height=HEAD_CAMERA["height"],
+        width=HEAD_CAMERA["width"],
+        data_types=["rgb"],
+        spawn=sim_utils.PinholeCameraCfg.from_intrinsic_matrix(
+            intrinsic_matrix=[
+                HEAD_CAMERA["fx"],
+                0.0,
+                HEAD_CAMERA["cx"],
+                0.0,
+                HEAD_CAMERA["fy"],
+                HEAD_CAMERA["cy"],
+                0,
+                0,
+                1,
+            ],
+            width=HEAD_CAMERA["width"],
+            height=HEAD_CAMERA["height"],
+        ),
+        offset=CameraCfg.OffsetCfg(
+            pos=tuple(HEAD_CAMERA["pos"]),
+            rot=tuple(HEAD_CAMERA["rot_wxyz"][1:] + HEAD_CAMERA["rot_wxyz"][:1]),  # Isaac Lab 3: xyzw
+            convention="world",
+        ),
+    )
+
+
 @configclass
 class G1SonicEventCfg:
     reset_all = EventTerm(func=reset_all_articulation_joints, mode="reset")
@@ -223,14 +266,15 @@ class G1SonicEventCfg:
 
 @register_asset
 class G1SonicEmbodiment(EmbodimentBase):
-    """G1 + Dex3 with the SONIC v1.1 decoder as its action term (sonic78 actions). No camera yet."""
+    """G1 + Dex3 with the SONIC v1.1 decoder as its action term (sonic78 actions) and the D435i head camera."""
 
     name = "g1_sonic"
 
     def __init__(self, enable_cameras: bool = False, initial_pose: Pose | None = None, **_):
         super().__init__(enable_cameras, initial_pose)
         self.scene_config = G1SonicSceneCfg()
-        self.camera_config = None
+        self.camera_config = G1SonicCameraCfg()
+        self.camera_config.set_use_tiled_camera(False)
         self.action_config = G1SonicActionCfg()
         self.observation_config = G1SonicObservationsCfg()
         self.event_config = G1SonicEventCfg()
@@ -242,6 +286,15 @@ class G1SonicReplayEnvironmentCfg(ArenaEnvironmentCfg):
     embodiment: str = "g1_sonic"
 
 
+def _control_50hz(env_cfg):
+    """50 Hz control (sim dt 1/200, decimation 4); render every ARENA_RENDER_INTERVAL physics steps (default 4)."""
+    from isaaclab_arena.environments.isaaclab_arena_manager_based_env_cfg import set_control_rate_50hz
+
+    env_cfg = set_control_rate_50hz(env_cfg)
+    env_cfg.sim.render_interval = int(os.environ.get("ARENA_RENDER_INTERVAL", "4"))
+    return env_cfg
+
+
 @register_environment
 class G1SonicReplayEnvironment(ArenaEnvironmentFactory[G1SonicReplayEnvironmentCfg]):
     """The g1_sonic robot on a ground plane, no task (token replays, the step-2 gate)."""
@@ -251,7 +304,6 @@ class G1SonicReplayEnvironment(ArenaEnvironmentFactory[G1SonicReplayEnvironmentC
 
     def build(self, cfg: G1SonicReplayEnvironmentCfg):
         from isaaclab_arena.environments.isaaclab_arena_environment import IsaacLabArenaEnvironment
-        from isaaclab_arena.environments.isaaclab_arena_manager_based_env_cfg import set_control_rate_50hz
         from isaaclab_arena.scene.scene import Scene
         from isaaclab_arena.tasks.no_task import NoTask
 
@@ -270,7 +322,7 @@ class G1SonicReplayEnvironment(ArenaEnvironmentFactory[G1SonicReplayEnvironmentC
             embodiment=embodiment,
             scene=scene,
             task=NoTask(),
-            env_cfg_callback=set_control_rate_50hz,
+            env_cfg_callback=_control_50hz,
         )
 
 
