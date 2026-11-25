@@ -228,7 +228,8 @@ class G1SonicCameraCfg(ArenaCameraCfg):
 
     head_cam: CameraCfg = CameraCfg(
         # Isaac Sim 6.1's URDF importer nests the link prims under Robot/Geometry along the kinematic chain;
-        # Robot/<link> would be a new, static prim (the camera then sits 8 cm low, inside the head shell)
+        # Robot/<link> would be a new prim under the static Robot Xform: 4.4 cm below the mount at the spawn pose (in
+        # front of the neck, the chest shell fills the lower half of the view) and never moving (7 cm, 7.6 deg off in a reach)
         prim_path="{ENV_REGEX_NS}/Robot/Geometry/pelvis/waist_yaw_link/waist_roll_link/"
         + HEAD_CAMERA["parent"]
         + "/head_cam",
