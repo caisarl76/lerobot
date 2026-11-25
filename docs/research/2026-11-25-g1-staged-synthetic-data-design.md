@@ -1,0 +1,142 @@
+# G1 staged synthetic-data generation: approach a table, then manipulate (design)
+
+Date: 2026-11-25. Status: design agreed with the user; milestone M1 starts next.
+Context: [synthetic-data SOTA report and Arena testbed](2026-10-30-synthetic-manipulation-data-sota.md) (steps 1-3:
+Arena 0.3.1, `g1_sonic` embodiment, handover scene). Code so far: `examples/g1_dex3_training/arena_sonic/`.
+
+## Goal and decisions
+
+Generate simulated training data for the Unitree G1 + Dex3, whose real controller is SONIC v1.1: ego-view RGB,
+whole-body joint state and the SONIC tokens actually executed (plus Dex3 targets), in the LeRobot `sonic78` layout.
+Reference: NVlabs GRAIL (arXiv 2606.05160).
+
+User decisions (2026-11-25):
+
+- Generate data from scene + motion generation (MimicGen family, option A), not from rollouts of trained policies;
+  focus on the generation method, not on policy validation.
+- MoMaGen is the backbone. The SONIC planner mode is only how the robot executes locomotion commands (as on the real
+  robot); it is not the data-generation method. Motion models (Kimodo-G1, ARDY-G1) are alternatives for the approach.
+- No manipulation while walking. Two stages:
+  1. **Stop pose**: choose where to stop, approach it, check that the task is feasible from there.
+  2. **Manipulation** at the stop pose (scene generator, IK solver).
+- Stage 1 executor first: SONIC planner mode (locomotion commands from a source point to the sampled stop pose).
+- Stage 2 hand motion: transform our real teleop demos (MimicGen style).
+- Scenes are fully rendered (a still-photo background is wrong once the head moves); 3D reconstruction of the room
+  waits for a team decision.
+
+Why GRAIL's data does not cover this: in its `pickup_table` set (2,991 motions; 300 measured) the robot starts 0.5-0.9 m
+from the table centre and the root moves only 0.21 m (median; > 0.3 m in 25 %) before the first contact; every table is
+the same 2.0 x 0.6 m slab, only its height varies (0.30-0.74 m). It also ships no SONIC tokens and no robot ego view.
+
+## Pipeline
+
+### Stage 1: stop pose, approach, feasibility
+
+1. **Scene**: a table (parametric: size, shape, height, material) and a target object on it; a source robot pose
+   (x, y, yaw) sampled in free floor space.
+2. **Stop-pose candidates** (MoMaGen): (x, y, yaw) on a band in front of the table edge near the object: edge distance,
+   lateral offset, yaw toward the object +- a spread; feet outside the table footprint.
+3. **Geometric feasibility, before simulating** (fast; MoMaGen's hard constraints for a humanoid):
+   - reach: upper-body IK with the SONIC standing posture fixed (pelvis ~0.787 m, torso pitch ~6 deg as measured in
+     Arena) reaches the pre-grasp and grasp hand poses with joint-limit margin;
+   - visibility: the object projects inside the calibrated head-camera image with a margin and is not occluded;
+   - collision: robot body vs table at the stance and along the reach;
+   - low tables: candidate planner `squat` heights (0.4-0.8 m) as part of the stance.
+4. **Approach in physics through SONIC planner mode**: closed loop on the root error: `movement_direction` = goal -
+   root, `facing_direction` toward the object, `walk`/`slowWalk` with reduced speed inside ~0.3 m, `idle` at the goal.
+5. **Feasibility at the reached pose**: stop error (position, yaw) within tolerance, then step 3 again with the real
+   posture. Pass = a feasible stop.
+6. **Record** (50 Hz): ego RGB, 29 body + 14 hand joint states, projected gravity, executed token, planner command
+   (mode, movement, facing, speed, height), as `gear_sonic/data/features_sonic_vla.py` does.
+
+### Stage 2: manipulation at the stop pose (no walking)
+
+1. **Scene generator**: tables and objects varied (Infinigen tables, object assets, object pose on the table);
+   start states drawn from Stage 1's reached poses.
+2. **Hand motion from real teleop demos** (MimicGen): segment source episodes (free-space reach, contact-rich
+   grasp/lift); free-space part by IK interpolation to the transformed pre-grasp; contact part replays the source hand
+   trajectory transformed by (new object pose) x (source object pose)^-1.
+3. **IK -> SONIC**: upper-body IK (arms, waist; legs at the standing pose) -> 29-D joint targets -> SONIC encoder (g1
+   mode) -> token -> decoder; Dex3 from the source episode's hand joints, time-aligned.
+4. **Filter** with the judge (lift, hold, no knock-over); keep successes only.
+
+## Execution layer: SONIC planner mode in Arena
+
+The `g1_sonic` action term today takes tokens. Planner mode adds, as in `g1_deploy_onnx_ref` (verified in
+`gear_sonic_deploy/src/g1/g1_deploy_onnx_ref/src/g1_deploy_onnx_ref.cpp` and `docs/source/references/planner_onnx.md`):
+
+- `planner/target_vel/V2/planner_sonic.onnx` (27 modes; inputs `context_mujoco_qpos [1,4,36]`, `target_vel`, `mode`,
+  `movement_direction`, `facing_direction`, `height`, plus advanced inputs; output `mujoco_qpos [1,N,36]` at 30 Hz,
+  `num_pred_frames` valid), run at 10 Hz;
+- context: 4 frames sampled at 30 Hz from the current _planner motion_ (not the robot state), starting 2 control frames
+  ahead; initialization: idle from the standing pose;
+- replan on mode / facing / height change; in non-static modes also on speed or direction change and on a 1 s timer
+  when moving;
+- output resampled 30 -> 50 Hz (linear, slerp for quaternions; velocities by finite difference) and cross-faded over 8
+  frames into the playing motion;
+- encoder g1 mode (`observation_config.yaml`): `encoder_mode_4`, `motion_joint_positions_10frame_step5`,
+  `motion_joint_velocities_10frame_step5`, `motion_anchor_orientation_heading_10frame_step5` = 6-D (first two columns)
+  of conj(robot heading) x (delta_heading x reference root quaternion), delta_heading aligning the reference's initial
+  heading to the robot's (`ComputeApplyDeltaHeading`). Our offline encoder inputs hold that orientation at identity,
+  which is only right for standing in place.
+
+## Milestones and gates
+
+| #   | Milestone                                                                                                | Gate                                                                                                                                                                                                                              |
+| --- | -------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| M1  | Planner mode in `g1_sonic` (planner ONNX, context, replan, resample, blend, encoder with anchor heading) | Same command script (walk 1.5 m, turn 90 deg, stop) in NVIDIA's MuJoCo sim2sim with the C++ deploy and in Arena: tokens and root path agree (root path within a few cm; token error vs C++ run-to-run spread, as the step-2 gate) |
+| M2  | Feasibility checker (IK reach, camera visibility, collision) + stop-pose sampler                         | Labels agree with physics: candidates it accepts are graspable in M4 replays above a set rate                                                                                                                                     |
+| M3  | Stage 1 generator: tables (parametric), source/goal sampling, closed-loop approach, re-check, recording  | Stop error distribution; feasible-stop yield; ego videos look right; LeRobot export loads in GR00T                                                                                                                                |
+| M4  | Stage 2 generator: demo segmentation, transform, IK, encoder, judge                                      | Generated grasp success rate; replays of the source demo itself succeed                                                                                                                                                           |
+| M5  | Visual domain randomization (HDRI light, floor/table materials, camera extrinsics jitter, per frame)     | Image statistics vs real head frames; later co-training with real data                                                                                                                                                            |
+
+## Tools and assets to reuse
+
+- IK: Arena's G1 Pink IK (`isaaclab_arena_g1`, used by `g1_wbc_pink`); Arena's cuRobo reachability gate
+  (`isaaclab_arena_curobo/ik_reachability_validator.py`, Franka/DROID only, needs a G1 config) for collision-aware
+  checks.
+- Encoder/decoder: `sonic_targets.SonicEncoder`, `sonic_roundtrip_audit.Decoder`; `arena_sonic/g1_sonic.py`.
+- Tables: Infinigen table/desk factories (BSD-3; dining table width 0.91-1.16 m, length 1.4-2.8 m, height 0.65-0.85 m;
+  Isaac Sim 6.1 Infinigen tutorial); MolmoSpaces assets (Apache-2.0 code, per-asset licences, `commercial_safe` filter).
+- Source demos: real G1 Dex3 handover/pick episodes (`G1_WBT_GR00T`), earlier GRAIL work (`~/work/GRAIL`, teacher
+  labels and ego renders under `<data root>/grail`).
+- Export: write LeRobot frames directly in the generator (GR00T `unitree_g1_sonic` keys).
+
+## Survey (2026-11-25, four parallel searches; claims spot-checked where marked)
+
+Approach / stop-pose generation:
+
+- MoMaGen (ICLR 2026, https://arxiv.org/abs/2510.18316, https://github.com/ChengshuLi/MoMaGen, MIT): one source demo ->
+  1-2k demos; base pose sampled in a ring around the target with hard constraints (IK reach, head-camera visibility,
+  collision), cuRobo planning, retract before moving, contact segments replayed in the object frame; 63 % generation
+  success at D0; OmniGibson, Galaxea R1.
+- Isaac Lab locomanipulation SDG (Isaac Lab 2.3): occupancy-map path planner + path follower + locomotion policy, pick
+  -> navigate -> place; the structural match for planner-mode execution.
+- Kimodo-G1 (NVIDIA, https://github.com/nv-tlabs/kimodo, model `nvidia/Kimodo-G1-RP-v1` checked on the Hub): text +
+  root waypoints + full-body keyframes -> G1 kinematic motion; code Apache-2.0, model NVIDIA Open Model licence.
+- ARDY (NVIDIA, local clone `~/work/ardy`, Apache-2.0; `nvidia/ARDY-G1-RP-25FPS-*`): autoregressive diffusion, G1 25 fps,
+  text + root paths/waypoints + keyframes + end-effector constraints, real time; text encoder needs gated Llama-3-8B.
+- VLK (https://arxiv.org/abs/2606.30645, code not released): samples walk-to / pick / place spots from 3DGS scene
+  geometry, diffusion motion, tracker, ego rendering; 48k trajectories; closest recipe.
+- N2M (https://arxiv.org/abs/2509.18671), MoMa-Kitchen: learn or label stop poses from grasp outcomes (later step).
+- DemoHLM (https://github.com/BeingBeyond/DemoHLM, MIT): one teleop demo -> thousands; locomotion stage then
+  pre-manipulation on a G1.
+
+Scenes and sim-to-real:
+
+- Infinigen tables (BSD-3), MolmoSpaces (Apache-2.0), NVIDIA SimReady (CC-BY-4.0), TRELLIS.2 (MIT). Hunyuan3D-2.1's
+  licence excludes South Korea, the EU and the UK (reported by the survey; GRAIL's asset generator uses it).
+- VIRAL (G1, https://arxiv.org/abs/2511.15200): without domain randomization 0.649 of full performance; HDRI dome
+  light, floor textures, robot materials, table size, camera extrinsics +-2-5 cm, colour jitter.
+- Jin et al. 2026 (https://arxiv.org/html/2603.22876v2, > 10k real trials): real success no randomization 7.2 %,
+  table height 26.6 %, all factors 37.8 %; per-frame beats per-episode for camera pose.
+- Sim-and-real co-training (https://arxiv.org/abs/2503.24361): +38 %.
+
+SONIC as data infrastructure (GR00T-WholeBodyControl `origin/main`, 2026-11-02):
+
+- Paper arXiv 2511.07820. Encoders g1 / teleop (3-point) / smpl; FSQ 64-D token.
+- Data collection logs `action.motion_token` = the token fed to the decoder, plus planner commands
+  (`features_sonic_vla.py`, checked); GR00T N1.7 `unitree_g1_sonic` uses token + hand joints, 40-step chunks.
+- Planner modes 27 (idle, slowWalk, walk, run, squat 0.4-0.8 m, kneel, crouch, ...; checked in `planner_onnx.md`);
+  upper body can be overridden in planner mode (17 DoF) or driven by the teleop encoder (VR_3PT).
+- GRAIL's public code has no token logging or student distillation; its HF dataset has no tokens or ego view.
