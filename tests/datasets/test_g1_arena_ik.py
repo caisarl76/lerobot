@@ -67,10 +67,10 @@ class PoseFrameTests(unittest.TestCase):
         pos = pelvis_pos + 0.4 * np.array([np.cos(yaw), np.sin(yaw), 0])
         qz = np.radians(50) / 2
         quat_xyzw = np.array([0, 0, np.sin(qz), np.cos(qz)])  # yaw 50 in the env frame
-        T = env_pose_to_pelvis(pos, quat_xyzw, pelvis_pos, pelvis_q)
-        np.testing.assert_allclose(T[:3, 3], [0.4, 0, 0], atol=1e-9)
+        tf = env_pose_to_pelvis(pos, quat_xyzw, pelvis_pos, pelvis_q)
+        np.testing.assert_allclose(tf[:3, 3], [0.4, 0, 0], atol=1e-9)
         c, s = np.cos(np.radians(20)), np.sin(np.radians(20))
-        np.testing.assert_allclose(T[:3, :3], [[c, -s, 0], [s, c, 0], [0, 0, 1]], atol=1e-9)
+        np.testing.assert_allclose(tf[:3, :3], [[c, -s, 0], [s, c, 0], [0, 0, 1]], atol=1e-9)
 
 
 if __name__ == "__main__":

@@ -24,7 +24,7 @@ POSTURE_JOINTS = tuple(f"{s}_shoulder_{a}_joint" for s in SIDES for a in ("pitch
 )
 
 
-def _quat_xyzw_to_R(q):
+def _quat_xyzw_to_rot(q):
     x, y, z, w = np.asarray(q, dtype=np.float64) / np.linalg.norm(q)
     return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
                      [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
@@ -34,11 +34,11 @@ def _quat_xyzw_to_R(q):
 def env_pose_to_pelvis(pos, quat_xyzw, pelvis_pos, pelvis_quat_wxyz) -> np.ndarray:
     """An env-origin-relative pose (AutoData: position + quaternion xyzw) as a 4x4 transform in the pelvis frame."""
     w, x, y, z = pelvis_quat_wxyz
-    Rp = _quat_xyzw_to_R([x, y, z, w])
-    T = np.eye(4)
-    T[:3, :3] = Rp.T @ _quat_xyzw_to_R(quat_xyzw)
-    T[:3, 3] = Rp.T @ (np.asarray(pos, dtype=np.float64) - np.asarray(pelvis_pos, dtype=np.float64))
-    return T
+    rp = _quat_xyzw_to_rot([x, y, z, w])
+    tf = np.eye(4)
+    tf[:3, :3] = rp.T @ _quat_xyzw_to_rot(quat_xyzw)
+    tf[:3, 3] = rp.T @ (np.asarray(pos, dtype=np.float64) - np.asarray(pelvis_pos, dtype=np.float64))
+    return tf
 
 
 class G1IK:
@@ -82,11 +82,11 @@ class G1IK:
             out[f"{s}_palm"] = np.mean([self.data.oMf[f].translation for f in self._palm[s]], axis=0)
         return out
 
-    def _errors(self, T, targets):
+    def _errors(self, tf, targets):
         pos = rot = 0.0
         for s, tgt in targets.items():
-            pos = max(pos, float(np.linalg.norm(T[s][:3, 3] - tgt[:3, 3])))
-            r = T[s][:3, :3].T @ tgt[:3, :3]
+            pos = max(pos, float(np.linalg.norm(tf[s][:3, 3] - tgt[:3, 3])))
+            r = tf[s][:3, :3].T @ tgt[:3, :3]
             rot = max(rot, float(np.arccos(np.clip((np.trace(r) - 1) / 2, -1, 1))))
         return pos, rot
 
@@ -108,15 +108,15 @@ class G1IK:
         tasks.append(posture)
         info = {"iters": 0}
         for it in range(1, max_iters + 1):
-            T = self.fk(self._full(config.q, q_init_motor29))
-            info["pos_err"], info["rot_err"] = self._errors(T, targets)
+            tf = self.fk(self._full(config.q, q_init_motor29))
+            info["pos_err"], info["rot_err"] = self._errors(tf, targets)
             info["iters"] = it - 1
             if info["pos_err"] <= pos_tol and info["rot_err"] <= rot_tol_rad:
                 return self._full(config.q, q_init_motor29), info
             v = pink.solve_ik(config, tasks, dt=0.1, solver="daqp", safety_break=False)
             config.integrate_inplace(v, 0.1)
-        T = self.fk(self._full(config.q, q_init_motor29))
-        info["pos_err"], info["rot_err"] = self._errors(T, targets)
+        tf = self.fk(self._full(config.q, q_init_motor29))
+        info["pos_err"], info["rot_err"] = self._errors(tf, targets)
         info["iters"] = max_iters
         ok = info["pos_err"] <= pos_tol and info["rot_err"] <= rot_tol_rad
         return (self._full(config.q, q_init_motor29) if ok else None), info
