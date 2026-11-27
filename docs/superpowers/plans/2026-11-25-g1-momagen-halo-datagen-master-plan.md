@@ -8,15 +8,18 @@
 Dex3 targets) for "approach a table, stop at a feasible pose, then manipulate", by porting MoMaGen to the G1 and adding
 HALO-style approach-motion generation (Kimodo / ARDY) executed through SONIC.
 
-**Architecture:** MoMaGen's robot-independent core (task spec, source-demo parsing, subtask selection, object-frame
-transforms, base-pose sampling with hard constraints) drives a G1 + Dex3 robot layer in Isaac Lab-Arena (`g1_sonic`,
-SONIC v1.1 in the loop). Per task phase: Stage 1 samples a stance, generates the approach (Kimodo/ARDY kinematic motion
-or SONIC planner commands), executes it through SONIC in physics and re-checks feasibility at the reached pose; Stage 2
-plans the arm to the transformed pre-grasp, replays the source demo's hand trajectory in the object frame through
-IK -> SONIC encoder, replays Dex3 joints, checks the hold, retracts. Successes are written as LeRobot episodes.
+**Architecture:** Everything runs in Isaac Lab-Arena (`g1_sonic`, SONIC v1.1 in the loop). The manipulation generator
+is NVIDIA AutoData (DexMimicGen, which ships a G1 two-arm pick-and-place example) with a SONIC embodiment adapter
+(end-effector poses -> IK -> joint targets -> SONIC encoder -> token). MoMaGen is used as an algorithm, not as a
+platform: its base-pose sampling with hard constraints (reach, visibility, collision) is ported as the stance sampler.
+Per task phase: Stage 1 samples a stance, generates the approach (Kimodo/ARDY kinematic motion or SONIC planner
+commands), executes it through SONIC in physics and re-checks feasibility at the reached pose; Stage 2 lets AutoData
+transform the source subtask into the new object frame, executes it through the adapter, replays Dex3 joints, grasps
+by physical contact (no weld), checks the hold, retracts. Successes are written as LeRobot episodes.
 
-**Tech Stack:** Isaac Lab-Arena 0.3.1 (Isaac Sim 6.1, Isaac Lab 3.0), SONIC v1.1 ONNX (encoder, decoder, planner),
-MoMaGen core (`momagen/`, MIT + NVIDIA non-commercial licence), cuRobo or Pink IK, Kimodo-G1 / ARDY-G1 (NVIDIA Open Model
+**Tech Stack:** Isaac Lab-Arena 0.3.1 (Isaac Sim 6.1, Isaac Lab 3.0), AutoData v0.1.0 (MimicGen / DexMimicGen /
+SkillGen; https://isaac-sim.github.io/AutoData/main/index.html), SONIC v1.1 ONNX (encoder, decoder, planner), MoMaGen
+base-pose sampling (`momagen/`, MIT + NVIDIA non-commercial licence, ported), cuRobo or Pink IK, Kimodo-G1 / ARDY-G1 (NVIDIA Open Model
 licence; Llama-3-8B text encoder, gated), HALO datagen pieces (Apple sample-code licence), LeRobot datasets.
 
 **Spec:** [docs/research/2026-11-25-g1-staged-synthetic-data-design.md](../../research/2026-11-25-g1-staged-synthetic-data-design.md)
@@ -35,6 +38,13 @@ licence; Llama-3-8B text encoder, gated), HALO datagen pieces (Apple sample-code
 - Isaac rendering needs RTX GPUs (workstation RTX 3060 x2 now, RTX 5080 in December); H100s only for model inference
   (Kimodo text encoder) and training. On shared H100 hosts run everything in containers.
 - Public repo: no personal paths, hosts or credentials in committed files.
+- Grasps are physical (finger-object contact and friction). No "assisted" grasp (MoMaGen's FixedJoint weld) and no
+  attachment helper in generation or in the success check.
+- AutoData needs an RTX GPU with RT cores and >= 16 GB VRAM: RTX 5080 (16 GB) meets it, the RTX 3060 (12 GB) does not.
+  Until December, AutoData runs on the 3060 are best-effort (one env, small scenes); a run that fails for memory waits
+  for the 5080.
+- BEHAVIOR-1K assets are not used: their EULA allows non-commercial academic research only and use only inside
+  OmniGibson (encrypted, no extraction).
 
 ## Corrections and additions to the stated context
 
@@ -65,9 +75,16 @@ licence; Llama-3-8B text encoder, gated), HALO datagen pieces (Apple sample-code
    analysis for placement. In Arena we need tables/rooms, objects, an occupancy map for path planning, and object
    poses for the transforms.
 
-## Decision D1 (needed before task-level plans): platform
+## Decision D1: platform — decided A (user, 2026-11-26)
 
-|            | A. Port MoMaGen's core to Arena (recommended)                                                                                    | B. Add the G1 to OmniGibson                                                                                        |
+Reasons (research of 2026-11-25/26): all five MoMaGen source demos use `"grasping_mode": "assisted"` (object welded to
+the hand when two fingers touch), so its generation success does not mean a physical grasp; OmniGibson has no G1, no
+humanoid and no dexterous mobile robot; MoMaGen's branch pins Isaac Sim 4.5 / OmniGibson 3.7.1 and breaks on
+OmniGibson main; BEHAVIOR assets cannot leave OmniGibson. RoboLab is an evaluation benchmark, not a generator; the
+generator on the Isaac side is AutoData. Kept from MoMaGen: the algorithm (stance sampling, retract before moving,
+object-frame replay).
+
+|            | A. Port MoMaGen's core to Arena (chosen)                                                                                         | B. Add the G1 to OmniGibson                                                                                        |
 | ---------- | -------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
 | Controller | SONIC in the loop, validated against the C++ deploy                                                                              | No SONIC; G1 base would be a virtual holonomic joint, arms position-controlled: data the real robot cannot execute |
 | Work       | Re-implement the env interface + primitives (reach/visibility check, MP, replay) on Arena; reuse ~1,500 lines of robot-free core | New OmniGibson robot class, controllers, cuRobo config; still need SONIC execution afterwards                      |
@@ -80,8 +97,10 @@ licence; Llama-3-8B text encoder, gated), HALO datagen pieces (Apple sample-code
   `holding(side, obj) -> bool`, `reset_standing(root_xy_yaw)`.
 - `JointTargetExecutor` (WS1): `play(q29[T,29] @50Hz, hands14[T,14], anchor_heading) -> Rollout`; logs executed tokens.
 - `G1IK` (WS1): `solve(targets: {side: pose}, q_init, fixed="legs") -> q29 | None`, `collision_free(q, scene) -> bool`.
-- `SourceDemo` (WS2): hdf5 + annotation json in MoMaGen's format (phases, subtasks, `object_ref`, `attached_obj`,
-  `MP_end_step`, `subtask_term_step`) with G1 eef poses, object poses, Dex3 joints, joint state.
+- `SonicEmbodimentAdapter` (WS3): AutoData's action for the G1 (two absolute palm poses + 14 Dex3 joints) ->
+  `G1IK.solve` -> `JointTargetExecutor`; reports IK failure and palm tracking error per step.
+- `SourceDemo` (WS2): AutoData's annotated dataset format (subtask boundaries, object references) with G1 palm poses,
+  object poses, Dex3 joints, joint state; plus the stance at record time (for WS4).
 - `StanceSampler` (WS4): `sample(scene, target_obj, eef_targets) -> [Stance(x, y, yaw, squat_height)]` with reach,
   visibility and collision verdicts.
 - `ApproachGenerator` (WS5): `generate(start: Stance, goal: Stance, scene) -> KinematicClip(q36[T] @fps)`;
@@ -90,10 +109,12 @@ licence; Llama-3-8B text encoder, gated), HALO datagen pieces (Apple sample-code
 
 ## Workstreams
 
-- [ ] **WS0. Platform decision and MoMaGen core extraction.** After D1: vendor MoMaGen's robot-free modules
-      (`configs/task_spec.py`, `datagen/selection_strategy.py`, `utils/pose_utils.py`, `datagen/datagen_info.py`,
-      source-demo parsing) behind an Arena env interface; strip OmniGibson imports. Gate: MoMaGen's own unit-level checks of
-      subtask selection and object-frame transforms pass on a synthetic demo.
+- [ ] **WS0. AutoData in our Arena container.** Install AutoData v0.1.0 against our Arena checkout (release/0.3.1,
+      `c7edf3a9d5`, the commit AutoData pins; verify) in the `isaaclab_arena` image. Run its G1 DexMimicGen
+      pick-and-place example unchanged (its own robot and actions), then note which parts our robot layer must replace
+      (action space, embodiment, success term). Subtask selection and object-frame transforms come from AutoData, so
+      MoMaGen's matching modules are not vendored. Gate: the example generates >= 10 successful demos (on the 3060 if
+      memory allows, else on the 5080) and they replay.
 
 - [ ] **WS1. G1 + Dex3 robot layer in Arena.**
   1. Joint-target executor: SONIC encoder (g1 mode: future joint pos/vel 10x5, `motion_anchor_orientation_heading`
@@ -105,25 +126,37 @@ licence; Llama-3-8B text encoder, gated), HALO datagen pieces (Apple sample-code
   3. Upper-body IK with legs fixed at the standing pose (Pink from `isaaclab_arena_g1`, or a cuRobo G1 config with
      collision spheres for collision-aware planning). Gate: IK solutions executed through SONIC land the palm within
      3 cm of the target over a grid of table-top targets.
+  4. Dex3 physical grasp quality (no weld). Contact settings for fingers and objects (friction, contact/rest offsets,
+     solver iterations, object mass and inertia) and the Dex3 gains (kp 1.5 / kd 0.1 as on the real hand) are set
+     once and kept. Test: the source grasp of each object (bottle first) replayed by joint targets, then lift 10 cm,
+     hold 2 s, and a +-10 cm/s shake of the palm. Gate: hold in >= 9/10 replays, object slip <= 1 cm during the hold,
+     no interpenetration or jitter (finger-object penetration <= 2 mm). Grasps that only hold with unreal friction
+     (> 1.5) do not pass.
 
 - [ ] **WS2. G1 source demos in sim.** Convert real teleop episodes (bottle pick / handover) into sim demos: replay
       through `g1_sonic` with the object at the position that makes the replay succeed; record eef poses, object poses,
       Dex3 joints, joint state; annotate phases (`MP_end_step` = pre-grasp, `subtask_term_step` = lifted). Gate: the
       stored demo replays to success; annotations load in the WS0 core.
 
-- [ ] **WS3. Stage 2 manipulation generator (MoMaGen manipulation phase on the G1).** Transform the source subtask into
-      the new object frame; IK/MP from the current pose to the transformed pre-grasp; replay the contact-rich segment
-      (IK per frame -> `JointTargetExecutor`), Dex3 from the source; check `holding`; retract to a tucked pose; judge.
+- [ ] **WS3. Stage 2 manipulation generator (AutoData DexMimicGen on the G1 through SONIC).** G1 + Dex3 embodiment
+      for AutoData (our `g1_sonic` instead of its G1 example's robot) with `SonicEmbodimentAdapter`; AutoData transforms
+      the source subtask into the new object frame and interpolates to the transformed pre-grasp; the adapter runs IK
+      per frame -> `JointTargetExecutor`; Dex3 from the source; success only on physical `holding` (WS1.4 settings);
+      retract to a tucked pose before the next subtask (MoMaGen); judge. Collision-free arm motion: SkillGen needs a G1
+      cuRobo config (two arms + waist, Dex3 collision spheres; it ships only Franka), so start with DexMimicGen
+      interpolation and add the cuRobo config only if collisions with the table show up in the failure causes.
       Closed-loop palm correction if WS1.3 shows SONIC tracking error breaks grasps. Gate: generation success at
       D0 (+-15 cm, +-15 deg, same table) and D1 (anywhere on the table), reported with failure causes (IK, tracking, grasp,
       sim instability), compared with MoMaGen's 63 % at D0.
 
-- [ ] **WS4. Stage 1 stance sampling and feasibility (MoMaGen base sampling for a humanoid).** Ring/band sampling in
+- [ ] **WS4. Stage 1 stance sampling and feasibility (port of MoMaGen's base-pose sampling).** This is the part
+      neither AutoData nor Isaac Lab's locomanipulation SDG has (the SDG copies the stop pose from the source demo).
+      Port the algorithm from `momagen/datagen/data_generator.py` / `waypoint.py` and the BEHAVIOR primitives
+      (reachability + visibility check), rewritten on Arena with `G1IK` and the head camera. Ring/band sampling in
       front of the table near the object; hard checks: IK reach of the pre-grasp and grasp poses (WS1.3), head-camera
       visibility (calibrated D435i), body-table collision; squat heights for low tables. Gate: of the stances it accepts,
-
-  > = a set rate lead to WS3 success when the robot is placed there directly (teleport), so the checker predicts
-  > manipulation feasibility.
+      at least a set rate lead to WS3 success when the robot is placed there directly (teleport), so the checker
+      predicts manipulation feasibility.
 
 - [ ] **WS5. Approach motion generation and arrival check (parallel track).**
   1. Root path: occupancy map of the scene, A\* corridor + acceleration-limited unicycle path (HALO `unicycle.py`,
@@ -149,7 +182,7 @@ licence; Llama-3-8B text encoder, gated), HALO datagen pieces (Apple sample-code
 - [ ] **WS8. Integration and scale.** Full episodes (approach + manipulation), sharding, throughput on RTX 3060 / 5080,
       dataset statistics; then the co-training experiment with real teleop data.
 
-Order: WS0 -> WS1 -> (WS2, WS4, WS6 in parallel) -> WS3; WS5 starts after WS1.1 (it needs the encoder path) and runs
+Order: WS0 and WS1 in parallel -> (WS2, WS4, WS6 in parallel) -> WS3; WS5 starts after WS1.1 (it needs the encoder path) and runs
 in parallel with WS2-WS4; WS7 after WS3 and WS5 produce rollouts; WS8 last.
 
 ## Review Focus
@@ -162,18 +195,25 @@ in parallel with WS2-WS4; WS7 after WS3 and WS5 produce rollouts; WS8 last.
   and Dex3 replay use (WS2/WS3 test with a left-hand demo).
 - SONIC elbow swivel differing from IK: success must be judged on the simulated palm and object, never on IK targets
   (WS3 test: a target reachable by IK but not tracked within 3 cm is reported as a tracking failure).
+- A grasp that AutoData's own success term accepts while the object rests on the fingers without a stable hold (or is
+  pushed along the table): only the physical hold check counts (WS3 test: an object pushed but not lifted is a failure,
+  labelled "grasp").
 - Kimodo clips whose kinematic end pose is fine but which SONIC executes with foot slip or a fall: physics arrival
   decides, and falls are labelled, not dropped silently (WS5 gate reports them).
 
 ## Resources and risks
 
-- GPUs: Arena rendering + physics on the workstation RTX 3060s (RTX 5080 from December); Kimodo/ARDY with the
+- GPUs: Arena rendering + physics on the workstation RTX 3060s (RTX 5080 from December); AutoData's stated minimum is
+  16 GB VRAM, so large generation runs wait for the 5080; Kimodo/ARDY with the
   Llama-3-8B text encoder (~16 GB) in an H100 container (allowed GPUs, ask first); cuRobo needs a CUDA GPU.
-- Risks: SONIC tracking error at grasp scale (WS1.3, WS3); the planner and Kimodo motions may not stop within a few cm
+- Risks: SONIC tracking error at grasp scale (WS1.3, WS3); Dex3 physical grasps less reliable than a weld, so lower
+  generation yield than MoMaGen's 63 % (WS1.4, WS3); AutoData 0.1.0 is new and its G1 path uses pose actions, not
+  SONIC (WS0 finds the coupling); the planner and Kimodo motions may not stop within a few cm
   (WS5.4 re-plan); sim-to-real gap of a rendered scene (WS7 DR, later co-training); MoMaGen's OmniGibson coupling is
-  larger than the robot files (WS0 effort).
+  larger than the robot files (WS4 port effort).
 
 ## Next
 
-1. User decides D1.
-2. Write the task-level plan for WS0 + WS1 (first deliverable: encoder-in-the-loop executor with its parity gate).
+1. D1 decided (A, 2026-11-26).
+2. Write the task-level plan for WS0 + WS1 (first deliverables: AutoData's G1 example running in our container, and the
+   encoder-in-the-loop executor with its parity gate).

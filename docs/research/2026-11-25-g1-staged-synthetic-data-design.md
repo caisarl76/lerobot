@@ -24,6 +24,11 @@ User decisions (2026-11-25):
 - Scenes are fully rendered (a still-photo background is wrong once the head moves); 3D reconstruction of the room
   waits for a team decision.
 
+Platform decision (2026-11-26): MoMaGen is used as an algorithm in Arena, not run in OmniGibson (its source demos weld
+the object to the hand, OmniGibson has no G1, BEHAVIOR assets cannot leave OmniGibson). Manipulation generation uses
+NVIDIA AutoData (DexMimicGen, G1 example) with a SONIC adapter and physical Dex3 grasps; MoMaGen's base-pose sampling
+is ported for Stage 1. Details: [master plan](../superpowers/plans/2026-11-25-g1-momagen-halo-datagen-master-plan.md).
+
 Why GRAIL's data does not cover this: in its `pickup_table` set (2,991 motions; 300 measured) the robot starts 0.5-0.9 m
 from the table centre and the root moves only 0.21 m (median; > 0.3 m in 25 %) before the first contact; every table is
 the same 2.0 x 0.6 m slab, only its height varies (0.30-0.74 m). It also ships no SONIC tokens and no robot ego view.
