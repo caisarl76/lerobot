@@ -187,6 +187,7 @@ class SonicJointTargetAction(SonicTokenAction):
         self.last_q43 = np.zeros((self.num_envs, JOINT_ACTION_DIM))
         self.last_enc_input = np.zeros((self.num_envs, 1751), np.float32)
         self.label78 = np.zeros((self.num_envs, ACTION_DIM), np.float32)
+        self.last_root_quat = np.zeros((self.num_envs, 4))  # wxyz, the quaternion the anchor used this tick
 
     @property
     def action_dim(self) -> int:
@@ -199,6 +200,9 @@ class SonicJointTargetAction(SonicTokenAction):
     @property
     def decoded_token(self) -> np.ndarray:
         return self._decoded_token
+
+    def init_quat(self, i: int) -> np.ndarray:
+        return self._streams[i]._init_quat.copy()
 
     def finish(self, env_ids=None) -> None:
         """No more targets for these envs: hold the last one; keep stepping until pending() == 0."""
@@ -226,6 +230,7 @@ class SonicJointTargetAction(SonicTokenAction):
                 st.push(a[i, :29], a[i, 29:])
             self.last_enc_input[i], hands[i] = st.pop(quat[i])
         self.last_q43 = a.copy()
+        self.last_root_quat = quat.copy()
         tokens = self._encoder.encode(self.last_enc_input)
         self.label78 = np.concatenate([tokens, hands], axis=1).astype(np.float32)
         super().process_actions(torch.as_tensor(self.label78, device=self.device))
@@ -390,6 +395,7 @@ class G1SonicJointEmbodiment(G1SonicEmbodiment):
 @dataclass
 class G1SonicReplayEnvironmentCfg(ArenaEnvironmentCfg):
     embodiment: str = "g1_sonic"
+    spawn_yaw_deg: float = 0.0  # initial root yaw (frame-invariance gate)
 
 
 def _control_50hz(env_cfg):
@@ -414,8 +420,11 @@ class G1SonicReplayEnvironment(ArenaEnvironmentFactory[G1SonicReplayEnvironmentC
         from isaaclab_arena.tasks.no_task import NoTask
 
         embodiment = self.asset_registry.get_asset_by_name(cfg.embodiment)(enable_cameras=cfg.enable_cameras)
+        h = np.radians(cfg.spawn_yaw_deg) / 2
         embodiment.set_initial_pose(
-            Pose(position_xyz=(0.0, 0.0, STAND_Z), rotation_xyzw=(0.0, 0.0, 0.0, 1.0))
+            Pose(
+                position_xyz=(0.0, 0.0, STAND_Z), rotation_xyzw=(0.0, 0.0, float(np.sin(h)), float(np.cos(h)))
+            )
         )
         scene = Scene(
             assets=[
@@ -446,6 +455,10 @@ class SonicReplayPolicyCfg(PolicyCfg):
     out_dir: str = ""
     settle_ticks: int = 150  # 3 s on the reference's first (planner) token before its tick 0
     mode: str = "token"  # "token" | "joint"
+    yaw_kick_deg: float = (
+        0.0  # heading-wiring gate: rotate the root about z once, before call yaw_kick_tick's step
+    )
+    yaw_kick_tick: int = -1
 
 
 @register_policy
@@ -459,7 +472,7 @@ class SonicReplayPolicy(PolicyBase[SonicReplayPolicyCfg]):
         self.calls = 0
         keys = ["wall", "t", "body_q", "hand_q", "pelvis", "palm", "wrist_R", "torso_R"]
         if config.mode == "joint":
-            keys += ["label78", "decoded_token", "applied_hands", "enc_input"]
+            keys += ["label78", "decoded_token", "applied_hands", "enc_input", "root_quat_used", "init_quat"]
         elif config.mode != "token":
             raise ValueError(f"mode must be token or joint, not {config.mode!r}")
         self.rec: dict[str, list] = {k: [] for k in keys}
@@ -475,6 +488,15 @@ class SonicReplayPolicy(PolicyBase[SonicReplayPolicyCfg]):
             LOOKAHEAD + 2 if self.config.mode == "joint" else 0
         )  # drain the look-ahead buffer, then one tick
         return self.config.settle_ticks + self.n_ticks + 1 + extra
+
+    def _yaw_kick(self, env):
+        robot = env.unwrapped.scene["robot"]
+        pose = wp.to_torch(robot.data.root_link_pose_w).clone()  # pos + quat xyzw
+        h = np.radians(self.config.yaw_kick_deg) / 2
+        x, y, z, w = pose[:, 3], pose[:, 4], pose[:, 5], pose[:, 6]
+        sz, cz = float(np.sin(h)), float(np.cos(h))  # Rz(kick) * q
+        pose[:, 3:7] = torch.stack([cz * x - sz * y, cz * y + sz * x, cz * z + sz * w, cz * w - sz * z], -1)
+        robot.write_root_link_pose_to_sim_index(root_pose=pose)
 
     def _wall(self, k: int) -> float:  # reference wall of tick k, extrapolated at 50 Hz outside the reference
         w = self.ref["wall"]
@@ -518,6 +540,8 @@ class SonicReplayPolicy(PolicyBase[SonicReplayPolicyCfg]):
             r["decoded_token"].append(term.decoded_token[0].copy())
             r["applied_hands"].append(term.processed_actions[0, 29:].cpu().numpy().copy())
             r["enc_input"].append(term.last_enc_input[0].copy())
+            r["root_quat_used"].append(term.last_root_quat[0].copy())
+            r["init_quat"].append(term.init_quat(0))
 
     def _write(self):
         out = Path(self.config.out_dir) / "sim"
@@ -526,6 +550,9 @@ class SonicReplayPolicy(PolicyBase[SonicReplayPolicyCfg]):
         n = len(rec["wall"])
         # no floor-contact sensor and no table in this scene: contacts unknown (-1), table metrics empty
         rec.update(floor_contacts=np.full(n, -1), table_clear=np.full(n, np.nan), table_hits=np.zeros(n, int))
+        rec.update(
+            settle_ticks=np.array(self.config.settle_ticks), yaw_kick_tick=np.array(self.config.yaw_kick_tick)
+        )
         if self.finished_at is not None:
             rec["finished_at_call"] = np.array(self.finished_at)
         np.savez(out / "sim_state.npz", **rec)
@@ -537,6 +564,8 @@ class SonicReplayPolicy(PolicyBase[SonicReplayPolicyCfg]):
 
     def get_action(self, env, observation) -> torch.Tensor:
         k = self.calls - self.config.settle_ticks  # reference tick to send now
+        if self.calls == self.config.yaw_kick_tick:
+            self._yaw_kick(env)
         if (
             self.calls > 0 and not self.done
         ):  # the state after the previous call's action; wall just after its tick

@@ -1,0 +1,192 @@
+"""WS1.1 gate: the joint-target path (SONIC encoder in the loop) against the offline token path.
+
+prepare REF_DATASET EP OUT   streamer.npz from one episode of a 50 Hz 28-D joint dataset (host, needs onnxruntime):
+                             wall, phase, token (offline joint_chunk_to_sonic), hands, joint_q29 (NOMINAL_BODY legs/waist)
+hold OUT [N]                 streamer.npz holding NOMINAL_BODY with open hands for N ticks (default 400; yaw-kick run)
+labels RUN_JOINT OUT         streamer.npz whose tokens/hands are the joint run's recorded label78 (replay with settle 0)
+score ROOT EP [EP ...]       ROOT/<ep>_{ref,token,joint,labels,yaw90}, ROOT/kick -> ROOT/gate.json, prints PASS/FAIL
+
+Gates (plan 2026-11-27, Task 4). Shifts are fixed; the best of +-3 ticks is reported for diagnosis only.
+G1 encoder input = offline input (anchor block aside) at row j <-> reference tick j - LOOKAHEAD - settle; recorded
+   anchor = anchor_heading_6d(quaternion used, stream-reset quaternion); quaternion used = pelvis of the previous row.
+G2 (a) decoded_token[j] == label78[j-1, :64] (label78[0, :64] on the first tick), applied hands == label78[j, 64:];
+   (b) token replay of label78 (settle 0) vs the joint run, same rows: palm p95 <= 0.2 cm, shift 0 best.
+G3 joint run vs offline token run, joint row = token row + LOOKAHEAD: palm p95 <= 1.0 cm.
+G4 yaw kick of 10 deg: the next anchor's yaw = -10 +- 0.5 deg; pelvis within 3 cm of 0.787 m afterwards.
+G5 joint run spawned at yaw 90 vs yaw 0, same rows: palm p95 <= 1.0 cm, root yaw change within 3 deg.
+"""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gate import diff, rot  # noqa: E402
+from sonic_targets import NOMINAL_BODY, build_encoder_inputs  # noqa: E402
+from stream_encoder import LOOKAHEAD, anchor_heading_6d  # noqa: E402
+
+LIMITS = np.tile([-10.0, 10.0], (28, 1))  # no clipping: both paths see the same references
+STAND_PELVIS_Z = 0.787
+ID4 = np.array([1.0, 0, 0, 0])
+
+
+def body_q29(actions28):
+    body = np.tile(NOMINAL_BODY, (len(actions28), 1))
+    body[:, 15:] = actions28[:, :14]
+    return body
+
+
+def save_streamer(out, token, hands, joint_q29=None):
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    n = len(hands)
+    d = {"wall": np.arange(n) * 0.02, "phase": np.full(n, "episode"), "token": np.asarray(token, np.float32),
+         "hands": np.asarray(hands, np.float32)}  # fmt: skip
+    if joint_q29 is not None:
+        d["joint_q29"] = np.asarray(joint_q29, np.float32)
+    np.savez(out / "streamer.npz", **d)
+    return out / "streamer.npz"
+
+
+def prepare(ref_dataset, ep, out):
+    import pandas as pd
+    from sonic_targets import SonicEncoder, joint_chunk_to_sonic
+
+    df = pd.concat(pd.read_parquet(f) for f in sorted(Path(ref_dataset, "data").rglob("*.parquet")))
+    actions = np.stack(df[df.episode_index == int(ep)].sort_values("frame_index")["action"].to_numpy())
+    gear = Path(os.environ.get("GEAR_ROOT", Path.home() / "work/GR00T-WholeBodyControl"))
+    sonic = gear / "gear_sonic_deploy/policy/sonic_v1_1"
+    enc = SonicEncoder(sonic / "model_encoder.onnx", sonic / "observation_config.yaml")
+    s78 = joint_chunk_to_sonic(actions, LIMITS, enc, fps=50)
+    grid = float(np.abs(s78[:, :64] * 16 - np.rint(s78[:, :64] * 16)).max())
+    path = save_streamer(out, s78[:, :64], s78[:, 64:], body_q29(actions))
+    print(f"{path}: {len(actions)} ticks, token off the 1/16 grid by at most {grid:.2e}")
+
+
+def hold(out, n=400):
+    print(save_streamer(out, np.zeros((n, 64)), np.zeros((n, 14)), np.tile(NOMINAL_BODY, (n, 1))))
+
+
+def labels(run_joint, out):
+    lab = np.load(Path(run_joint) / "sim" / "sim_state.npz")["label78"]
+    print(save_streamer(out, lab[:, :64], lab[:, 64:]), len(lab), "ticks (replay with --settle_ticks 0)")
+
+
+# ------------------------------------------------------------------------------------------------ scoring
+def load(run):
+    return dict(np.load(Path(run) / "sim" / "sim_state.npz"))
+
+
+def local_palms(sim, rows):
+    rows = np.asarray(rows)
+    if rows.min() < 0 or rows.max() >= len(sim["pelvis"]):
+        raise IndexError(f"rows {rows.min()}..{rows.max()} outside the record (0..{len(sim['pelvis']) - 1})")
+    p = sim["pelvis"][rows]
+    return np.einsum("kpi,kij->kpj", sim["palm"][rows] - p[:, None, :3], rot(p[:, 3:7]))
+
+
+def compare(a, rows_a, b, rows_b):
+    """Palm difference at the fixed alignment, and the best shift of b within +-3 for diagnosis."""
+    pa = local_palms(a, rows_a)
+    fixed = diff(pa, local_palms(b, rows_b))
+    by_shift = {}
+    for k in range(-3, 4):
+        rb = np.asarray(rows_b) + k
+        if rb.min() >= 0 and rb.max() < len(b["pelvis"]):
+            by_shift[k] = diff(pa, local_palms(b, rb))["p95"]
+    return fixed, min(by_shift, key=by_shift.get), by_shift
+
+
+def yaw_deg(q_wxyz):
+    w, x, y, z = np.asarray(q_wxyz).T
+    return np.degrees(np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
+
+
+def anchor_yaw_deg(a60):
+    return float(np.degrees(np.arctan2(a60[2], a60[0])))  # m10, m00 of the first frame
+
+
+def g1(j, ref):
+    settle = int(j["settle_ticks"])
+    n = len(ref["hands"])
+    a28 = np.c_[ref["joint_q29"][:, 15:], ref["hands"]]
+    off, _, _ = build_encoder_inputs(a28, LIMITS, arm_speed_limit=None, hand_speed_limit=None, fps=50)
+    rows = np.arange(1, n) + LOOKAHEAD + settle
+    if rows.max() >= len(j["enc_input"]):
+        raise IndexError("joint run does not cover the reference + LOOKAHEAD")
+    e = j["enc_input"][rows].copy()
+    o = off[1:].copy()
+    e[:, 584:644] = o[:, 584:644] = 0
+    input_err = float(np.abs(e - o).max())
+    exp = np.stack([anchor_heading_6d(q, iq, np.tile(ID4, (10, 1)), ID4)
+                    for q, iq in zip(j["root_quat_used"], j["init_quat"], strict=True)])  # fmt: skip
+    anchor_err = float(np.abs(j["enc_input"][:, 584:644] - exp).max())
+    quat_err = float(np.abs(j["root_quat_used"][1:] - j["pelvis"][:-1, 3:7]).max())  # read = recorded pelvis
+    dev = float(np.abs(j["enc_input"][:, 584:644] - np.tile([1, 0, 0, 1, 0, 0], 10)).max())
+    ok = input_err <= 1e-5 and anchor_err <= 1e-6 and quat_err <= 1e-6
+    return {"pass": ok, "input_max_err": input_err, "anchor_max_err": anchor_err, "quat_read_max_err": quat_err,
+            "anchor_max_dev_from_identity": dev}  # fmt: skip
+
+
+def g2a(j):
+    lab, dec, hands = j["label78"], j["decoded_token"], j["applied_hands"]
+    exp = np.r_[lab[:1, :64], lab[:-1, :64]]
+    tok_bad = int(np.count_nonzero(np.any(dec.astype(np.float32) != exp, axis=1)))
+    hand_bad = int(np.count_nonzero(np.any(hands.astype(np.float32) != lab[:, 64:], axis=1)))
+    return {"pass": tok_bad == 0 and hand_bad == 0, "token_rows_off": tok_bad, "hand_rows_off": hand_bad}
+
+
+def score(root, eps):
+    root = Path(root)
+    out = {"lookahead": LOOKAHEAD, "episodes": {}}
+    ok = True
+    for ep in eps:
+        ref = dict(np.load(root / f"{ep}_ref" / "streamer.npz", allow_pickle=True))
+        t, j, lab, y90 = (load(root / f"{ep}_{m}") for m in ("token", "joint", "labels", "yaw90"))
+        n, settle = len(ref["hands"]), int(j["settle_ticks"])
+        r = {"G1": g1(j, ref), "G2a": g2a(j)}
+        rows = np.arange(min(len(j["pelvis"]), len(lab["pelvis"])))
+        fixed, best, _ = compare(j, rows, lab, rows)
+        r["G2b"] = {"pass": fixed["p95"] <= 0.2 and best == 0, "palm_cm": fixed, "best_shift": best}
+        trows = np.arange(n) + int(t["settle_ticks"])
+        fixed, best, by = compare(t, trows, j, trows - int(t["settle_ticks"]) + settle + LOOKAHEAD)
+        r["G3"] = {
+            "pass": fixed["p95"] <= 1.0,
+            "palm_cm": fixed,
+            "best_shift_vs_lookahead": best,
+            "p95_by_shift": by,
+        }
+        rows = np.arange(min(len(j["pelvis"]), len(y90["pelvis"])))
+        fixed, _, _ = compare(j, rows, y90, rows)
+        dyaw = [
+            float((yaw_deg(s["pelvis"][-1, 3:7]) - yaw_deg(s["pelvis"][0, 3:7]) + 180) % 360 - 180)
+            for s in (j, y90)
+        ]
+        r["G5"] = {"pass": fixed["p95"] <= 1.0 and abs(dyaw[0] - dyaw[1]) <= 3, "palm_cm": fixed,
+                   "yaw_change_deg": dyaw}  # fmt: skip
+        out["episodes"][ep] = r
+        ok &= all(v["pass"] for v in r.values())
+    k = load(root / "kick")
+    kick_row = int(k["yaw_kick_tick"])  # rec row kick_row = state after the first step with the kicked root
+    ay = anchor_yaw_deg(k["enc_input"][kick_row])
+    z_dev = float(np.abs(k["pelvis"][kick_row:, 2] - STAND_PELVIS_Z).max())
+    out["G4"] = {
+        "pass": abs(ay + 10) <= 0.5 and z_dev <= 0.03,
+        "anchor_yaw_deg": ay,
+        "pelvis_z_max_dev_m": z_dev,
+    }
+    ok &= out["G4"]["pass"]
+    out["pass"] = bool(ok)
+    (root / "gate.json").write_text(json.dumps(out, indent=1, default=float))
+    print(json.dumps(out, indent=1, default=float))
+    print("GATE PASS" if ok else "GATE FAIL")
+
+
+if __name__ == "__main__":
+    cmd, *args = sys.argv[1:]
+    {"prepare": prepare, "hold": lambda o, n=400: hold(o, int(n)), "labels": labels,
+     "score": lambda r, *e: score(r, e)}[cmd](*args)  # fmt: skip
