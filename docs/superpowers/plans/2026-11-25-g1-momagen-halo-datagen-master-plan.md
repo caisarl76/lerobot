@@ -29,7 +29,9 @@ licence; Llama-3-8B text encoder, gated), HALO datagen pieces (Apple sample-code
 
 - Robot: Unitree `g1_29dof_with_hand_rev_1_0.urdf` (29 body + 14 Dex3 joints), the model the real robot and `g1_sonic`
   use; controller SONIC v1.1 (decoder `34bae857…`, encoder `fb97de22…`), decoder at 50 Hz with `token_delay_ticks=1`.
-- Action label = the token actually fed to the decoder + the 14 Dex3 targets (`sonic78`), 50 Hz; Dex3 bypasses SONIC.
+- Action label = the token sent at tick k + the 14 Dex3 targets sent at tick k (`sonic78`, 50 Hz), as in the real
+  teleop recordings: the deploy decodes the token at k+1 and applies the hands at once. The token the decoder used
+  (k-1) is logged for diagnosis only, never as the label. Dex3 bypasses SONIC.
 - No manipulation while walking: approach (Stage 1) and manipulation (Stage 2) are separate phases; legs hold the
   SONIC standing pose during Stage 2.
 - Scenes are fully rendered (no still-photo composite); no 3D room reconstruction until the team decides.
@@ -95,7 +97,7 @@ object-frame replay).
 
 - `G1Robot` (WS1): `eef_pose(side) -> (pos[3], quat_wxyz[4])` (palm frame), `joint_state() -> q[43]`,
   `holding(side, obj) -> bool`, `reset_standing(root_xy_yaw)`.
-- `JointTargetExecutor` (WS1): `play(q29[T,29] @50Hz, hands14[T,14], anchor_heading) -> Rollout`; logs executed tokens.
+- `JointTargetExecutor` (WS1): `play(q29[T,29] @50Hz, hands14[T,14], anchor_heading) -> Rollout`; logs sent `sonic78` labels and decoded tokens.
 - `G1IK` (WS1): `solve(targets: {side: pose}, q_init, fixed="legs") -> q29 | None`, `collision_free(q, scene) -> bool`.
 - `SonicEmbodimentAdapter` (WS3): AutoData's action for the G1 (two absolute palm poses + 14 Dex3 joints) ->
   `G1IK.solve` -> `JointTargetExecutor`; reports IK failure and palm tracking error per step.
@@ -118,20 +120,23 @@ object-frame replay).
 
 - [ ] **WS1. G1 + Dex3 robot layer in Arena.**
   1. Joint-target executor: SONIC encoder (g1 mode: future joint pos/vel 10x5, `motion_anchor_orientation_heading`
-     with the delta-heading term) -> decoder. Gate: the clean C++ parity runs (`WBC_I28` ep27/35, joint28 through the
-     encoder) reproduced by feeding their joint references through our encoder: tokens and palm path within the step-2
-     tolerance (palm p95 <= 1 cm).
+     with the delta-heading term) -> decoder. Gate: the joint path (encoder in the
+     loop) reproduces the offline token path on the same joint references, palm p95 <= 1 cm (the C++ deploy only ran
+     tokens, `WBC_I28` replays teleop tokens; the offline token path is what step 2 matched to it), and a 90-deg spawn
+     yaw gives the same pelvis-frame palm path (anchor heading). Task plan:
+     `2026-11-27-g1-ws0-ws1-autodata-and-robot-layer.md`.
   2. End-effector frames (palm point = mean of `*_hand_index_0_link`/`*_hand_middle_0_link`, as the judge) and Dex3
      grasp detection (finger-object contact sensors).
   3. Upper-body IK with legs fixed at the standing pose (Pink from `isaaclab_arena_g1`, or a cuRobo G1 config with
      collision spheres for collision-aware planning). Gate: IK solutions executed through SONIC land the palm within
-     3 cm of the target over a grid of table-top targets.
+     3 cm and the wrist within 10 deg of the target over a grid of table-top targets (robot at a non-zero yaw; counted
+     over all targets: IK converged and tracked reported separately).
   4. Dex3 physical grasp quality (no weld). Contact settings for fingers and objects (friction, contact/rest offsets,
      solver iterations, object mass and inertia) and the Dex3 gains (kp 1.5 / kd 0.1 as on the real hand) are set
-     once and kept. Test: the source grasp of each object (bottle first) replayed by joint targets, then lift 10 cm,
-     hold 2 s, and a +-10 cm/s shake of the palm. Gate: hold in >= 9/10 replays, object slip <= 1 cm during the hold,
-     no interpenetration or jitter (finger-object penetration <= 2 mm). Grasps that only hold with unreal friction
-     (> 1.5) do not pass.
+     once and kept. Tuned on the step-3 grid replays (closed-hand hold 10 cm above the case); gated on held-out
+     placements by the WS1 acceptance test: IK -> joint path -> the source grasp -> lift 10 cm, a +-10 cm/s sideways
+     move, hold 2 s. Gate: hold in >= 9/10 placements, object slip <= 1 cm during the hold, no interpenetration or
+     jitter (finger-object penetration <= 2 mm). Grasps that only hold with unreal friction (> 1.5) do not pass.
 
 - [ ] **WS2. G1 source demos in sim.** Convert real teleop episodes (bottle pick / handover) into sim demos: replay
       through `g1_sonic` with the object at the position that makes the replay succeed; record eef poses, object poses,
@@ -175,7 +180,7 @@ object-frame replay).
       stable physics; occupancy maps match the rendered geometry.
 
 - [ ] **WS7. Recording, export, visual DR.** Per frame: ego RGB (calibrated head camera), 43-D joint state, projected
-      gravity, executed token, Dex3 targets, phase and subtask labels; per episode: stance, scene and source-demo ids.
+      gravity, sent token and sent Dex3 targets (the `sonic78` label, not the decoded token), phase and subtask labels; per episode: stance, scene and source-demo ids.
       LeRobot export with GR00T `unitree_g1_sonic` keys. Visual DR: HALO `cam_fx` sensor effects + Isaac lighting /
       material / camera-extrinsics jitter (VIRAL ranges). Gate: dataset loads in GR00T's loader; videos reviewed.
 
