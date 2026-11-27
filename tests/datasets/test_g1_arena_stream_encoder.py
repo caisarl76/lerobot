@@ -6,9 +6,17 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parents[2] / "examples" / "g1_dex3_training"))
 sys.path.insert(0, str(Path(__file__).parents[2] / "examples" / "g1_dex3_training" / "arena_sonic"))
-from sonic_targets import ISAAC_FROM_MOTOR, NOMINAL_BODY, build_encoder_inputs
-from stream_encoder import LOOKAHEAD, StreamEncoderInputs, anchor_heading_6d
+from sonic_targets import ACTION_NAMES, ISAAC_FROM_MOTOR, NOMINAL_BODY, build_encoder_inputs
+from stream_encoder import (
+    AUTODATA_HAND_ORDER,
+    LOOKAHEAD,
+    StreamEncoderInputs,
+    anchor_heading_6d,
+    autodata_to_dataset_hands,
+    dataset_to_autodata_hands,
+)
 
+HANDS = list(ACTION_NAMES[14:])  # dataset order, as sim_scene.HANDS
 ID4 = np.array([1.0, 0, 0, 0])
 REF10 = np.tile(ID4, (10, 1))
 
@@ -139,6 +147,20 @@ class StreamTests(unittest.TestCase):
         s.reset(q0, quat(40))
         x, _ = s.pop(quat(50))
         np.testing.assert_allclose(x[584:644], rz_6d(-10), atol=1e-6)
+
+
+class HandOrderTests(unittest.TestCase):
+    def test_autodata_hand_order_roundtrip(self):
+        self.assertEqual(sorted(AUTODATA_HAND_ORDER), sorted(HANDS))
+        h = np.arange(14, dtype=float)  # value = index in AutoData order
+        d = autodata_to_dataset_hands(h)
+        for i, name in enumerate(AUTODATA_HAND_ORDER):
+            self.assertEqual(d[HANDS.index(name)], i)
+        self.assertEqual(
+            d[HANDS.index("left_hand_thumb_0_joint")], AUTODATA_HAND_ORDER.index("left_hand_thumb_0_joint")
+        )
+        np.testing.assert_array_equal(dataset_to_autodata_hands(d), h)
+        np.testing.assert_array_equal(autodata_to_dataset_hands(np.tile(h, (3, 1)))[1], d)  # batched
 
 
 if __name__ == "__main__":

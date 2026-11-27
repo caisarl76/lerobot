@@ -46,6 +46,14 @@ from isaaclab_arena.utils.cameras import ArenaCameraCfg
 from isaaclab_arena.utils.pose import Pose
 from sim_scene import HANDS  # noqa: E402  dataset Dex3 order
 from sonic_roundtrip_audit import BODY_NAMES, DEFAULT, KD, KP, Decoder  # noqa: E402  (PYTHONPATH=/code)
+from sonic_targets import SonicEncoder  # noqa: E402
+from stream_encoder import (  # noqa: E402,F401  (hand-order helpers re-exported)
+    AUTODATA_HAND_ORDER,
+    LOOKAHEAD,
+    StreamEncoderInputs,
+    autodata_to_dataset_hands,
+    dataset_to_autodata_hands,
+)
 
 GEAR_ROOT = Path(os.environ.get("GEAR_ROOT", "/gear"))
 URDF = GEAR_ROOT / "gear_sonic/data/robots/g1/g1_29dof_with_hand_rev_1_0.urdf"  # same file as isaac_scene.py
@@ -62,6 +70,8 @@ DEX3 = (
     "index_1",
 )  # gear_sonic actuator order
 TOKEN_DIM, ACTION_DIM = 64, 78
+JOINT_ACTION_DIM = 43  # q29 in motor order (BODY_NAMES) + 14 Dex3 targets in dataset order (HANDS)
+SONIC_DIR = GEAR_ROOT / "gear_sonic_deploy/policy/sonic_v1_1"
 
 
 def effort_limits() -> dict[str, float]:
@@ -95,6 +105,7 @@ class SonicTokenAction(ActionTerm):
         self._raw = torch.zeros(self.num_envs, ACTION_DIM, device=dev)
         self._queue: list[np.ndarray] = []  # tokens not yet decoded (token_delay_ticks)
         self._fresh = np.zeros(self.num_envs, bool)  # envs reset since the last process_actions
+        self._decoded_token = np.zeros((self.num_envs, TOKEN_DIM))  # the token the decoder used this tick
         self._target = torch.tensor(np.r_[DEFAULT, np.zeros(14)], dtype=torch.float32, device=dev).repeat(
             self.num_envs, 1
         )
@@ -125,6 +136,7 @@ class SonicTokenAction(ActionTerm):
         self._fresh[:] = False
         self._queue.append(now)
         tok = self._queue.pop(0) if len(self._queue) > self.cfg.token_delay_ticks else self._queue[0]
+        self._decoded_token = tok.copy()
         body = np.stack([dec(tok[i], q[i], dq[i], quat[i], gyro[i]) for i, dec in enumerate(self._decoders)])
         self._target[:, :29] = torch.as_tensor(body, dtype=torch.float32, device=self.device)
         self._target[:, 29:] = self._raw[:, TOKEN_DIM:]
@@ -151,6 +163,83 @@ class SonicTokenActionCfg(ActionTermCfg):
     class_type: type[ActionTerm] = SonicTokenAction
     token_delay_ticks: int = 1
     """Control ticks between receiving a token and decoding it (C++ deploy: 1, matched in the step-2 gate)."""
+
+
+class SonicJointTargetAction(SonicTokenAction):
+    """43-D joint targets -> SONIC encoder in the loop (stream_encoder, LOOKAHEAD ticks of look-ahead) -> the 78-D
+    token path of SonicTokenAction (same token delay, decoder and PD).
+
+    Per tick and env: `last_q43` (input), `last_enc_input` (sent to the encoder), `label78` = [token_k, hands_k]
+    handed to the token path (the dataset label: the deploy decodes token_k at k+1 and applies hands_k at once),
+    `decoded_token` (the token the decoder used this tick, diagnosis only).
+    """
+
+    cfg: SonicJointTargetActionCfg
+
+    def __init__(self, cfg: SonicJointTargetActionCfg, env):
+        super().__init__(cfg, env)
+        self._encoder = SonicEncoder(SONIC_DIR / "model_encoder.onnx", SONIC_DIR / "observation_config.yaml")
+        self._streams = [StreamEncoderInputs() for _ in range(self.num_envs)]
+        self._need_reset = np.ones(self.num_envs, bool)
+        self._finished = np.zeros(self.num_envs, bool)
+        self._raw43 = torch.zeros(self.num_envs, JOINT_ACTION_DIM, device=self.device)
+        self.lookahead_ticks = LOOKAHEAD
+        self.last_q43 = np.zeros((self.num_envs, JOINT_ACTION_DIM))
+        self.last_enc_input = np.zeros((self.num_envs, 1751), np.float32)
+        self.label78 = np.zeros((self.num_envs, ACTION_DIM), np.float32)
+
+    @property
+    def action_dim(self) -> int:
+        return JOINT_ACTION_DIM
+
+    @property
+    def raw_actions(self) -> torch.Tensor:
+        return self._raw43
+
+    @property
+    def decoded_token(self) -> np.ndarray:
+        return self._decoded_token
+
+    def finish(self, env_ids=None) -> None:
+        """No more targets for these envs: hold the last one; keep stepping until pending() == 0."""
+        for i in range(self.num_envs) if env_ids is None else env_ids:
+            self._streams[i].finish()
+            self._finished[i] = True
+
+    def pending(self, env_ids=None) -> np.ndarray:
+        return np.array(
+            [self._streams[i].pending() for i in (range(self.num_envs) if env_ids is None else env_ids)]
+        )
+
+    def process_actions(self, actions: torch.Tensor):
+        self._raw43[:] = actions[:, :JOINT_ACTION_DIM]
+        a = self._raw43.cpu().double().numpy()
+        quat = (
+            wp.to_torch(self._asset.data.root_link_quat_w).cpu().double().numpy()[:, [3, 0, 1, 2]]
+        )  # xyzw -> wxyz
+        hands = np.zeros((self.num_envs, 14))
+        for i, st in enumerate(self._streams):
+            if self._need_reset[i]:
+                st.reset(a[i, :29], quat[i])
+                self._need_reset[i] = False
+            if not self._finished[i]:
+                st.push(a[i, :29], a[i, 29:])
+            self.last_enc_input[i], hands[i] = st.pop(quat[i])
+        self.last_q43 = a.copy()
+        tokens = self._encoder.encode(self.last_enc_input)
+        self.label78 = np.concatenate([tokens, hands], axis=1).astype(np.float32)
+        super().process_actions(torch.as_tensor(self.label78, device=self.device))
+
+    def reset(self, env_ids=None) -> None:
+        super().reset(env_ids)
+        for i in range(self.num_envs) if env_ids is None else [int(i) for i in env_ids]:
+            self._need_reset[i] = True
+            self._finished[i] = False
+
+
+@configclass
+class SonicJointTargetActionCfg(SonicTokenActionCfg):
+    class_type: type[ActionTerm] = SonicJointTargetAction
 
 
 # ------------------------------------------------------------------------------------------------ embodiment
@@ -281,6 +370,22 @@ class G1SonicEmbodiment(EmbodimentBase):
         self.event_config = G1SonicEventCfg()
 
 
+@configclass
+class G1SonicJointActionCfg:
+    sonic: ActionTermCfg = SonicJointTargetActionCfg(asset_name="robot")
+
+
+@register_asset
+class G1SonicJointEmbodiment(G1SonicEmbodiment):
+    """g1_sonic with 43-D joint-target actions (encoder in the loop) instead of sonic78 tokens."""
+
+    name = "g1_sonic_joint"
+
+    def __init__(self, enable_cameras: bool = False, initial_pose: Pose | None = None, **_):
+        super().__init__(enable_cameras, initial_pose)
+        self.action_config = G1SonicJointActionCfg()
+
+
 # ------------------------------------------------------------------------------------------------ replay environment
 @dataclass
 class G1SonicReplayEnvironmentCfg(ArenaEnvironmentCfg):
@@ -330,11 +435,17 @@ class G1SonicReplayEnvironment(ArenaEnvironmentFactory[G1SonicReplayEnvironmentC
 # ------------------------------------------------------------------------------------------------ replay policy
 @dataclass
 class SonicReplayPolicyCfg(PolicyCfg):
-    """Play the tokens and hands of a reference run's streamer.npz; record sim/sim_state.npz under out_dir."""
+    """Play the tokens and hands of a reference run's streamer.npz; record sim/sim_state.npz under out_dir.
+
+    mode "joint" (embodiment g1_sonic_joint) sends the streamer's joint_q29 + hands instead, finishes the term's
+    stream after the last reference tick and steps until it is drained (+1 tick) before writing; it also records the
+    term's label78, decoded token, applied hand target and encoder input per tick.
+    """
 
     ref_run: str = ""
     out_dir: str = ""
     settle_ticks: int = 150  # 3 s on the reference's first (planner) token before its tick 0
+    mode: str = "token"  # "token" | "joint"
 
 
 @register_policy
@@ -346,16 +457,32 @@ class SonicReplayPolicy(PolicyBase[SonicReplayPolicyCfg]):
         self.ref = dict(np.load(Path(config.ref_run) / "streamer.npz", allow_pickle=True))
         self.n_ticks = len(self.ref["token"])
         self.calls = 0
-        self.rec: dict[str, list] = {
-            k: [] for k in ("wall", "t", "body_q", "hand_q", "pelvis", "palm", "wrist_R", "torso_R")
-        }
+        keys = ["wall", "t", "body_q", "hand_q", "pelvis", "palm", "wrist_R", "torso_R"]
+        if config.mode == "joint":
+            keys += ["label78", "decoded_token", "applied_hands", "enc_input"]
+        elif config.mode != "token":
+            raise ValueError(f"mode must be token or joint, not {config.mode!r}")
+        self.rec: dict[str, list] = {k: [] for k in keys}
         self.done = False
+        self.finished_at = None  # joint mode: the call that finished the term's stream
+        self.drained_at = None  # joint mode: the first call that saw the stream drained
 
     def has_length(self) -> bool:
         return True
 
     def length(self) -> int:
-        return self.config.settle_ticks + self.n_ticks + 1
+        extra = (
+            LOOKAHEAD + 2 if self.config.mode == "joint" else 0
+        )  # drain the look-ahead buffer, then one tick
+        return self.config.settle_ticks + self.n_ticks + 1 + extra
+
+    def _wall(self, k: int) -> float:  # reference wall of tick k, extrapolated at 50 Hz outside the reference
+        w = self.ref["wall"]
+        return (
+            float(w[k])
+            if 0 <= k < len(w)
+            else float(w[0] + 0.02 * k if k < 0 else w[-1] + 0.02 * (k - len(w) + 1))
+        )
 
     def _record(self, env, wall: float):
         robot = env.unwrapped.scene["robot"]
@@ -385,6 +512,12 @@ class SonicReplayPolicy(PolicyBase[SonicReplayPolicyCfg]):
         r["palm"].append(palm)
         r["wrist_R"].append([rot(names.index(f"{s}_wrist_yaw_link")) for s in ("left", "right")])
         r["torso_R"].append(rot(names.index("torso_link")))
+        if self.config.mode == "joint":
+            term = env.unwrapped.action_manager.get_term("sonic")
+            r["label78"].append(term.label78[0].copy())
+            r["decoded_token"].append(term.decoded_token[0].copy())
+            r["applied_hands"].append(term.processed_actions[0, 29:].cpu().numpy().copy())
+            r["enc_input"].append(term.last_enc_input[0].copy())
 
     def _write(self):
         out = Path(self.config.out_dir) / "sim"
@@ -393,6 +526,8 @@ class SonicReplayPolicy(PolicyBase[SonicReplayPolicyCfg]):
         n = len(rec["wall"])
         # no floor-contact sensor and no table in this scene: contacts unknown (-1), table metrics empty
         rec.update(floor_contacts=np.full(n, -1), table_clear=np.full(n, np.nan), table_hits=np.zeros(n, int))
+        if self.finished_at is not None:
+            rec["finished_at_call"] = np.array(self.finished_at)
         np.savez(out / "sim_state.npz", **rec)
         np.savez(Path(self.config.out_dir) / "streamer.npz", **self.ref)
         (out / "termination.json").write_text(
@@ -402,14 +537,27 @@ class SonicReplayPolicy(PolicyBase[SonicReplayPolicyCfg]):
 
     def get_action(self, env, observation) -> torch.Tensor:
         k = self.calls - self.config.settle_ticks  # reference tick to send now
-        wall = self.ref["wall"]
-        if self.calls > 0:  # the state after the previous call's action; wall just after the tick it answers
-            prev = k - 1
-            self._record(env, (wall[prev] if prev >= 0 else wall[0] + 0.02 * prev) + 1e-6)
-        if k >= self.n_ticks and not self.done:
+        if (
+            self.calls > 0 and not self.done
+        ):  # the state after the previous call's action; wall just after its tick
+            self._record(env, self._wall(k - 1) + 1e-6)
+        if self.config.mode == "joint":
+            term = env.unwrapped.action_manager.get_term("sonic")
+            if k >= self.n_ticks and self.finished_at is None:
+                term.finish()
+                self.finished_at = self.calls
+            if self.finished_at is not None and self.drained_at is None and not term.pending().any():
+                self.drained_at = (
+                    self.calls
+                )  # the previous call's pop had the last target as its centre frame
+            elif self.drained_at is not None and not self.done:
+                self._write()  # one more tick: the decoder has used the last token (token delay 1)
+                self.done = True
+        elif k >= self.n_ticks and not self.done:
             self._write()
             self.done = True
         i = int(np.clip(k, 0, self.n_ticks - 1))
-        act = np.r_[self.ref["token"][i], self.ref["hands"][i]].astype(np.float32)
+        src = self.ref["joint_q29"] if self.config.mode == "joint" else self.ref["token"]
+        act = np.r_[src[i], self.ref["hands"][i]].astype(np.float32)
         self.calls += 1
         return torch.as_tensor(act, device=env.unwrapped.device).repeat(env.unwrapped.num_envs, 1)

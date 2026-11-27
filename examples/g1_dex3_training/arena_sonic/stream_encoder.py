@@ -17,11 +17,30 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from sonic_targets import ISAAC_FROM_MOTOR  # noqa: E402
+from sonic_targets import ACTION_NAMES, ISAAC_FROM_MOTOR  # noqa: E402
 
 LOOKAHEAD = 46
 DT = 0.02
 _ID4 = np.array([1.0, 0, 0, 0])
+HANDS = tuple(ACTION_NAMES[14:])  # dataset Dex3 order (= sim_scene.HANDS)
+# AutoData g1_ik_abs.yaml action[14:28] = Isaac Lab locomanip_pick_place pink_controller_cfg hand_joint_names
+AUTODATA_HAND_ORDER = tuple(
+    f"{n}_joint"
+    for n in ("left_hand_index_0", "left_hand_middle_0", "left_hand_thumb_0",
+              "right_hand_index_0", "right_hand_middle_0", "right_hand_thumb_0",
+              "left_hand_index_1", "left_hand_middle_1", "left_hand_thumb_1",
+              "right_hand_index_1", "right_hand_middle_1", "right_hand_thumb_1",
+              "left_hand_thumb_2", "right_hand_thumb_2")
+)  # fmt: skip
+_DATASET_FROM_AUTODATA = np.array([AUTODATA_HAND_ORDER.index(n) for n in HANDS])
+
+
+def autodata_to_dataset_hands(h: np.ndarray) -> np.ndarray:
+    return np.asarray(h)[..., _DATASET_FROM_AUTODATA]
+
+
+def dataset_to_autodata_hands(h: np.ndarray) -> np.ndarray:
+    return np.asarray(h)[..., np.argsort(_DATASET_FROM_AUTODATA)]
 
 
 def _qmul(a, b):
