@@ -8,7 +8,11 @@ and judged too, then Judge.final gives the verdict.
 
 Controllers
   replay  plays a reference run's logged ticks (its streamer.npz: tokens and hands as sent) with the bottle pinned
-          (--bottle x,y); the contact-physics check against the 5.1 harness's bottle-grid replays.
+          (--bottle x,y); the contact-physics check against the 5.1 harness's bottle-grid replays. --freeze_lift_cm C:
+          at lift_tick (the bottle's lowest point >= C - 1 cm above the case top, before the finish blend-out starts)
+          keep sending that tick's token and hands for --freeze_ticks, then stop; no lift by then: lift_shortfall,
+          no freeze. ctl_* in the trial npz: per watched tick (= det_* row) the sent token, hands and whether frozen;
+          lift_tick, window_end (exclusive), support_z, outcome.
   policy  sonic_policy_streamer.py's episode logic in sim time against sonic_policy_server.py (RemotePolicy):
           --start planner (rest on the planner token), --hold-rest-s, first chunk after --latency-s of rest ticks,
           1 s blend in, replan every --replan-s with chunks applied --latency-s after their observation (cross-fade
@@ -54,6 +58,10 @@ def add_args(p):
         "--ref_root",
         help="x,y,yaw_deg: the reference robot's settled pelvis pose (default: REF_ROOT, the mean)",
     )
+    p.add_argument(
+        "--freeze_lift_cm", type=float, default=0.0, help="replay: hold test at this lift (0 = off)"
+    )
+    p.add_argument("--freeze_ticks", type=int, default=100)
     p.add_argument("--trials", type=int, default=1)
     p.add_argument("--first_trial", type=int, default=0)
     p.add_argument(
@@ -151,6 +159,14 @@ class Sim:
         return self._t(self.bottle.data.root_link_pos_w) - self.origin, self._t(
             self.bottle.data.root_link_quat_w
         )[[3, 0, 1, 2]]
+
+    def bottle_low_z(self) -> float:
+        """The bottle's lowest point (env frame), as HoldDetector computes it."""
+        import isaac_scene as isc
+
+        b, (w, x, y, z) = self.bottle_state()
+        cos_t = abs(1 - 2 * (x * x + y * y))
+        return float(b[2] - (isc.BOTTLE_H / 2 * cos_t + isc.BOTTLE_R * np.sqrt(max(0.0, 1 - cos_t * cos_t))))
 
     def floor_contacts(self) -> int:
         f = self.wp.to_torch(self.feet.data.net_forces_w)[0].cpu().numpy()
@@ -378,16 +394,52 @@ class ReplayController:
     def __init__(self, args):
         self.ref = np.load(Path(args.ref_run) / "streamer.npz", allow_pickle=True)
         self.stand_token = planner_token(str(Path(args.ref_run) / "streamer.npz"))
+        self.freeze_m, self.freeze_ticks = args.freeze_lift_cm / 100, args.freeze_ticks
         self.log: dict = {}
 
     def run(self, sim, watch) -> str:
-        for tok, hands, phase in zip(self.ref["token"], self.ref["hands"], self.ref["phase"], strict=True):
+        import isaac_scene as isc
+
+        self.log = {"support_z": isc.TABLE_TOP_Z, "freeze_lift_m": self.freeze_m, "bottle_h": isc.BOTTLE_H,
+                    "bottle_r": isc.BOTTLE_R}  # fmt: skip
+        lift = None
+        finish = False
+        for i, (tok, hands, phase) in enumerate(
+            zip(self.ref["token"], self.ref["hands"], self.ref["phase"], strict=True)
+        ):
+            finish |= str(phase) == "blend out"
             sim.step(tok, hands)
             watch(str(phase))
-        return "completed"
+            self._log(tok, hands, False)
+            if (
+                self.freeze_m
+                and lift is None
+                and not finish
+                and sim.bottle_low_z() - isc.TABLE_TOP_Z >= self.freeze_m - 0.01
+            ):
+                lift = i
+                break
+        if not self.freeze_m:
+            return "completed"
+        if lift is None:
+            self.log.update(outcome="lift_shortfall", lift_tick=-1, window_end=-1)
+            return "lift_shortfall"
+        for _ in range(self.freeze_ticks):  # the lift tick's command, held
+            sim.step(tok, hands)
+            watch("frozen")
+            self._log(tok, hands, True)
+        self.log.update(outcome="frozen", lift_tick=lift, window_end=lift + 1 + self.freeze_ticks)
+        return "frozen"
+
+    def _log(self, tok, hands, frozen):
+        for k, v in (("token", tok), ("hands", hands), ("frozen", frozen)):
+            self.log.setdefault(k, []).append(v)
 
     def summary(self):
-        return {"ticks": int(len(self.ref["token"]))}
+        out = {"ticks": int(len(self.log.get("token", self.ref["token"])))}
+        if self.freeze_m:
+            out.update({k: self.log[k] for k in ("outcome", "lift_tick", "window_end")})
+        return out
 
 
 class PolicyController:
