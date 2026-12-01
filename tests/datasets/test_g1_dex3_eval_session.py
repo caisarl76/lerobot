@@ -186,6 +186,20 @@ def test_gate_verdict_does_not_consume_a_half_written_file(tmp_path):
     assert waited >= 0.15
 
 
+def test_ended_roundtrip_and_clear(tmp_path):
+    es.write_ended(tmp_path, 3, "watchdog: arm speed")
+    assert es.read_ended(tmp_path, 2) is None
+    assert es.read_ended(tmp_path, 3) == "watchdog: arm speed"
+    assert es.read_ended(tmp_path, 3) is None  # consumed
+
+
+def test_clear_trial_files(tmp_path):
+    for name in ("ended.4", "stop.4", "settled.4", "verdict.4", "ended.5"):
+        (tmp_path / name).write_text("x")
+    es.clear_trial_files(tmp_path, 4)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["ended.5"]
+
+
 # --end-on-handover: one pick-and-handover attempt per trial (s17, 2026-10-23: second attempts in a trial are slower and
 # less accurate because the training episodes end ~2 s after the release)
 OPEN, CLOSED = 0.0, 0.38  # mean of the 7 measured right-hand joints, open vs closed around the bottle
