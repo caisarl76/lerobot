@@ -10,6 +10,11 @@ solve from DEFAULT -> 2 s linear ramp from DEFAULT -> 2 s hold, then the look-ah
 palm point and wrist rotation against fk(solution) placed at the solve-time pelvis pose (env frame; includes base
 sway), also against the current pelvis pose (arm tracking alone). Gate per hand: converged >= 90 % of total,
 tracked (palm <= 3 cm, wrist <= 10 deg, env frame) >= 90 % of converged.
+--correct N (closed loop, user decision 2026-12-01): after the hold, N times: measure palm and wrist against the
+original env-frame target, add the error to a running correction (position; rotation about the palm point), re-solve
+IK from the current solution at the current pelvis pose, 1 s ramp to it, --corr_hold ticks hold (default 100). The
+error enters the correction scaled by --corr_gain (default 1.0; rotation scaled on its axis-angle). Then drained and
+measured as above against the same original target.
 """
 
 import json
@@ -24,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from g1_ik import DEFAULT_Q29, G1IK, SIDES, env_pose_to_pelvis  # noqa: E402
 from sonic_roundtrip_audit import BODY_NAMES  # noqa: E402  motor order
 
-SETTLE, RAMP, HOLD = 50, 100, 100
+SETTLE, RAMP, HOLD, CORR_RAMP = 50, 100, 100, 50
 PALM_DOWN = {"right": np.array([[1.0, 0, 0], [0, 0, 1], [0, -1, 0]]), "left": np.array([[1.0, 0, 0], [0, 0, -1], [0, 1, 0]])}  # fmt: skip
 ELBOW = {s: BODY_NAMES.index(f"{s}_elbow_joint") for s in SIDES}  # motor order
 
@@ -45,10 +50,20 @@ def rz(yaw):
 
 
 def rot_to_xyzw(r):
-    w = np.sqrt(max(1e-12, 1 + np.trace(r))) / 2
-    return np.array(
-        [(r[2, 1] - r[1, 2]) / (4 * w), (r[0, 2] - r[2, 0]) / (4 * w), (r[1, 0] - r[0, 1]) / (4 * w), w]
-    )
+    from freeze_check import rot_to_xyzw as many  # Shepperd: stable at any angle
+
+    return many(np.asarray(r)[None])[0]
+
+
+def rot_scale(r, g):
+    """The rotation r scaled on its axis-angle by g (g = 1: r)."""
+    ang = np.arccos(np.clip((np.trace(r) - 1) / 2, -1, 1))
+    if ang < 1e-9:
+        return np.eye(3)
+    axis = np.array([r[2, 1] - r[1, 2], r[0, 2] - r[2, 0], r[1, 0] - r[0, 1]]) / (2 * np.sin(ang))
+    k = np.array([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]])
+    a = g * ang
+    return np.eye(3) + np.sin(a) * k + (1 - np.cos(a)) * k @ k
 
 
 def quat_xyzw_to_rot(q):
@@ -142,6 +157,36 @@ def run(args):
                 step(start43 + (goal - start43) * k / RAMP)
             for _ in range(HOLD):
                 step(goal)
+            corr_p, corr_r = np.zeros((n, 3)), np.tile(np.eye(3), (n, 1, 1))
+            for it in range(1, args.correct + 1):
+                p, q, _ = state()
+                new = goal.copy()
+                for i, (side, *_rest) in enumerate(batch):
+                    if tgt_env[i] is None:
+                        continue
+                    t, sol0 = tgt_env[i]
+                    want, w0 = pel0[i] @ t, pel0[i] @ ik.fk(sol0)[side]  # palm point / wrist, env frame
+                    pal, wr = p[i, palm_i[side]].mean(0), quat_xyzw_to_rot(q[i, wrist_i[side]])
+                    corr_p[i] += args.corr_gain * (want[:3, 3] - pal)
+                    corr_r[i] = rot_scale(want[:3, :3] @ wr.T, args.corr_gain) @ corr_r[i]
+                    off = w0[:3, :3].T @ (want[:3, 3] - w0[:3, 3])  # palm point in the wrist frame
+                    r_cmd = corr_r[i] @ w0[:3, :3]
+                    pos_cmd = want[:3, 3] + corr_p[i] - r_cmd @ off
+                    tgt = env_pose_to_pelvis(
+                        pos_cmd, rot_to_xyzw(r_cmd), p[i, pel_i], q[i, pel_i][[3, 0, 1, 2]]
+                    )
+                    sol, _ = ik.solve({side: tgt}, goal[i, :29].astype(np.float64))
+                    rows[start + i][f"corr{it}_palm_cm_before"] = 100 * float(
+                        np.linalg.norm(want[:3, 3] - pal)
+                    )
+                    rows[start + i][f"corr{it}_ik_ok"] = sol is not None
+                    if sol is not None:
+                        new[i, :29] = sol
+                for k in range(1, CORR_RAMP + 1):
+                    step(goal + (new - goal) * k / CORR_RAMP)
+                for _ in range(args.corr_hold):
+                    step(new)
+                goal = new
             term.finish()
             while term.pending().any():
                 step(goal)
@@ -162,6 +207,7 @@ def run(args):
                     r[f"palm_cm_{frame}"] = 100 * float(np.linalg.norm(pal - want[:3, 3]))
                     r[f"wrist_deg_{frame}"] = angle(wr.T @ want[:3, :3])
                 r["elbow_sim_minus_ik_rad"] = float(jq[i, elbow_j[side]] - sol[ELBOW[side]])
+                r["elbow_sim_minus_cmd_rad"] = float(jq[i, elbow_j[side]] - goal[i, ELBOW[side]])
             print(f"[ik_gate] {start + len(batch)}/{len(targets)}", flush=True)
         out = Path(args.out)
         out.mkdir(parents=True, exist_ok=True)
@@ -196,6 +242,13 @@ def check(out):
 
 def add_args(p):
     p.add_argument("--out", required=True)
+    p.add_argument(
+        "--correct", type=int, default=0, help="closed-loop corrections after the hold (0 = open loop)"
+    )
+    p.add_argument("--corr_gain", type=float, default=1.0)
+    p.add_argument(
+        "--corr_hold", type=int, default=HOLD, help="ticks held after each correction before measuring"
+    )
     return p
 
 
