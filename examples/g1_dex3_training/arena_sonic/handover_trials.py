@@ -182,6 +182,36 @@ class Sim:
             self._t(self.robot.data.body_link_pos_w)[self.foot_ids] - self.origin
         )
 
+    def hold_detectors(self) -> dict | None:
+        """Per-hand HoldDetector on the bottle, started now (after placement: the support is where it stands)."""
+        from arena_sonic.g1_robot import SIDES, HoldDetector
+
+        if "bottle_touch" not in self.u.scene.keys():  # noqa: SIM118
+            return None
+        holds = {s: HoldDetector(self.env, s, "bottle") for s in SIDES}
+        for h in holds.values():
+            h.reset()
+        return holds
+
+    def record_hold(self, rec: dict, holds: dict | None):
+        """det_* per watched tick: finger + case force columns (N), touching/grasped per hand (left, right), deepest
+        finger penetration and the case separation (m, last substep), bottle lowest point (z, env frame)."""
+        from arena_sonic.g1_robot import max_penetration_m, min_separation_m, touch_forces
+        from arena_sonic.handover import CASE_COL
+
+        if holds is None:
+            return
+        states = [h.update() for h in holds.values()]
+        rec.setdefault("det_t", []).append(self.t)
+        rec.setdefault("det_force", []).append(touch_forces(self.env, "bottle")[0].cpu().numpy())
+        rec.setdefault("det_touching", []).append([bool(t[0]) for t, _ in states])
+        rec.setdefault("det_grasped", []).append([bool(g[0]) for _, g in states])
+        rec.setdefault("det_penetration_m", []).append(float(max_penetration_m(self.env, "bottle")[0]))
+        rec.setdefault("det_case_sep_m", []).append(
+            float(min_separation_m(self.env, "bottle", [CASE_COL])[0])
+        )
+        rec.setdefault("det_bottle_low_z", []).append(float(next(iter(holds.values())).low_z()[0]))
+
     # ---- camera
     def image(self, jpeg: bool = False):
         """The head frame as the policy receives it: RGB render (composited over COMPOSITE_BG), JPEG'd by the camera
@@ -299,6 +329,7 @@ def run_trial(sim: Sim, args, trial: int, controller) -> dict:
         xy = isc.sample_bottle_xy(args.trial_seed + trial, centre, jitter).tolist()
     xy_world = sim.place_bottle(xy)
     root0 = sim.root_pose2d()
+    holds = sim.hold_detectors()
     judge = Judge({**task["judge"], "table_top_z": isc.TABLE_TOP_Z})
     judge.table_xy = sim.from_ref(task["table_xy_world"])[
         0
@@ -312,6 +343,7 @@ def run_trial(sim: Sim, args, trial: int, controller) -> dict:
         sim.record(rec, phase)
         if args.save_frames and sim.cam is not None and len(rec["t"]) % args.save_frames == 0:
             frames.append((sim.t, phase, sim.image(jpeg=True)))
+        sim.record_hold(rec, holds)
         pel, pq = sim.pelvis()
         fell = fall.update(sim.t, pq, pel[2], sim.floor_contacts())
         b, bq = sim.bottle_state()

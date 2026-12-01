@@ -5,7 +5,9 @@ Same objects and looks as isaac_scene.py, whose constants and helpers it reuses:
 body, shoulder cone, neck and cap colliders; water core and green-yellow cap looks), a 1 mm grey floor slab over the
 ground plane, a 1200 dome light, the robot's metal / dark / black-Dex3 looks and the D435i head camera. COMPOSITE_BG
 (a real head frame .npy) adds instance segmentation to the camera so trials can composite the rendered robot and bottle
-over it (isaac_scene.composite). Foot contacts come from a contact sensor on the ankle-roll links.
+over it (isaac_scene.composite). Foot contacts come from a contact sensor on the ankle-roll links. The bottle carries
+`bottle_touch` (g1_robot): force columns = the Dex3 hand links (g1_robot.HAND_LINKS), then the case; with contact
+points tracked, so its PhysX view gives separations. BOTTLE_MASS_KG (default 0.5) overrides the bottle mass.
 """
 
 from __future__ import annotations
@@ -23,10 +25,12 @@ from isaaclab_arena.assets.register import register_environment
 from isaaclab_arena.environments.arena_environment_factory import ArenaEnvironmentCfg, ArenaEnvironmentFactory
 from isaaclab_arena.utils.pose import Pose
 
+from arena_sonic.g1_robot import HAND_LINKS, hand_filter_exprs  # noqa: E402
 from arena_sonic.g1_sonic import STAND_Z, _control_50hz  # noqa: E402
 
 PARK_CASE = (10.0, 0.0, isc.CASE[2] / 2)
 PARK_BOTTLE = (10.0, 2.0, isc.BOTTLE_H / 2)
+CASE_COL = len(HAND_LINKS)  # bottle_touch column of the case
 
 
 def spawn_bottle(prim_path: str, cfg, translation=None, orientation=None, **kwargs):
@@ -101,7 +105,8 @@ def add_handover_objects(env_cfg):
             radius=isc.BOTTLE_R,
             height=isc.BOTTLE_H,
             rigid_props=sim_utils.RigidBodyPropertiesCfg(),
-            mass_props=sim_utils.MassPropertiesCfg(mass=0.5),
+            mass_props=sim_utils.MassPropertiesCfg(mass=float(os.environ.get("BOTTLE_MASS_KG", "0.5"))),
+            activate_contact_sensors=True,
             visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.72, 0.76, 0.78), roughness=0.05),
         ),
         init_state=RigidObjectCfg.InitialStateCfg(pos=PARK_BOTTLE),
@@ -118,6 +123,12 @@ def add_handover_objects(env_cfg):
         spawn=sim_utils.DomeLightCfg(intensity=float(os.environ.get("DOME_LIGHT", "1200"))),
     )
     scene.feet = ContactSensorCfg(prim_path="{ENV_REGEX_NS}/Robot/.*_ankle_roll_link")
+    scene.bottle_touch = ContactSensorCfg(
+        prim_path="{ENV_REGEX_NS}/Bottle",
+        filter_prim_paths_expr=[*hand_filter_exprs(), "{ENV_REGEX_NS}/Table"],
+        track_contact_points=True,  # makes the view keep per-contact data (separations)
+        max_contact_data_count_per_prim=256,
+    )
     # before the physics view exists: editing the stage later invalidates it
     env_cfg.events.robot_looks = EventTerm(func=lambda env, env_ids: bind_robot_looks(), mode="prestartup")
     return env_cfg
