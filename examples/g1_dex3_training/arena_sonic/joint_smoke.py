@@ -20,11 +20,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sonic_roundtrip_audit import BODY_NAMES, DEFAULT  # noqa: E402
 from sonic_targets import ISAAC_FROM_MOTOR  # noqa: E402
-from stream_encoder import LOOKAHEAD  # noqa: E402
+from stream_encoder import LOOKAHEAD, anchor_heading_6d  # noqa: E402
 
 RSP = BODY_NAMES.index("right_shoulder_pitch_joint")  # motor order
 RSP_ISAAC = int(np.flatnonzero(np.asarray(ISAAC_FROM_MOTOR) == RSP)[0])  # encoder rows are in Isaac order
 ANCHOR = slice(584, 644)
+ID4 = np.array([1.0, 0, 0, 0])
 RESET_JOINT, RESET_QUEUE = 150, 20
 
 
@@ -72,7 +73,8 @@ def run(args):
         robot = u.scene["robot"]
         tokens = np.load(Path(args.ref) / "streamer.npz", allow_pickle=True)["token"] if args.ref else None
         ticks, reset_at = (300, RESET_JOINT) if args.check == "joint" else (40, RESET_QUEUE)
-        rec = {k: [] for k in ("sent", "decoded", "applied", "enc_input", "pelvis_z")}
+        rec = {k: [] for k in ("sent", "decoded", "applied", "enc_input", "pelvis_z", "stream_reset", "root_quat",
+                               "init_quat")}  # fmt: skip
         for k in range(ticks):
             if k == reset_at and n > 1:
                 u._reset_idx(torch.tensor([1], device=dev))
@@ -83,6 +85,9 @@ def run(args):
             rec["applied"].append(term.processed_actions[:, 29:].cpu().numpy().copy())
             if args.check == "joint":
                 rec["enc_input"].append(term.last_enc_input.copy())
+                rec["stream_reset"].append(term.stream_reset.copy())
+                rec["root_quat"].append(term.last_root_quat.copy())
+                rec["init_quat"].append(np.stack([term.init_quat(i) for i in range(n)]))
             rec["pelvis_z"].append(wp.to_torch(robot.data.root_link_pos_w)[:, 2].cpu().numpy().copy())
         out = Path(args.out)
         out.mkdir(parents=True, exist_ok=True)
@@ -137,9 +142,20 @@ def check_joint(one, two):
     )
     tok_off, hand_off = queue_relations(b["sent"], b["decoded"], b["applied"], [(r, 1)])
     z = float(np.abs(a["pelvis_z"][100:, 0] - 0.787).max())
+    extra = {}
+    if "stream_reset" in b and len(b["stream_reset"]):  # records from 2026-12-01 on
+        want = np.zeros(b["stream_reset"].shape, bool)
+        want[0], want[r, 1] = True, True  # both envs start at row 0; env 1 is reset alone at row r
+        extra["stream_reset_matches_schedule"] = bool(np.array_equal(b["stream_reset"], want))
+        exp = np.stack([[anchor_heading_6d(q, iq, np.tile(ID4, (10, 1)), ID4) for q, iq in zip(qs, iqs, strict=True)]
+                        for qs, iqs in zip(b["root_quat"], b["init_quat"], strict=True)])  # fmt: skip
+        extra["anchor_vs_own_root_max_err"] = float(np.abs(b["enc_input"][:, :, ANCHOR] - exp).max())
+        ok_extra = extra["stream_reset_matches_schedule"] and extra["anchor_vs_own_root_max_err"] <= 1e-6
+    else:
+        ok_extra = True
     ok = env0_err <= 1e-6 and anchor_err <= 0.01 and a_rows_after == 0 and b_err <= 1e-6 and a_rows_before > 0
-    ok &= tok_off == 0 and hand_off == 0
-    return {"pass": bool(ok), "env0_enc_input_max_err_1env_vs_2env": env0_err, "env0_anchor_max_err": anchor_err,
+    ok &= tok_off == 0 and hand_off == 0 and ok_extra
+    return {"pass": bool(ok), **extra, "env0_enc_input_max_err_1env_vs_2env": env0_err, "env0_anchor_max_err": anchor_err,
             "env1_rows_with_pose_a_after_reset": a_rows_after, "env1_max_err_to_pose_b_after_reset": b_err,
             "env1_rows_all_pose_a_before_reset": a_rows_before, "token_rows_off": tok_off,
             "hand_rows_off": hand_off, "env0_sweep_pelvis_z_max_dev_m": z}  # fmt: skip

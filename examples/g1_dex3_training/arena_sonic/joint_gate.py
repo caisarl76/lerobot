@@ -9,19 +9,26 @@ score ROOT EP [EP ...]       ROOT/<ep>_{ref,token,joint,labels,yaw90}, ROOT/kick
 Gates (plan 2026-11-27, Task 4). Shifts are fixed; the best of +-3 ticks is reported for diagnosis only.
 G1 encoder input = offline input (anchor block aside) at row j <-> reference tick j - LOOKAHEAD - settle; recorded
    anchor = anchor_heading_6d(quaternion used, stream-reset quaternion); quaternion used = pelvis of the previous row;
-   the stream-reset (init) quaternion is constant within a stream and equals the quaternion used on its first row.
+   the stream-reset (init) quaternion is constant within a stream and equals the quaternion used on its first row;
+   every sent token = the encoding of that row's recorded encoder input; sent hands at the reference's centre rows =
+   the reference hands.
 G2 (a) decoded_token[j] == label78[j-1, :64] (label78[j, :64] on a stream's first row: row 0, or a recorded
-   stream_reset), applied hands == label78[j, 64:];
-   (b) token replay of label78 (settle 0) vs the joint run, same rows: palm p95 <= 0.2 cm, shift 0 best.
+   stream_reset; row 0 must be flagged), applied hands == label78[j, 64:];
+   (b) token replay (settle 0) of exactly the sent label78 (the replay's input file is checked; a new-layout joint
+   run writes it as its own streamer.npz) vs the joint run: same length, covering the reference + LOOKAHEAD + the last
+   decode; palm p95 and max <= 0.2 cm over every row; shift 0 best of -3..3 on the common interior rows.
 G3 the joint run's encoder inputs with the anchor set to identity re-encode to the offline tokens exactly (the two
-   paths differ only through the anchor); the in-loop anchor's heading feedback must not make the yaw drift worse
-   than the offline token run's (|joint| <= |token|, start to end); palm p95 vs the offline token run (joint row =
+   paths differ only through the anchor); the in-loop anchor's heading feedback must not make the yaw excursion worse
+   than the offline token run's (max |yaw(t) - yaw(0)|, wrapped); palm p95 vs the offline token run (joint row =
    token row + LOOKAHEAD) <= 2.0 cm. The in-loop anchor follows the robot's yaw drift (2-2.5 deg on ep27/35), the
    offline one stays identity, which moves the palm ~1.3 cm p95 (gate run 2026-12-01; the plan's 1.0 cm assumed less):
-   in-loop labels and offline-converted labels are not interchangeable.
+   in-loop labels and offline-converted labels are not interchangeable. 2.0 cm is a regression bound set after
+   seeing these two episodes; whether it is good enough for grasping is decided by the Tasks 6-8 grasp results.
 G4 yaw kick of 10 deg: the anchor's yaw changes by -10 +- 0.5 deg across the kick row; the robot turns back >= 3 deg
-   within 50 ticks; pelvis within 3 cm of its own mean height over the 50 ticks before the kick.
-G5 joint run spawned at yaw 90 vs yaw 0, same rows: palm p95 <= 1.0 cm, root yaw change within 3 deg.
+   within 50 ticks (wrapped; a single-kick regression bound); pelvis within 3 cm of its own mean height over the 50
+   ticks before the kick (measures the kick's effect, not standing height).
+G5 joint run spawned at yaw 90 vs yaw 0: recorded initial yaw difference 90 +- 1 deg, same length and coverage as G2b,
+   palm p95 <= 1.0 cm over every row, root yaw change within 3 deg.
 """
 
 import json
@@ -108,6 +115,24 @@ def compare(a, rows_a, b, rows_b):
     return fixed, min(by_shift, key=by_shift.get), by_shift
 
 
+def compare_same_rows(a, b, need):
+    """Two runs of the same commands, row for row. Both must have the same length and cover `need` rows (the
+    reference + look-ahead + the last decode); palm error over every row; shifts -3..3 over the interior rows where
+    every candidate is valid. Returns (lengths_ok, fixed, best_shift, p95_by_shift)."""
+    n = len(a["pelvis"])
+    if len(b["pelvis"]) != n or n < need:
+        return False, None, None, {}
+    pa, pb = local_palms(a, np.arange(n)), local_palms(b, np.arange(n))
+    inner = np.arange(3, n - 3)
+    by = {k: diff(pa[inner], pb[inner + k])["p95"] for k in range(-3, 4)}
+    best = 0 if by[0] <= min(by.values()) else min(by, key=by.get)
+    return True, diff(pa, pb), best, by
+
+
+def yaw_wrap(d):
+    return (np.asarray(d) + 180) % 360 - 180
+
+
 def yaw_deg(q_wxyz):
     w, x, y, z = np.asarray(q_wxyz).T
     return np.degrees(np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
@@ -118,7 +143,7 @@ def anchor_yaw_deg(enc_input_row):
     return float(np.degrees(np.arctan2(a60[2], a60[0])))  # m10, m00 of the first anchor frame
 
 
-def g1(j, ref):
+def g1(j, ref, enc=None):
     settle = int(j["settle_ticks"])
     n = len(ref["hands"])
     a28 = np.c_[ref["joint_q29"][:, 15:], ref["hands"]]
@@ -136,16 +161,47 @@ def g1(j, ref):
     quat_err = float(np.abs(j["root_quat_used"][1:] - j["pelvis"][:-1, 3:7]).max())  # read = recorded pelvis
     dev = float(np.abs(j["enc_input"][:, 584:644] - np.tile([1, 0, 0, 1, 0, 0], 10)).max())
     init_err = init_quat_err(j)
-    ok = input_err <= 1e-5 and anchor_err <= 1e-6 and quat_err <= 1e-6 and init_err <= 1e-6
+    tok_err = sent_token_err(j, enc) if enc is not None else None
+    hand_err = sent_hands_err(j, ref)
+    ok = (
+        input_err <= 1e-5 and anchor_err <= 1e-6 and quat_err <= 1e-6 and init_err <= 1e-6 and hand_err == 0.0
+    )
+    ok &= tok_err is None or tok_err == 0.0
     return {"pass": ok, "input_max_err": input_err, "anchor_max_err": anchor_err, "quat_read_max_err": quat_err,
-            "init_quat_max_err": init_err, "anchor_max_dev_from_identity": dev}  # fmt: skip
+            "init_quat_max_err": init_err, "sent_token_vs_encoded_input_max_err": tok_err,
+            "sent_hands_vs_ref_max_err": hand_err, "anchor_max_dev_from_identity": dev}  # fmt: skip
 
 
 def stream_starts(j):
-    """Rows that are an env's first tick of a stream: the recorded flag, or row 0 alone in records without it."""
+    """Rows that are an env's first tick of a stream: the recorded flag (row 0 must be one), or row 0 alone in
+    records without it."""
     if "stream_reset" in j:
-        return np.asarray(j["stream_reset"], bool)
+        s = np.asarray(j["stream_reset"], bool)
+        if not s[0]:
+            raise ValueError("stream_reset: row 0 is not a stream start")
+        return s
     return np.arange(len(j["label78" if "label78" in j else "root_quat_used"])) == 0
+
+
+def sent_token_err(j, enc):
+    """The sent token of every tick must be the encoding of that tick's recorded encoder input."""
+    return float(np.abs(enc.encode(j["enc_input"].astype(np.float32)) - j["label78"][:, :64]).max())
+
+
+def sent_hands_err(j, ref):
+    """The sent hands at the reference's centre rows (settle + LOOKAHEAD + i) must be the reference hands."""
+    i = np.arange(len(ref["hands"]))
+    return float(np.abs(j["label78"][int(j["settle_ticks"]) + LOOKAHEAD + i, 64:] - ref["hands"]).max())
+
+
+def initial_yaw_diff_deg(a, b):
+    return float(yaw_wrap(yaw_deg(b["pelvis"][0, 3:7]) - yaw_deg(a["pelvis"][0, 3:7])))
+
+
+def yaw_dev_max_deg(sim):
+    """Largest |yaw(t) - yaw(0)| over the run (wrapped): sees a large excursion that returns by the end."""
+    y = yaw_deg(sim["pelvis"][:, 3:7])
+    return float(np.abs(yaw_wrap(y - y[0])).max())
 
 
 def init_quat_err(j):
@@ -180,9 +236,9 @@ def kick_scores(k):
     """Yaw kick: the anchor follows it (-10 deg across the kick row), the heading feedback turns the robot back
     >= 3 deg within 50 ticks, and the pelvis stays within 3 cm of its own height before the kick."""
     kick = int(k["yaw_kick_tick"])  # rec row kick = state after the first step with the kicked root
-    ay = anchor_yaw_deg(k["enc_input"][kick]) - anchor_yaw_deg(k["enc_input"][kick - 1])
+    ay = float(yaw_wrap(anchor_yaw_deg(k["enc_input"][kick]) - anchor_yaw_deg(k["enc_input"][kick - 1])))
     yaw = yaw_deg(k["pelvis"][:, 3:7])
-    back = float(yaw[kick] - yaw[kick + 50])
+    back = float(yaw_wrap(yaw[kick] - yaw[kick + 50]))
     z0 = float(k["pelvis"][kick - 51 : kick - 1, 2].mean())  # row kick-1 already has the kicked root
     z_dev = float(np.abs(k["pelvis"][kick:, 2] - z0).max())
     return {"pass": abs(ay + 10) <= 0.5 and back >= 3.0 and z_dev <= 0.03, "anchor_yaw_change_deg": ay,
@@ -202,29 +258,43 @@ def score(root, eps):
         ref = dict(np.load(root / f"{ep}_ref" / "streamer.npz", allow_pickle=True))
         t, j, lab, y90 = (load(root / f"{ep}_{m}") for m in ("token", "joint", "labels", "yaw90"))
         n, settle = len(ref["hands"]), int(j["settle_ticks"])
-        r = {"G1": g1(j, ref), "G2a": g2a(j)}
-        rows = np.arange(min(len(j["pelvis"]), len(lab["pelvis"])))
-        fixed, best, _ = compare(j, rows, lab, rows)
-        r["G2b"] = {"pass": fixed["p95"] <= 0.2 and best == 0, "palm_cm": fixed, "best_shift": best}
+        need = settle + LOOKAHEAD + n + 1  # every reference tick as the centre frame, then its decode
+        r = {"G1": g1(j, ref, enc), "G2a": g2a(j)}
+        # G2b replays exactly what the joint run sent: the replay's input is the recorded label78; a new-layout
+        # joint run (stream_reset recorded) also writes that file as its own streamer.npz (what downstream opens)
+        lab_in = np.load(root / f"{ep}_labels" / "streamer.npz", allow_pickle=True)
+        replayed_sent = np.array_equal(np.c_[lab_in["token"], lab_in["hands"]], j["label78"])
+        own = None
+        if "stream_reset" in j:
+            js = np.load(root / f"{ep}_joint" / "streamer.npz", allow_pickle=True)
+            own = bool(np.array_equal(np.c_[js["token"], js["hands"]], j["label78"]))
+        lengths_ok, fixed, best, by = compare_same_rows(j, lab, need)
+        r["G2b"] = {"pass": lengths_ok and replayed_sent and own is not False and fixed["p95"] <= 0.2
+                    and fixed["max"] <= 0.2 and best == 0, "rows": [len(j["pelvis"]), len(lab["pelvis"]), need],
+                    "replay_input_is_sent_label78": replayed_sent, "joint_streamer_is_sent_label78": own,
+                    "palm_cm": fixed, "best_shift": best, "p95_by_shift": by}  # fmt: skip
         trows = np.arange(n) + int(t["settle_ticks"])
         fixed, best, by = compare(t, trows, j, trows - int(t["settle_ticks"]) + settle + LOOKAHEAD)
         tok_err = identity_anchor_token_err(j, ref, enc)
         anchor = j["enc_input"][:, 584:644]
         drift = {"joint": yaw_change_deg(j), "token": yaw_change_deg(t)}
+        dev = {"joint": yaw_dev_max_deg(j), "token": yaw_dev_max_deg(t)}
         r["G3"] = {
-            "pass": tok_err == 0.0 and abs(drift["joint"]) <= abs(drift["token"]) and fixed["p95"] <= 2.0,
+            "pass": tok_err == 0.0 and dev["joint"] <= dev["token"] and fixed["p95"] <= 2.0,
             "identity_anchor_token_max_err": tok_err,
+            "yaw_dev_max_deg": dev,
             "yaw_change_deg": drift,
             "anchor_yaw_max_deg": float(np.abs(np.degrees(np.arctan2(anchor[:, 2], anchor[:, 0]))).max()),
             "palm_cm_vs_offline_token_run": fixed,
             "best_shift_vs_lookahead": best,
             "p95_by_shift": by,
         }
-        rows = np.arange(min(len(j["pelvis"]), len(y90["pelvis"])))
-        fixed, _, _ = compare(j, rows, y90, rows)
+        lengths_ok, fixed, _, _ = compare_same_rows(j, y90, need)
         dyaw = [yaw_change_deg(s) for s in (j, y90)]
-        r["G5"] = {"pass": fixed["p95"] <= 1.0 and abs(dyaw[0] - dyaw[1]) <= 3, "palm_cm": fixed,
-                   "yaw_change_deg": dyaw}  # fmt: skip
+        spawn = initial_yaw_diff_deg(j, y90)
+        r["G5"] = {"pass": lengths_ok and abs(spawn - 90) <= 1.0 and fixed["p95"] <= 1.0 and abs(dyaw[0] - dyaw[1]) <= 3,
+                   "initial_yaw_diff_deg": spawn, "rows": [len(j["pelvis"]), len(y90["pelvis"]), need],
+                   "palm_cm": fixed, "yaw_change_deg": dyaw}  # fmt: skip
         out["episodes"][ep] = r
         ok &= all(v["pass"] for v in r.values())
     k = load(root / "kick")

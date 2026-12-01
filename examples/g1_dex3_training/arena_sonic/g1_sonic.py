@@ -187,6 +187,7 @@ class SonicJointTargetAction(SonicTokenAction):
         self._streams = [StreamEncoderInputs() for _ in range(self.num_envs)]
         self._need_reset = np.ones(self.num_envs, bool)
         self._finished = np.zeros(self.num_envs, bool)
+        self._last_pushed = np.zeros((self.num_envs, JOINT_ACTION_DIM))
         self._raw43 = torch.zeros(self.num_envs, JOINT_ACTION_DIM, device=self.device)
         self.lookahead_ticks = LOOKAHEAD
         self.last_q43 = np.zeros((self.num_envs, JOINT_ACTION_DIM))
@@ -232,6 +233,12 @@ class SonicJointTargetAction(SonicTokenAction):
                 self._need_reset[i] = False
             if not self._finished[i]:
                 st.push(a[i, :29], a[i, 29:])
+                self._last_pushed[i] = a[i]
+            elif not np.array_equal(a[i], self._last_pushed[i]):
+                raise RuntimeError(
+                    f"env {i}: a new joint target after finish() would be ignored; reset the env or finish only "
+                    "at the end of the episode"
+                )
             self.last_enc_input[i], hands[i] = st.pop(quat[i])
         self.last_q43 = a.copy()
         self.last_root_quat = quat.copy()
@@ -569,7 +576,15 @@ class SonicReplayPolicy(PolicyBase[SonicReplayPolicyCfg]):
         if self.finished_at is not None:
             rec["finished_at_call"] = np.array(self.finished_at)
         np.savez(out / "sim_state.npz", **rec)
-        np.savez(Path(self.config.out_dir) / "streamer.npz", **self.ref)
+        if self.config.mode == "joint":  # streamer.npz = what was sent (replay with --settle_ticks 0)
+            lab = rec["label78"]
+            np.savez(Path(self.config.out_dir) / "reference.npz", **self.ref)
+            np.savez(
+                Path(self.config.out_dir) / "streamer.npz", wall=rec["wall"], phase=np.full(n, "sent label78"),
+                token=lab[:, :64], hands=lab[:, 64:],
+            )  # fmt: skip
+        else:
+            np.savez(Path(self.config.out_dir) / "streamer.npz", **self.ref)
         (out / "termination.json").write_text(
             json.dumps({"reason": "completed", "detail": "arena token replay"})
         )
