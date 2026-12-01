@@ -146,6 +146,35 @@ Run (workstation GPU 1, `--device cpu --num_envs 2`, 10 requested trials):
   task's preview camera (the generator drops it) and always builds a keyboard device; headless, both fail (render
   graph error; no app window). The first replay without the patch hung for 3 days during scene build.
 
+## WS1.1 result: joint targets with the SONIC encoder in the loop (2026-12-01)
+
+Code: `arena_sonic/stream_encoder.py` (streaming encoder input, look-ahead 46 ticks, moving-heading anchor),
+`g1_sonic.py` (`SonicJointTargetAction`, embodiment `g1_sonic_joint`), `joint_gate.py` (gates), `joint_smoke.py`
+(two-env checks). References: episodes 27 and 35 of `handover_bottle_joint28ref_261002` (measured arm + hand joints,
+50 Hz, legs and waist at the nominal pose).
+
+| Gate                                                              | ep27                     | ep35                     |
+| ----------------------------------------------------------------- | ------------------------ | ------------------------ |
+| G1 encoder input = offline input (anchor aside); anchor = formula | max err 0.0              | max err 0.0              |
+| G2a decoded token / applied hands vs sent label, per tick         | 0 rows off               | 0 rows off               |
+| G2b token replay of the recorded labels vs the joint run          | palm 0.0 cm, shift 0     | palm 0.0 cm, shift 0     |
+| G3 identity-anchor re-encode = offline tokens                     | max err 0.0              | max err 0.0              |
+| G3 (reported) palm vs the offline token run, shift 46             | p95 1.37 cm, max 1.56 cm | p95 1.30 cm, max 1.53 cm |
+| G5 spawn yaw 90 vs 0                                              | palm p95 0.12 cm         | palm p95 0.17 cm         |
+
+G4 (10 deg yaw kick while holding the nominal pose): the anchor's yaw changes by -10.000 deg on the kick tick and the
+robot stays up (pelvis within 2.2 cm of 0.787 m); the heading feedback turns it back from 10.8 to about 5 deg.
+Two-env checks: per-env queues exact (0 rows off) and an env reset alone carries no pre-reset target.
+
+- The joint path and the offline token conversion differ only through the anchor: in the loop it follows the robot's
+  yaw drift (up to 2.3-2.5 deg on these episodes), offline it stays identity. That changes 70-90 % of the tokens and
+  moves the palm 1.3 cm p95. The plan's 1.0 cm limit assumed a smaller effect; the gate now checks the exact
+  identity-anchor parity and reports the palm gap.
+- Standing height depends on the token: the deploy's planner rest token stands at 0.787 m, the nominal pose through
+  the encoder at 0.767 m, the episodes' first frames at 0.757-0.764 m. The 11-25 token replay reproduces on the
+  rebuilt image (0.7868 vs 0.7870 m, palm p95 0.15 cm), so this is not a regression. Stage 2 IK (WS1.3) must use
+  the pelvis pose measured on the joint path, not 0.787 m.
+
 ## Survey (2026-11-25, four parallel searches; claims spot-checked where marked)
 
 Approach / stop-pose generation:
