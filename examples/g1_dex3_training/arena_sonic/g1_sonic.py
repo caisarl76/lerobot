@@ -47,7 +47,8 @@ from isaaclab_arena.utils.pose import Pose
 from sim_scene import HANDS  # noqa: E402  dataset Dex3 order
 from sonic_roundtrip_audit import BODY_NAMES, DEFAULT, KD, KP, Decoder  # noqa: E402  (PYTHONPATH=/code)
 from sonic_targets import SonicEncoder  # noqa: E402
-from stream_encoder import (  # noqa: E402,F401  (hand-order helpers re-exported)
+
+from arena_sonic.stream_encoder import (  # noqa: E402,F401  (hand-order helpers re-exported)
     AUTODATA_HAND_ORDER,
     LOOKAHEAD,
     StreamEncoderInputs,
@@ -121,6 +122,10 @@ class SonicTokenAction(ActionTerm):
     @property
     def processed_actions(self) -> torch.Tensor:
         return self._target
+
+    @property
+    def decoded_token(self) -> np.ndarray:  # the token the decoder used this tick
+        return self._decoded_token
 
     def process_actions(self, actions: torch.Tensor):
         self._raw[:] = actions[:, :ACTION_DIM]
@@ -196,10 +201,6 @@ class SonicJointTargetAction(SonicTokenAction):
     @property
     def raw_actions(self) -> torch.Tensor:
         return self._raw43
-
-    @property
-    def decoded_token(self) -> np.ndarray:
-        return self._decoded_token
 
     def init_quat(self, i: int) -> np.ndarray:
         return self._streams[i]._init_quat.copy()
