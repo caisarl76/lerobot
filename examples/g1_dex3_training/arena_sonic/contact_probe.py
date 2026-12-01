@@ -64,6 +64,29 @@ def main():
         out["sunk_5mm_after_3_more_substeps_sep_mm"] = 1000 * float(
             min_separation_m(env, "bottle", [CASE_COL])[0]
         )
+        # friction as PhysX holds it (static, dynamic, restitution per shape): DEX3_FRICTION / OBJ_FRICTION check
+        bm = (
+            bottle.root_view.get_material_properties()
+            if hasattr(bottle, "root_view")
+            else bottle.root_physx_view.get_material_properties()
+        )
+        rob = u.scene["robot"]
+        rm = (
+            rob.root_view.get_material_properties()
+            if hasattr(rob, "root_view")
+            else rob.root_physx_view.get_material_properties()
+        )
+        bm, rm = (
+            wp.to_torch(bm) if not isinstance(bm, torch.Tensor) else bm,
+            wp.to_torch(rm) if not isinstance(rm, torch.Tensor) else rm,
+        )
+        out["bottle_shape_friction"] = [
+            [round(float(v), 3) for v in row] for row in bm.reshape(-1, 3).tolist()
+        ]
+        vals, counts = torch.unique(rm.reshape(-1, 3)[:, 0].cpu(), return_counts=True)
+        out["robot_shape_static_friction_counts"] = {
+            round(float(v), 3): int(c) for v, c in zip(vals, counts, strict=True)
+        }
         print("[contact_probe] " + json.dumps(out), flush=True)
         ok = out["filter_count"] == out["expected"] and abs(out["resting_sep_mm"]) < 1.0
         ok &= -6.0 < out["sunk_5mm_first_substep_sep_mm"] < -4.0

@@ -8,6 +8,10 @@ ground plane, a 1200 dome light, the robot's metal / dark / black-Dex3 looks and
 over it (isaac_scene.composite). Foot contacts come from a contact sensor on the ankle-roll links. The bottle carries
 `bottle_touch` (g1_robot): force columns = the Dex3 hand links (g1_robot.HAND_LINKS), then the case; with contact
 points tracked, so its PhysX view gives separations. BOTTLE_MASS_KG (default 0.5) overrides the bottle mass.
+Contact settings (plan 2026-11-27, Task 7): the Dex3 finger links and the bottle's colliders get their own physics
+materials (static = dynamic friction; FINGER_FRICTION / OBJECT_FRICTION, default 0.6, env DEX3_FRICTION /
+OBJ_FRICTION), the bottle colliders contact offset CONTACT_OFFSET_M and rest offset REST_OFFSET_M,
+the bottle body OBJECT_SOLVER_ITERS (position, velocity).
 """
 
 from __future__ import annotations
@@ -25,12 +29,30 @@ from isaaclab_arena.assets.register import register_environment
 from isaaclab_arena.environments.arena_environment_factory import ArenaEnvironmentCfg, ArenaEnvironmentFactory
 from isaaclab_arena.utils.pose import Pose
 
-from arena_sonic.g1_robot import HAND_LINKS, hand_filter_exprs  # noqa: E402
+from arena_sonic.g1_robot import FINGERS, HAND_LINKS, hand_filter_exprs  # noqa: E402
 from arena_sonic.g1_sonic import STAND_Z, _control_50hz  # noqa: E402
 
 PARK_CASE = (10.0, 0.0, isc.CASE[2] / 2)
 PARK_BOTTLE = (10.0, 2.0, isc.BOTTLE_H / 2)
 CASE_COL = len(HAND_LINKS)  # bottle_touch column of the case
+
+
+def _friction(var: str, default: float) -> float:
+    return float(os.environ.get(var) or default)
+
+
+# Task 7 grid hold sweep (2026-12-01): lowest friction where every non-shortfall trial kept contact through the frozen
+# window (0.6 and 0.8 qualified; 1.0-1.5 lost contact on some ticks). The closed Dex3 holds this bottle by shape: at
+# 0.05 (read back from PhysX on the finger and bottle shapes) it still held with no slip.
+FINGER_FRICTION = _friction("DEX3_FRICTION", 0.6)
+OBJECT_FRICTION = _friction("OBJ_FRICTION", 0.6)
+CONTACT_OFFSET_M = 0.002
+REST_OFFSET_M = 0.0
+OBJECT_SOLVER_ITERS = (16, 4)
+
+
+def _material(friction: float):
+    return sim_utils.RigidBodyMaterialCfg(static_friction=friction, dynamic_friction=friction)
 
 
 def spawn_bottle(prim_path: str, cfg, translation=None, orientation=None, **kwargs):
@@ -71,8 +93,9 @@ def spawn_bottle(prim_path: str, cfg, translation=None, orientation=None, **kwar
             water.func(f"{path}/water", water, translation=(0.0, 0.0, 0.055 - isc.BOTTLE_H / 2))
         for name, shape, r, h, zc in isc.BOTTLE_PARTS:
             part = (sim_utils.ConeCfg if shape == "cone" else sim_utils.CylinderCfg)(
-                radius=r, height=h, collision_props=sim_utils.CollisionPropertiesCfg(),
-                visual_material=cap if name == "cap" else shell,
+                radius=r, height=h,
+                collision_props=sim_utils.CollisionPropertiesCfg(contact_offset=CONTACT_OFFSET_M, rest_offset=REST_OFFSET_M),
+                visual_material=cap if name == "cap" else shell, physics_material=_material(OBJECT_FRICTION),
             )  # fmt: skip
             part.func(f"{path}/{name}", part, translation=(0.0, 0.0, zc - isc.BOTTLE_H / 2))
             if look == "core" and name != "cap":
@@ -104,7 +127,10 @@ def add_handover_objects(env_cfg):
         spawn=BottleCfg(
             radius=isc.BOTTLE_R,
             height=isc.BOTTLE_H,
-            rigid_props=sim_utils.RigidBodyPropertiesCfg(),
+            rigid_props=sim_utils.RigidBodyPropertiesCfg(
+                solver_position_iteration_count=OBJECT_SOLVER_ITERS[0],
+                solver_velocity_iteration_count=OBJECT_SOLVER_ITERS[1],
+            ),
             mass_props=sim_utils.MassPropertiesCfg(mass=float(os.environ.get("BOTTLE_MASS_KG", "0.5"))),
             activate_contact_sensors=True,
             visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.72, 0.76, 0.78), roughness=0.05),
@@ -131,6 +157,9 @@ def add_handover_objects(env_cfg):
     )
     # before the physics view exists: editing the stage later invalidates it
     env_cfg.events.robot_looks = EventTerm(func=lambda env, env_ids: bind_robot_looks(), mode="prestartup")
+    env_cfg.events.finger_material = EventTerm(
+        func=lambda env, env_ids: bind_finger_material(), mode="prestartup"
+    )
     return env_cfg
 
 
@@ -167,6 +196,27 @@ class G1SonicHandoverEnvironment(ArenaEnvironmentFactory[G1SonicHandoverEnvironm
             task=NoTask(),
             env_cfg_callback=add_handover_objects,
         )
+
+
+def bind_finger_material(robot: str = "/World/envs/env_.*/Robot") -> int:
+    """FINGER_FRICTION on the Dex3 finger links: bound (physics purpose, stronger than descendants) on each finger
+    link prim, so it reaches the colliders inside the link's instanced geometry. Returns the bindings."""
+    from pxr import UsdShade
+
+    path = "/World/Materials/dex3_finger"
+    _material(FINGER_FRICTION).func(path, _material(FINGER_FRICTION))
+    stage = sim_utils.get_current_stage()
+    mat = UsdShade.Material(stage.GetPrimAtPath(path))
+    bound = 0
+    for expr in hand_filter_exprs(robot)[: len(FINGERS)]:
+        for prim_path in sim_utils.find_matching_prim_paths(expr):
+            UsdShade.MaterialBindingAPI.Apply(stage.GetPrimAtPath(prim_path)).Bind(
+                mat, UsdShade.Tokens.strongerThanDescendants, "physics"
+            )
+            bound += 1
+    if not bound:
+        raise RuntimeError("no Dex3 finger link prims found for the finger material")
+    return bound
 
 
 def bind_robot_looks(robot_prim: str = "/World/envs/env_0/Robot") -> int:

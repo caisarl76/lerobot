@@ -175,6 +175,60 @@ Two-env checks: per-env queues exact (0 rows off) and an env reset alone carries
   rebuilt image (0.7868 vs 0.7870 m, palm p95 0.15 cm), so this is not a regression. Stage 2 IK (WS1.3) must use
   the pelvis pose measured on the joint path, not 0.787 m.
 
+## WS1.2-1.4 results: grasp detection, IK through SONIC, Dex3 contact settings (2026-12-01)
+
+**Grasp detection (WS1.2).** A contact sensor on the bottle reports the force from each Dex3 link. There is one column
+per finger link and one per palm (`wrist_yaw_link`, which holds the merged palm), then the case. Each link is given by
+its full prim path, because Isaac Sim 6.1 nests the links and a physics glob spans one path segment.
+
+- PhysX contact separations give the penetration depth. A bottle resting on the case reads 0.000 mm. A bottle spawned 5
+  mm into the case reads −5.000 mm on the first substep.
+- The hold detector: `touching` = a thumb link and an index/middle link each push above 0.5 N for 10 ticks. `grasped` =
+  touching, and the bottle's lowest point is 2 cm or more above its start.
+- On the 8 grid replays the detector matches the answer key:
+  - on the 6 lifted spots, `touching` comes 30–44 ticks before the lift, and `grasped` covers 98–99 % of the ticks up to
+    the handover release;
+  - on the 2 knocked-over spots, `grasped` is never true;
+  - with the bottle 10 cm sideways (miss), `touching` is never true;
+  - with a 5 kg bottle, `touching` is true and `grasped` is never true.
+- The references open the hand inside the episode, at the handover release. After that, the bottle rests on the open
+  palm and carries its full weight there (4.9 N).
+
+**IK through SONIC (WS1.3), gate not passed yet.** Palm-down targets on a grid (x 0.30–0.50 m, |y| ≤ 0.30 m, z pelvis +
+0–0.20 m), robot spawned at yaw 30°. The IK converges on 173/175 targets per hand. Tracked (palm ≤ 3 cm and wrist ≤ 10°
+in the env frame, gate ≥ 90 % of converged):
+
+| Run                     | Right  | Left   | Palm p50 / p95 (R) |
+| ----------------------- | ------ | ------ | ------------------ |
+| Open loop               | 13/173 | 20/173 | 4.8 / 7.1 cm       |
+| 2 corrections, gain 1.0 | 98/173 | 86/173 | 2.7 / 7.8 cm       |
+
+- In the open-loop run, about half the error is base sway and half is arm tracking. In the current pelvis frame the palm
+  error is 2.4 cm p50, and the sim elbow is 0.2 rad more bent than the IK solution.
+- Near the reach limit (x 0.45–0.50 m), many corrected targets cannot be solved.
+
+**Dex3 contact settings (WS1.4).** The hold test replays the 6 lifted grid spots. At a lift of 9 cm, it freezes the
+command for 100 ticks. Each trial log alone recomputes the lift tick, the closed hand command and the palm-frame slip.
+The bottle's contact offset is 2 mm, rest offset 0, solver iterations 16/4; friction is static = dynamic, on the fingers
+and the bottle.
+
+| Friction                  | Lift shortfall | Contact every window tick | Max slip (cm) | Max penetration (mm) |
+| ------------------------- | -------------- | ------------------------- | ------------- | -------------------- |
+| default 0.5 (no material) | 0/6            | 6/6                       | 0.04          | 0.01                 |
+| 0.05 (knob check, 1 spot) | 0/1            | 1/1                       | 0.00          | 0.01                 |
+| **0.6 (chosen)**          | 1/6            | 5/5                       | 0.04          | 0.01                 |
+| 0.8                       | 0/6            | 6/6                       | 0.15          | 0.04                 |
+| 1.0                       | 1/6            | 3/5                       | 0.44          | 0.27                 |
+| 1.2                       | 0/6            | 5/6                       | 0.29          | 0.02                 |
+| 1.5                       | 1/6            | 4/5                       | 0.60          | 0.02                 |
+
+- No trial dropped the bottle.
+- 0.6 is the lowest friction where every non-shortfall trial kept contact.
+- The closed Dex3 holds this bottle by shape. At 0.05, read back from PhysX on all 4 bottle colliders and the 14 finger
+  shapes, it still held with no slip. So the sweep says little about friction itself.
+- The shortfalls and contact flicker come from grasp acquisition, which is sensitive to small changes in the run. The
+  Task 8 acceptance test on held-out placements decides whether this matters.
+
 ## Survey (2026-11-25, four parallel searches; claims spot-checked where marked)
 
 Approach / stop-pose generation:
