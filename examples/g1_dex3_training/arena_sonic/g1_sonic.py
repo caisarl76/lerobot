@@ -193,6 +193,8 @@ class SonicJointTargetAction(SonicTokenAction):
         self.last_enc_input = np.zeros((self.num_envs, 1751), np.float32)
         self.label78 = np.zeros((self.num_envs, ACTION_DIM), np.float32)
         self.last_root_quat = np.zeros((self.num_envs, 4))  # wxyz, the quaternion the anchor used this tick
+        # this tick started a stream (first tick or after a reset)
+        self.stream_reset = np.zeros(self.num_envs, bool)
 
     @property
     def action_dim(self) -> int:
@@ -223,6 +225,7 @@ class SonicJointTargetAction(SonicTokenAction):
             wp.to_torch(self._asset.data.root_link_quat_w).cpu().double().numpy()[:, [3, 0, 1, 2]]
         )  # xyzw -> wxyz
         hands = np.zeros((self.num_envs, 14))
+        self.stream_reset = self._need_reset.copy()
         for i, st in enumerate(self._streams):
             if self._need_reset[i]:
                 st.reset(a[i, :29], quat[i])
@@ -473,7 +476,15 @@ class SonicReplayPolicy(PolicyBase[SonicReplayPolicyCfg]):
         self.calls = 0
         keys = ["wall", "t", "body_q", "hand_q", "pelvis", "palm", "wrist_R", "torso_R"]
         if config.mode == "joint":
-            keys += ["label78", "decoded_token", "applied_hands", "enc_input", "root_quat_used", "init_quat"]
+            keys += [
+                "label78",
+                "decoded_token",
+                "applied_hands",
+                "enc_input",
+                "root_quat_used",
+                "init_quat",
+                "stream_reset",
+            ]
         elif config.mode != "token":
             raise ValueError(f"mode must be token or joint, not {config.mode!r}")
         self.rec: dict[str, list] = {k: [] for k in keys}
@@ -543,6 +554,7 @@ class SonicReplayPolicy(PolicyBase[SonicReplayPolicyCfg]):
             r["enc_input"].append(term.last_enc_input[0].copy())
             r["root_quat_used"].append(term.last_root_quat[0].copy())
             r["init_quat"].append(term.init_quat(0))
+            r["stream_reset"].append(bool(term.stream_reset[0]))
 
     def _write(self):
         out = Path(self.config.out_dir) / "sim"

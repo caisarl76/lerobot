@@ -8,14 +8,19 @@ score ROOT EP [EP ...]       ROOT/<ep>_{ref,token,joint,labels,yaw90}, ROOT/kick
 
 Gates (plan 2026-11-27, Task 4). Shifts are fixed; the best of +-3 ticks is reported for diagnosis only.
 G1 encoder input = offline input (anchor block aside) at row j <-> reference tick j - LOOKAHEAD - settle; recorded
-   anchor = anchor_heading_6d(quaternion used, stream-reset quaternion); quaternion used = pelvis of the previous row.
-G2 (a) decoded_token[j] == label78[j-1, :64] (label78[0, :64] on the first tick), applied hands == label78[j, 64:];
+   anchor = anchor_heading_6d(quaternion used, stream-reset quaternion); quaternion used = pelvis of the previous row;
+   the stream-reset (init) quaternion is constant within a stream and equals the quaternion used on its first row.
+G2 (a) decoded_token[j] == label78[j-1, :64] (label78[j, :64] on a stream's first row: row 0, or a recorded
+   stream_reset), applied hands == label78[j, 64:];
    (b) token replay of label78 (settle 0) vs the joint run, same rows: palm p95 <= 0.2 cm, shift 0 best.
 G3 the joint run's encoder inputs with the anchor set to identity re-encode to the offline tokens exactly (the two
-   paths differ only through the anchor). Reported, not gated: palm p95 of the joint run vs the offline token run
-   (joint row = token row + LOOKAHEAD); the in-loop anchor follows the robot's yaw drift (2-2.5 deg on ep27/35), the
-   offline one stays identity, which moves the palm ~1.3 cm p95 (gate run 2026-12-01; the plan's 1.0 cm assumed less).
-G4 yaw kick of 10 deg: the anchor's yaw changes by -10 +- 0.5 deg across the kick row; pelvis within 3 cm of 0.787 m afterwards.
+   paths differ only through the anchor); the in-loop anchor's heading feedback must not make the yaw drift worse
+   than the offline token run's (|joint| <= |token|, start to end); palm p95 vs the offline token run (joint row =
+   token row + LOOKAHEAD) <= 2.0 cm. The in-loop anchor follows the robot's yaw drift (2-2.5 deg on ep27/35), the
+   offline one stays identity, which moves the palm ~1.3 cm p95 (gate run 2026-12-01; the plan's 1.0 cm assumed less):
+   in-loop labels and offline-converted labels are not interchangeable.
+G4 yaw kick of 10 deg: the anchor's yaw changes by -10 +- 0.5 deg across the kick row; the robot turns back >= 3 deg
+   within 50 ticks; pelvis within 3 cm of its own mean height over the 50 ticks before the kick.
 G5 joint run spawned at yaw 90 vs yaw 0, same rows: palm p95 <= 1.0 cm, root yaw change within 3 deg.
 """
 
@@ -33,7 +38,6 @@ from sonic_targets import NOMINAL_BODY, build_encoder_inputs  # noqa: E402
 from stream_encoder import LOOKAHEAD, anchor_heading_6d  # noqa: E402
 
 LIMITS = np.tile([-10.0, 10.0], (28, 1))  # no clipping: both paths see the same references
-STAND_PELVIS_Z = 0.787
 ID4 = np.array([1.0, 0, 0, 0])
 
 
@@ -131,14 +135,31 @@ def g1(j, ref):
     anchor_err = float(np.abs(j["enc_input"][:, 584:644] - exp).max())
     quat_err = float(np.abs(j["root_quat_used"][1:] - j["pelvis"][:-1, 3:7]).max())  # read = recorded pelvis
     dev = float(np.abs(j["enc_input"][:, 584:644] - np.tile([1, 0, 0, 1, 0, 0], 10)).max())
-    ok = input_err <= 1e-5 and anchor_err <= 1e-6 and quat_err <= 1e-6
+    init_err = init_quat_err(j)
+    ok = input_err <= 1e-5 and anchor_err <= 1e-6 and quat_err <= 1e-6 and init_err <= 1e-6
     return {"pass": ok, "input_max_err": input_err, "anchor_max_err": anchor_err, "quat_read_max_err": quat_err,
-            "anchor_max_dev_from_identity": dev}  # fmt: skip
+            "init_quat_max_err": init_err, "anchor_max_dev_from_identity": dev}  # fmt: skip
+
+
+def stream_starts(j):
+    """Rows that are an env's first tick of a stream: the recorded flag, or row 0 alone in records without it."""
+    if "stream_reset" in j:
+        return np.asarray(j["stream_reset"], bool)
+    return np.arange(len(j["label78" if "label78" in j else "root_quat_used"])) == 0
+
+
+def init_quat_err(j):
+    """The anchor's init quat must be constant within a stream and equal the quat used on its first tick."""
+    starts = np.flatnonzero(stream_starts(j))
+    first = np.searchsorted(starts, np.arange(len(j["init_quat"])), side="right") - 1
+    return float(np.abs(j["init_quat"] - j["root_quat_used"][starts[first]]).max())
 
 
 def g2a(j):
     lab, dec, hands = j["label78"], j["decoded_token"], j["applied_hands"]
     exp = np.r_[lab[:1, :64], lab[:-1, :64]]
+    fresh = stream_starts(j)
+    exp[fresh] = lab[fresh, :64]  # the decoder uses the sent token on an env's first tick (start or reset)
     tok_bad = int(np.count_nonzero(np.any(dec.astype(np.float32) != exp, axis=1)))
     hand_bad = int(np.count_nonzero(np.any(hands.astype(np.float32) != lab[:, 64:], axis=1)))
     return {"pass": tok_bad == 0 and hand_bad == 0, "token_rows_off": tok_bad, "hand_rows_off": hand_bad}
@@ -149,6 +170,23 @@ def identity_anchor_token_err(j, ref, enc):
     x = j["enc_input"][rows].copy()
     x[:, 584:644] = np.tile([1, 0, 0, 1, 0, 0], 10)
     return float(np.abs(enc.encode(x) - ref["token"][1:]).max())
+
+
+def yaw_change_deg(sim):
+    return float((yaw_deg(sim["pelvis"][-1, 3:7]) - yaw_deg(sim["pelvis"][0, 3:7]) + 180) % 360 - 180)
+
+
+def kick_scores(k):
+    """Yaw kick: the anchor follows it (-10 deg across the kick row), the heading feedback turns the robot back
+    >= 3 deg within 50 ticks, and the pelvis stays within 3 cm of its own height before the kick."""
+    kick = int(k["yaw_kick_tick"])  # rec row kick = state after the first step with the kicked root
+    ay = anchor_yaw_deg(k["enc_input"][kick]) - anchor_yaw_deg(k["enc_input"][kick - 1])
+    yaw = yaw_deg(k["pelvis"][:, 3:7])
+    back = float(yaw[kick] - yaw[kick + 50])
+    z0 = float(k["pelvis"][kick - 51 : kick - 1, 2].mean())  # row kick-1 already has the kicked root
+    z_dev = float(np.abs(k["pelvis"][kick:, 2] - z0).max())
+    return {"pass": abs(ay + 10) <= 0.5 and back >= 3.0 and z_dev <= 0.03, "anchor_yaw_change_deg": ay,
+            "yaw_back_deg_50_ticks": back, "pelvis_z_before_kick_m": z0, "pelvis_z_max_dev_m": z_dev}  # fmt: skip
 
 
 def score(root, eps):
@@ -172,9 +210,11 @@ def score(root, eps):
         fixed, best, by = compare(t, trows, j, trows - int(t["settle_ticks"]) + settle + LOOKAHEAD)
         tok_err = identity_anchor_token_err(j, ref, enc)
         anchor = j["enc_input"][:, 584:644]
+        drift = {"joint": yaw_change_deg(j), "token": yaw_change_deg(t)}
         r["G3"] = {
-            "pass": tok_err == 0.0,
+            "pass": tok_err == 0.0 and abs(drift["joint"]) <= abs(drift["token"]) and fixed["p95"] <= 2.0,
             "identity_anchor_token_max_err": tok_err,
+            "yaw_change_deg": drift,
             "anchor_yaw_max_deg": float(np.abs(np.degrees(np.arctan2(anchor[:, 2], anchor[:, 0]))).max()),
             "palm_cm_vs_offline_token_run": fixed,
             "best_shift_vs_lookahead": best,
@@ -182,24 +222,13 @@ def score(root, eps):
         }
         rows = np.arange(min(len(j["pelvis"]), len(y90["pelvis"])))
         fixed, _, _ = compare(j, rows, y90, rows)
-        dyaw = [
-            float((yaw_deg(s["pelvis"][-1, 3:7]) - yaw_deg(s["pelvis"][0, 3:7]) + 180) % 360 - 180)
-            for s in (j, y90)
-        ]
+        dyaw = [yaw_change_deg(s) for s in (j, y90)]
         r["G5"] = {"pass": fixed["p95"] <= 1.0 and abs(dyaw[0] - dyaw[1]) <= 3, "palm_cm": fixed,
                    "yaw_change_deg": dyaw}  # fmt: skip
         out["episodes"][ep] = r
         ok &= all(v["pass"] for v in r.values())
     k = load(root / "kick")
-    kick_row = int(k["yaw_kick_tick"])  # rec row kick_row = state after the first step with the kicked root
-    # the change across the kick (the robot drifts a little before it)
-    ay = anchor_yaw_deg(k["enc_input"][kick_row]) - anchor_yaw_deg(k["enc_input"][kick_row - 1])
-    z_dev = float(np.abs(k["pelvis"][kick_row:, 2] - STAND_PELVIS_Z).max())
-    out["G4"] = {
-        "pass": abs(ay + 10) <= 0.5 and z_dev <= 0.03,
-        "anchor_yaw_change_deg": ay,
-        "pelvis_z_max_dev_m": z_dev,
-    }
+    out["G4"] = kick_scores(k)
     ok &= out["G4"]["pass"]
     out["pass"] = bool(ok)
     (root / "gate.json").write_text(json.dumps(out, indent=1, default=float))
