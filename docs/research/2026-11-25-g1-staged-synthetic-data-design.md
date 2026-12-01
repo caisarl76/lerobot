@@ -107,6 +107,45 @@ The `g1_sonic` action term today takes tokens. Planner mode adds, as in `g1_depl
   labels and ego renders under `<data root>/grail`).
 - Export: write LeRobot frames directly in the generator (GR00T `unitree_g1_sonic` keys).
 
+## AutoData coupling (WS0 result, 2026-11-27)
+
+AutoData 415b9fd (its Arena submodule = our Arena clone, c7edf3a9d5) runs in our `isaaclab_arena:latest` image as is:
+`AUTODATA_SRC=<checkout> arena_run.sh` mounts it read-only at `/autodata`. `autodata_core`, `autodata_interfaces`,
+`autodata_examples`, `isaaclab_mimic`, `pink`, `pinocchio` and `h5py` import; no derived image is needed.
+
+What Stage 2 must provide for `g1_ik_abs.yaml` (env `IsaacContrib-PickPlace-Locomanipulation-G1-Abs`, Isaac Lab
+contrib `locomanip_pick_place`):
+
+- Observations `left_eef_pos` / `right_eef_pos`: `{side}_wrist_yaw_link` position, world minus env origin;
+  `left_eef_quat` / `right_eef_quat`: that link's world quaternion, (x, y, z, w), no origin term.
+- Action, 32-D: `[0:7]` left wrist pose (position, quaternion xyzw), `[7:14]` right, `[14:28]` 14 hand joints in the
+  interleaved order of the env's `hand_joint_names` (l_index_0, l_middle_0, l_thumb_0, r_index_0, r_middle_0,
+  r_thumb_0, l_index_1, l_middle_1, l_thumb_1, r_index_1, r_middle_1, r_thumb_1, l_thumb_2, r_thumb_2; our
+  `stream_encoder.AUTODATA_HAND_ORDER`), `[28:32]` body command (vel x, vel y, yaw rate, hip height), copied from the
+  source demo per step. Poses are absolute and tracked by the env's Pink IK.
+- Subtask signal `idle_right`: one bool per step in the source demos (`obs/datagen_info/subtask_term_signals`), written
+  by annotation, not computed live (demo_0: first true at step 124 of 255). It splits the right arm into
+  grasp / place; the left arm is one subtask.
+- Success term the generator and the replay call: `task_done_pick_place(task_link_name="right_wrist_yaw_link")`,
+  env-origin frame: object x in (0.40, 0.85) m, y in (0.35, 0.60) m, z < 1.10 m, right wrist x < 0.26 m, every
+  object velocity component < 0.20 m/s.
+- Step rate: physics 200 Hz, decimation 4, so 50 Hz env steps (our SONIC control rate); episode limit 20 s.
+
+Run (workstation GPU 1, `--device cpu --num_envs 2`, 10 requested trials):
+
+| Attempts | Successful at generation | Structure-valid (`validate_dataset.py`) | Successful on replay |
+| -------- | ------------------------ | --------------------------------------- | -------------------- |
+| 12       | 10                       | 10                                      | 9 (demo 0 failed)    |
+
+- Wall time 652 s, of which 536 s was the first scene build with a cold asset cache (8 s on the next start);
+  about 12 s of generation per successful demo. Peak GPU memory 181 MiB (CPU physics, camera dropped, no rendering).
+- The example has no layout randomization: the object starts at (-0.35, 0.45, 0.70) m in every demo
+  (`start_layout_spread` 0 mm) and the episodes have only three lengths (220, 224, 259 steps). It proves the
+  wiring, not diversity; NVIDIA's 74.3 % (500/673, 100 envs) is context, not a pass mark.
+- Replay needs `--viz none --external_callback arena_sonic.replay_no_camera.patch`: `replay_demos.py` keeps the
+  task's preview camera (the generator drops it) and always builds a keyboard device; headless, both fail (render
+  graph error; no app window). The first replay without the patch hung for 3 days during scene build.
+
 ## Survey (2026-11-25, four parallel searches; claims spot-checked where marked)
 
 Approach / stop-pose generation:
