@@ -213,6 +213,74 @@ def test_two_trial_session_against_a_fake_rig(tmp_path):
     assert "success 1/2" in r.stdout
 
 
+def test_a_46d_server_gets_sonic46_states_and_the_log_keeps_what_was_sent(tmp_path):
+    """state_dim 46 (gr00t_official_server.py): chunk requests carry stream_backends.sonic46_state of the current
+    g1_debug message, and the trial log keeps exactly the submitted states, not telemetry sampled later."""
+    ports = {k: free_port() for k in ("policy", "state", "camera", "action")}
+    ctx, stop, received = zmq.Context(), threading.Event(), []
+    key = "observation.images.egocentric"
+
+    def policy(ctx, port, stop):  # serve_policy, but 46D and keeping the state of every chunk request
+        rep = ctx.socket(zmq.REP)
+        rep.bind(f"tcp://127.0.0.1:{port}")
+        while not stop.is_set():
+            if not rep.poll(50):
+                continue
+            req = msgpack.unpackb(rep.recv(), raw=False)
+            if req["op"] == "info":
+                out = {"image_keys": [key], "n_obs": 1, "shapes": {key: [3, 48, 64]}, "model": "/m/official46",
+                       "state_dim": 46}  # fmt: skip
+            else:
+                received.append(np.asarray(req["states"][0], np.float32))
+                out = {"chunk": np.zeros((40, 78), np.float32).tobytes(), "shape": [40, 78]}
+            rep.send(msgpack.packb(out, use_bin_type=True))
+        rep.close(0)
+
+    def state(pub, i):  # telemetry that changes with every message, so a later sample never equals a sent one
+        msg = {"body_q": [i * 1e-3] + [0.0] * 28, "left_hand_q": [float(j) for j in range(7)],
+               "right_hand_q": [0.0] * 7, "token_state": [0.0] * 64, "base_quat": [1.0, 0.0, 0.0, 0.0]}  # fmt: skip
+        pub.send(b"g1_debug" + msgpack.packb(msg, use_bin_type=True))
+
+    threads = [
+        threading.Thread(target=policy, args=(ctx, ports["policy"], stop)),
+        threading.Thread(target=publish, args=(ctx, ports["state"], stop, 0.02, state)),
+        threading.Thread(target=publish, args=(ctx, ports["camera"], stop, 1 / 30, camera)),
+    ]
+    gate, session = tmp_path / "gate", tmp_path / "session"
+    gate.mkdir()
+    for name in ("deploy_ready", "settled.0"):
+        (gate / name).touch()
+    (gate / "verdict.0").write_text(json.dumps({"verdict": "success"}))  # read when the trial ends
+    for t in threads:
+        t.start()
+    try:
+        r = subprocess.run(
+            [sys.executable, str(HERE / "sonic_policy_streamer.py"),
+             "--policy-server", f"tcp://127.0.0.1:{ports['policy']}", "--images", "zmq",
+             "--camera-host", "127.0.0.1", "--camera-port", str(ports["camera"]),
+             "--deploy-host", "127.0.0.1", "--state-port", str(ports["state"]), "--action-port", str(ports["action"]),
+             "--task", "pick", "--duration-s", "3", "--start", "planner", "--end", "planner",
+             "--handoff-blend-s", "0.2", "--trials", "1", "--session-dir", str(session), "--gate-dir", str(gate)],
+            capture_output=True, text=True, timeout=240, stdin=subprocess.DEVNULL,
+        )  # fmt: skip
+    finally:
+        stop.set()
+        for t in threads:
+            t.join()
+        ctx.term()
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    log = np.load(session / "trial_000.npz")
+    logged = log["state46"]
+    assert logged.shape[1] == 46 and len(logged) >= 3
+    assert len(log["state46_wall"]) == len(log["state46_t_ep"]) == len(logged)
+    assert np.all(np.diff(log["state46_wall"]) > 0) and np.all(np.diff(log["state46_t_ep"]) >= 0)
+    # every logged row is a state the server received, in order (the last may still have been in flight)
+    sent = [next((k for k, s in enumerate(received) if np.array_equal(s, row)), None) for row in logged[:-1]]
+    assert None not in sent and sent == sorted(set(sent)), sent
+    np.testing.assert_array_equal(logged[0][29:36], [3, 4, 5, 6, 0, 1, 2])  # Dex3 hand_q in robot-model order
+    np.testing.assert_array_equal(logged[:, 43:46], np.tile([0.0, 0.0, -1.0], (len(logged), 1)))  # upright
+
+
 # ---------------------------------------------------------------- faults during a trial: the robot is handed back
 # The deploy holds the last streamed token in POSE mode (no stream timeout in g1_deploy_onnx_ref's zmq_manager), so the
 # streamer must blend out and send PLANNER on every fault, including errors that end the process.
@@ -410,3 +478,97 @@ def test_a_closed_log_pipe_does_not_prevent_the_handback(tmp_path):
     code, _, commands, _ = run_faulted_trial(tmp_path, None, duration_s=8, close_stdout=True)
     assert code != 0
     assert commands == [START_PLANNER, POSE, START_PLANNER]
+
+
+def test_ready_pose_session_waits_at_the_ready_pose_and_hands_back_once(tmp_path):
+    """--ready-pose (2026-10-23): POSE mode once, the ready pose streamed between trials (also while the verdict is
+    pending), trial 2 starts from a ready.1 gate without a planner handoff, PLANNER only after the last trial."""
+    ports = {k: free_port() for k in ("policy", "state", "camera", "action")}
+    ctx, stop, commands, echo, poses = zmq.Context(), threading.Event(), [], {"token": [0.0] * 64}, []
+    ready_tok = np.full(64, 0.25, np.float32)
+    np.savez(tmp_path / "ready.npz", token=ready_tok, hands=np.zeros(14, np.float32))
+
+    def state(pub, i):
+        msg = {
+            "body_q": [0.0] * 29,
+            "left_hand_q": [0.0] * 7,
+            "right_hand_q": [0.0] * 7,
+            "token_state": echo["token"],
+        }
+        pub.send(b"g1_debug" + msgpack.packb(msg, use_bin_type=True))
+
+    def listen(ctx, port, stop):
+        sub = ctx.socket(zmq.SUB)
+        sub.setsockopt(zmq.SUBSCRIBE, b"command")
+        sub.setsockopt(zmq.SUBSCRIBE, b"pose")
+        sub.connect(f"tcp://127.0.0.1:{port}")
+        while not stop.is_set():
+            if sub.poll(50):
+                msg = sub.recv()
+                if msg.startswith(b"pose"):
+                    start = len(b"pose") + 1280
+                    echo["token"] = np.frombuffer(msg[start : start + 256], "<f4").tolist()
+                    poses.append((time.monotonic(), echo["token"][0]))
+                else:
+                    commands.append(tuple(msg[-3:]))
+        sub.close(0)
+
+    threads = [
+        threading.Thread(target=serve_policy, args=(ctx, ports["policy"], stop)),
+        threading.Thread(target=publish, args=(ctx, ports["state"], stop, 0.02, state)),
+        threading.Thread(target=publish, args=(ctx, ports["camera"], stop, 1 / 30, camera)),
+        threading.Thread(target=listen, args=(ctx, ports["action"], stop)),
+    ]
+    gate, session = tmp_path / "gate", tmp_path / "session"
+    gate.mkdir()
+    for t in threads:
+        t.start()
+    held = {}
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, str(HERE / "sonic_policy_streamer.py"),
+             "--policy-server", f"tcp://127.0.0.1:{ports['policy']}", "--images", "zmq",
+             "--camera-host", "127.0.0.1", "--camera-port", str(ports["camera"]),
+             "--deploy-host", "127.0.0.1", "--state-port", str(ports["state"]), "--action-port", str(ports["action"]),
+             "--task", "pick", "--duration-s", "3", "--start", "planner", "--end", "planner",
+             "--handoff-blend-s", "0.2", "--trials", "2", "--session-dir", str(session), "--gate-dir", str(gate),
+             "--ready-pose", str(tmp_path / "ready.npz")],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, stdin=subprocess.DEVNULL,
+        )  # fmt: skip
+        lines = []
+        threading.Thread(target=lambda: lines.extend(proc.stdout), daemon=True).start()
+        for name in ("deploy_ready", "settled.0"):
+            (gate / name).touch()
+        for trial in (0, 1):
+            (gate / f"ready.{trial}").touch()  # the operator placed the bottle at the ready pose
+            wait_gone(gate / f"ready.{trial}")
+            deadline = time.monotonic() + 60
+            while not any(f"waiting for {gate / f'verdict.{trial}'}" in s for s in lines):
+                assert proc.poll() is None and time.monotonic() < deadline, "".join(lines)[-3000:]
+                time.sleep(0.05)
+            t0 = time.monotonic()
+            time.sleep(0.6)  # the verdict is pending: the ready pose must keep streaming
+            held[trial] = [p for t, p in poses if t > t0]
+            (gate / f"verdict.{trial}").write_text(json.dumps({"verdict": "success"}))
+        proc.wait(timeout=60)
+        time.sleep(0.2)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        stop.set()
+        for t in threads:
+            t.join()
+        ctx.term()
+    out = "".join(lines)
+    assert proc.returncode == 0, out[-3000:]
+    assert commands == [START_PLANNER, POSE, START_PLANNER], out[
+        -2000:
+    ]  # one takeover, one hand-back at the end
+    for trial in (0, 1):
+        assert len(held[trial]) > 15, (
+            f"trial {trial}: {len(held[trial])} poses in 0.6 s while the verdict was pending"
+        )
+        assert np.allclose(held[trial], 0.25, atol=1e-4)  # the ready token
+    assert out.count("command: POSE mode") == 1
+    lines_json = [json.loads(s) for s in (session / "results.jsonl").read_text().splitlines()]
+    assert [x["verdict"] for x in lines_json] == ["success", "success"]

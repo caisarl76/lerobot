@@ -38,6 +38,7 @@ the next trial. eval_session_to_lerobot.py turns the session into a LeRobot data
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import queue
@@ -66,6 +67,7 @@ if TYPE_CHECKING or _zmq_available:
 
 try:
     from .eval_session import (
+        HandoverDetector,
         ask_verdict,
         first_trial_args,
         gate_verdict,
@@ -85,11 +87,13 @@ try:
         TICK,
         DecoupledBackend,
         SonicBackend,
+        gate,
         load_startup,
         max_arm_speed,
         measured_ref as measured_ref,  # re-exported for the tests
         observation_state,
         say,
+        sonic46_state,
         ticks,
         token_echo_err,
     )
@@ -103,6 +107,7 @@ try:
     )
 except ImportError:
     from eval_session import (
+        HandoverDetector,
         ask_verdict,
         first_trial_args,
         gate_verdict,
@@ -122,11 +127,13 @@ except ImportError:
         TICK,
         DecoupledBackend,
         SonicBackend,
+        gate,
         load_startup,
         max_arm_speed,
         measured_ref as measured_ref,  # re-exported for the tests
         observation_state,
         say,
+        sonic46_state,
         ticks,
         token_echo_err,
     )
@@ -334,6 +341,10 @@ class ChunkPolicy:
         self.image_keys = [k for k in cfg.input_features if "image" in k]
         self.shapes = {k: tuple(cfg.input_features[k].shape) for k in self.image_keys}  # (C, H, W)
         self.n_obs = int(getattr(cfg, "n_obs_steps", 1) or 1)  # diffusion conditions on 2 frames
+        # 46: trained on the 46D SONIC state (prepare_state46.py), so the streamer sends stream_backends.sonic46_state;
+        # policies without a state input (LaWAM) get the 28D one, which they ignore
+        state = cfg.input_features.get("observation.state")
+        self.state_dim = int(state.shape[0]) if state else 28
 
     def chunk(self, states: list[np.ndarray], images: list[dict], task: str, **rtc) -> np.ndarray:
         """states/images: the last n_obs observations, oldest first (1/fps apart); task: instruction text.
@@ -522,6 +533,9 @@ class RemotePolicy:
         self.image_keys, self.n_obs = info["image_keys"], int(info["n_obs"])
         self.shapes = {k: tuple(v) for k, v in info["shapes"].items()}
         self.model = info.get("model")  # the served checkpoint (None from a server that predates the field)
+        self.state_dim = int(
+            info.get("state_dim", 28)
+        )  # 46: a 46D-state model (official GR00T or a state46 fine-tune)
 
     def _ask(self, req: dict) -> dict:
         import msgpack
@@ -686,6 +700,22 @@ def main():
         type=int,
         help="evaluation session: run this many operator-judged trials in one process (needs --session-dir; "
         "--duration-s becomes the per-trial cap; Enter stops a trial)",
+    )
+    p.add_argument(
+        "--ready-pose",
+        type=Path,
+        help="--trials, sonic backend: .npz from make_ready_pose.py (a recorded ready pose, hand over the table). Each "
+        "trial ends there (hold, Enter, 1 s move) and the next trial starts from it, so the arm does not sweep down "
+        "through the box between trials; only the session start (raise) and end (lower to the stance, planner mode) "
+        "cross it, each after an Enter",
+    )
+    p.add_argument(
+        "--end-on-handover",
+        type=float,
+        default=0.0,
+        metavar="OPEN_S",
+        help="end the episode once one pick-and-handover attempt is done: the measured right hand held a grasp >= 0.5 s "
+        "and then stayed open this many seconds (eval_session.HandoverDetector). One attempt per trial; 0 = off",
     )
     p.add_argument(
         "--session-dir", type=Path, help="--trials: directory for the trial files and results.jsonl"
@@ -893,6 +923,9 @@ def main():
             if a.policy_server
             else ChunkPolicy(a.policy_path, a.device, a.backbone_dtype, a.noise_seed, a.noise_scale)
         )
+    state_dim = getattr(policy, "state_dim", 28)
+    if state_dim != 28 and (a.images != "zmq" or a.rtc or policy.n_obs != 1):
+        p.error(f"a {state_dim}D-state server needs --images zmq (live robot state), one step and no --rtc")
     if a.images == "zmq":
         images = LiveImages(
             ctx, a.camera_host, a.camera_port, policy.image_keys, policy.shapes, a.stereo_camera, a.task
@@ -908,7 +941,7 @@ def main():
         check_synthetic_duration(a.duration_s or images.n / images.fps)
     worker = InferenceWorker()
     _, warm_imgs, warm_state, warm_task = images.frame(0.0)
-    warm_state = np.zeros(28, np.float32) if warm_state is None else warm_state
+    warm_state = np.zeros(state_dim, np.float32) if warm_state is None else warm_state
     for _ in range(
         3
     ):  # warm up in the inference thread: VLA first calls take 2-5 s (and checks the server link)
@@ -934,6 +967,8 @@ def main():
     log = {
         k: [] for k in ("wall", "t_ep", "phase", "frame", "token", "hands", "chunk_t0", "state", "joint_ref")
     }
+    if state_dim == 46:  # one row per chunk request: the exact 46D state sent, and when
+        log.update(state46=[], state46_wall=[], state46_t_ep=[])
     no_ref = np.full(31, np.nan, np.float32)
 
     def record(token, hands, phase, t_ep, k, chunk_t0, joint_ref):
@@ -972,6 +1007,12 @@ def main():
 
     def robot_states(t_ep):
         """Robot state at t_ep - i/fps (oldest first), nearest earlier tick; the current state if none yet."""
+        # 46D-state model: the current 46D state, one observation step, logged as it is submitted
+        if state_dim == 46:
+            now = sonic46_state(state.latest())
+            for key, val in (("state46", now), ("state46_wall", time.time()), ("state46_t_ep", t_ep)):
+                log[key].append(val)
+            return [now]
         now = observation_state(state.latest())
         out = []
         for i in reversed(range(policy.n_obs)):
@@ -987,9 +1028,11 @@ def main():
             joints = replay_chunk(replay, k, a.replay_horizon)
         else:
             # --state-source dataset: recorded state (isolates execution from state feedback); robot: closed loop
-            states = (
-                [o[2] for o in obs] if a.state_source == "dataset" else [s + state_offset for s in robot_hist]
-            )
+            # --state-offset is 28-D (sim experiments with 28D policies); without it the state goes as measured, any size
+            if a.state_source == "dataset":
+                states = [o[2] for o in obs]
+            else:
+                states = [s + state_offset for s in robot_hist] if a.state_offset else robot_hist
             joints = policy.chunk_rtc(states, [o[1] for o in obs], task, rtc_offset, rtc_delay)
         if a.synthetic_waist:
             times = (k + np.arange(len(joints))) / images.fps
@@ -1028,7 +1071,21 @@ def main():
             # flush first too: an Enter typed after the last verdict answer (double Enter at the note prompt, or during
             # the save) would otherwise pass this trial's "in position" gate at once
             start_trial_input(a.gate_dir, trial)
-            backend.take_over(trial, a.trials)
+            if getattr(
+                backend, "at_ready", False
+            ):  # --ready-pose: already in POSE mode, holding the ready pose
+                with backend.holding():
+                    gate(f"ready.{trial}", a.gate_dir, f"trial {trial + 1}/{a.trials}: ", consume=True)
+            else:
+                backend.take_over(trial, a.trials)
+                if (
+                    getattr(backend, "ready", None) is not None
+                ):  # session start: raise to the ready pose first
+                    backend.raise_to_ready(
+                        "[streamer] clear the space over the table, then press Enter to raise the arm to the ready pose"
+                    )
+                    with backend.holding():
+                        gate(f"ready.{trial}", a.gate_dir, f"trial {trial + 1}/{a.trials}: ", consume=True)
             start_trial_input(a.gate_dir, trial)
         # Optional hold on the rest pose (hands open unless a startup path sets them) before the first observation: in
         # planner mode the deploy keeps the Dex3 hands closed, so without it the policy's first input shows a fist although
@@ -1054,6 +1111,7 @@ def main():
         last_accepted = True  # the first chunk is playing
         echo_lost = None  # t_ep since the deploy's token_state stopped matching our tokens
         episode_end = "completed"
+        handover = HandoverDetector(open_s=a.end_on_handover) if a.end_on_handover > 0 else None
         for i in ticks(int(duration / TICK)):
             t_ep = i * TICK
             if trial is not None and stop_requested(a.gate_dir, trial):
@@ -1102,6 +1160,13 @@ def main():
                 episode_end = f"watchdog: {reason}"
                 print(f"[streamer] {episode_end}: ending episode", flush=True)
                 break
+            # the freshly read robot state, timed by the detector's own monotonic clock (not t_ep: late ticks are
+            # caught up without sleeping, so t_ep can race ahead of real time after a stall)
+            msg = state.latest()
+            if handover is not None and msg and handover.update(float(observation_state(msg)[21:28].mean())):
+                episode_end = "handover complete"
+                print(f"[streamer] {episode_end}: ending episode", flush=True)
+                break
             # slot is None: the previous result was consumed at the top of this tick (a request that finished after
             # that check is taken next tick instead of being overwritten unaccepted)
             if t_ep >= next_replan and slot is None and not worker.busy:
@@ -1118,7 +1183,8 @@ def main():
                 f"[streamer] chunk inference s: median {np.median(latencies):.2f}, max {max(latencies):.2f}, n {len(latencies)}",
                 flush=True,
             )
-        backend.finish()
+        # --ready-pose: every trial ends at the ready pose (the session end lowers the arm once, after the last verdict)
+        backend.finish(to_ready=trial is not None and getattr(backend, "ready", None) is not None)
         return episode_end, frames
 
     def run_episode_or_hand_back(trial: int | None) -> tuple[str, list]:
@@ -1136,44 +1202,68 @@ def main():
         trial = next_trial(a.session_dir)
         if trial:
             print(f"[eval] {a.session_dir} has {trial} trials: continuing with trial {trial + 1}", flush=True)
-        while trial < a.trials:
-            # the checkpoint serving this trial, asked anew each trial: a model swapped behind the same port must
-            # not continue a session (a fresh RemotePolicy uses its own socket, apart from the inference thread's)
-            model = (
-                RemotePolicy(a.policy_server, a.policy_timeout_s).model if a.policy_server else a.policy_path
-            )
-            first = (
-                json.loads(Path(a.session_dir, "results.jsonl").read_text().splitlines()[0]).get("model")
-                if trial
-                else None
-            )
-            if first and model != first:
-                raise SystemExit(
-                    f"[eval] the policy server now serves {model}, trial 1 used {first}: use a new --session-dir"
+
+        def held():
+            """--ready-pose: keep streaming the ready pose while the main thread waits (verdict, save, model check)."""
+            return backend.holding() if getattr(backend, "at_ready", False) else contextlib.nullcontext()
+
+        try:
+            while trial < a.trials:
+                # the checkpoint serving this trial, asked anew each trial: a model swapped behind the same port must
+                # not continue a session (a fresh RemotePolicy uses its own socket, apart from the inference thread's)
+                with held():
+                    model = (
+                        RemotePolicy(a.policy_server, a.policy_timeout_s).model
+                        if a.policy_server
+                        else a.policy_path
+                    )
+                    first = (
+                        json.loads(Path(a.session_dir, "results.jsonl").read_text().splitlines()[0]).get(
+                            "model"
+                        )
+                        if trial
+                        else None
+                    )
+                if first and model != first:
+                    raise SystemExit(
+                        f"[eval] the policy server now serves {model}, trial 1 used {first}: use a new --session-dir"
+                    )
+                episode_end, frames = run_episode_or_hand_back(trial)
+                print(f"[eval] trial {trial + 1}/{a.trials} ended: {episode_end}", flush=True)
+                if a.gate_dir:
+                    write_ended(a.gate_dir, trial, episode_end)
+                with held():
+                    verdict = (
+                        gate_verdict(a.gate_dir, trial, reasons)
+                        if a.gate_dir
+                        else ask_verdict(reasons, episode_end)
+                    )
+                    if verdict is not None:
+                        extra = {
+                            "episode_end": episode_end,
+                            "args": json.dumps(vars(a), default=str),
+                            "model": model or "",
+                            **verdict,
+                        }
+                        print(f"[eval] saving trial {trial + 1}...", flush=True)
+                        write_trial(a.session_dir, trial, log, extra, frames)
+                if verdict is None:
+                    print(f"[eval] trial {trial + 1} discarded: redo", flush=True)
+                    continue
+                print(
+                    f"[eval] trial {trial + 1}/{a.trials} saved: {verdict['verdict']} {verdict['reason']}".rstrip(),
+                    flush=True,
                 )
-            episode_end, frames = run_episode_or_hand_back(trial)
-            print(f"[eval] trial {trial + 1}/{a.trials} ended: {episode_end}", flush=True)
-            if a.gate_dir:
-                write_ended(a.gate_dir, trial, episode_end)
-            verdict = (
-                gate_verdict(a.gate_dir, trial, reasons) if a.gate_dir else ask_verdict(reasons, episode_end)
-            )
-            if verdict is None:
-                print(f"[eval] trial {trial + 1} discarded: redo", flush=True)
-                continue
-            extra = {
-                "episode_end": episode_end,
-                "args": json.dumps(vars(a), default=str),
-                "model": model or "",
-                **verdict,
-            }
-            print(f"[eval] saving trial {trial + 1}...", flush=True)
-            write_trial(a.session_dir, trial, log, extra, frames)
-            print(
-                f"[eval] trial {trial + 1}/{a.trials} saved: {verdict['verdict']} {verdict['reason']}".rstrip(),
-                flush=True,
-            )
-            trial += 1
+                trial += 1
+            if getattr(backend, "at_ready", False):  # session end: lower the arm from the ready pose once
+                backend.finish()
+        except BaseException as exc:
+            if getattr(
+                backend, "pose", False
+            ):  # e.g. Ctrl-C at the verdict prompt while holding the ready pose
+                say(f"[streamer] {exc!r}: holding, then handing back before exiting")
+                backend.finish()
+            raise
         print(f"[eval] session {a.session_dir}: {summarize(a.session_dir)}", flush=True)
     else:
         episode_end, _ = run_episode_or_hand_back(None)

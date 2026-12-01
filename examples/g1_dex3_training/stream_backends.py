@@ -24,6 +24,7 @@ import os
 import select
 import struct
 import sys
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -100,6 +101,23 @@ def observation_state(msg: dict) -> np.ndarray:
     return np.concatenate([body[15:29], left, right[RIGHT_ORDER]]).astype(np.float32)
 
 
+# Dex3 hand_q -> the robot model's joint order (index 0/1, middle 0/1, thumb 0/1/2) for both hands: what NVIDIA's data
+# exporter stores (robot_model.get_configuration_from_actuated_joints, checked on marker values 2026-10-21).
+OFFICIAL_HAND_ORDER = np.array([3, 4, 5, 6, 0, 1, 2])
+
+
+def sonic46_state(msg: dict) -> np.ndarray:
+    """46D state of the official GR00T UNITREE_G1_SONIC config (gr00t_official_server.py), in its key order: left and
+    right leg 6+6, waist 3, left and right arm 7+7, left and right hand 7+7, projected gravity 3 (world [0, 0, -1] in the
+    pelvis frame from the IMU base_quat w, x, y, z, as gear_sonic compute_projected_gravity)."""
+    body = np.asarray(msg["body_q"], np.float64)
+    left, right = (np.asarray(msg[k], np.float64)[OFFICIAL_HAND_ORDER] for k in ("left_hand_q", "right_hand_q"))
+    quat = np.asarray(msg["base_quat"], np.float64)
+    w, x, y, z = quat / np.linalg.norm(quat)
+    gravity = [2 * (w * y - x * z), -2 * (y * z + w * x), 2 * (x * x + y * y) - 1]
+    return np.concatenate([body[0:29], left, right, gravity]).astype(np.float32)
+
+
 def say(text: str) -> None:
     """print() that cannot raise: a closed log pipe (tee gone) must not stop a blend out or handback."""
     with contextlib.suppress(OSError, ValueError):
@@ -157,6 +175,7 @@ def wait_state(state) -> None:
 GATE_PROMPTS = {
     "deploy_ready": "when the deploy has printed 'Init Done', press Enter to start control in PLANNER mode",
     "settled": "move the robot into position at the table (planner mode), then press Enter to start the episode",
+    "ready": "the robot holds the ready pose (hand over the table): place the bottle, then press Enter to start",
 }
 
 
@@ -200,6 +219,32 @@ def flush_stdin() -> None:
             termios.tcflush(sys.stdin, termios.TCIFLUSH)
 
 
+def load_ready(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """--ready-pose .npz from make_ready_pose.py: the recorded SONIC token (64) and Dex3 hand targets (14) of a ready
+    pose, hand over the table (the 10-19 handover recordings return there between attempts)."""
+    z = np.load(path)
+    token, hands = z["token"].astype(np.float32), z["hands"].astype(np.float32)
+    if token.shape != (64,) or hands.shape != (14,):
+        raise ValueError(f"{path}: expected token (64,) and hands (14,), got {token.shape} and {hands.shape}")
+    return token, hands
+
+
+def load_ready_path(path: Path) -> dict | None:
+    """The optional raise / lower paths of a --ready-pose .npz (make_ready_pose.py --raise-episode), 50 Hz rows:
+    raise_tokens/raise_hands (recorded, played forward) and lower_tokens/lower_hands (the reversed joint path,
+    re-encoded). None for a pose-only file."""
+    z = np.load(path)
+    keys = ("raise_tokens", "raise_hands", "lower_tokens", "lower_hands")
+    if not all(k in z for k in keys):
+        return None
+    out = {k: z[k].astype(np.float32) for k in keys}
+    for k in ("raise", "lower"):
+        t, h = out[f"{k}_tokens"], out[f"{k}_hands"]
+        if t.ndim != 2 or t.shape[1] != 64 or h.shape != (len(t), 14) or len(t) < 2:
+            raise ValueError(f"{path}: bad {k} path, tokens {t.shape}, hands {h.shape}")
+    return out
+
+
 def load_startup(path: Path) -> dict:
     """--startup-tokens .npz from sonic_table_startup.py plan: tokens/hands (and rev_*) arrays and the path's fps."""
     z = np.load(path)
@@ -228,6 +273,14 @@ class SonicBackend:
         self.frame, self.last_sent, self.last_hands, self.slewed = 0, None, None, 0
         self.pose = False  # POSE mode commanded and not yet handed back: an error must still call finish()
         self.recent = deque(maxlen=25)  # tokens sent in the last 0.5 s: the deploy's echo lags by a few ticks
+        # --ready-pose: --trials sessions wait between trials at this pose (hand over the table) instead of handing back
+        ready = getattr(a, "ready_pose", None)
+        self.ready = load_ready(Path(ready)) if ready else None
+        self.ready_path = load_ready_path(Path(ready)) if ready else None
+        self.at_ready = False
+        self.stance: tuple[np.ndarray, np.ndarray] | None = (
+            None  # the take-over rest pose, for the session end
+        )
 
     def send(self, token, hands, phase, t_ep=-1.0, k=-1, chunk_t0=np.nan, joint_ref=None):
         token = np.asarray(token, np.float32)
@@ -299,6 +352,7 @@ class SonicBackend:
                 self.send(LATENT_INITIAL_MOTION_TOKEN, self.zero_h, "initial")
             self.pub.send(command_message(start=True, planner=False))
             self.pose = True
+        self.stance = (self.rest_token.copy(), self.rest_hands.copy())
         print("[streamer] command: POSE mode (streamed tokens)", flush=True)
 
     def wait_tick(self):
@@ -335,17 +389,64 @@ class SonicBackend:
         joint_ref = None if self.jres is None else self.jres.token_at(t_ep)
         self.send(out[:64], out[64:], "episode", t_ep, k, chunk_t0, joint_ref=joint_ref)
 
-    def hold_for_operator(self):
+    def _blend_to(self, token, hands, phase, n=50):
+        last_token, last_hands = self.last_sent, self.last_hands
+        for i in ticks(n):
+            w = (i + 1) / n
+            self.send((1 - w) * last_token + w * token, (1 - w) * last_hands + w * hands, phase)
+
+    def _play50(self, tokens, hands, phase):
+        """A 50 Hz path (one row per tick: the recordings' rate)."""
+        for i in ticks(len(tokens)):
+            self.send(tokens[i], hands[i], phase)
+
+    def go_ready(self):
+        """--ready-pose: 1 s blend from the current command to the ready pose, which then is the rest pose (the next
+        trial's hold and blend in start there)."""
+        token, hands = self.ready
+        last_token, last_hands = self.last_sent, self.last_hands
+        for i in ticks(50):
+            w = (i + 1) / 50
+            self.send((1 - w) * last_token + w * token, (1 - w) * last_hands + w * hands, "to ready")
+        self.rest_token, self.rest_hands, self.at_ready = token, hands, True
+
+    @contextlib.contextmanager
+    def holding(self):
+        """Keep streaming the last command at 50 Hz from a thread while the main thread blocks on the operator (the
+        verdict prompt, the next trial's start): POSE mode needs a token every 20 ms. Not recorded (the trial log is
+        being written meanwhile); the main thread sends nothing until it ends."""
+        stop = threading.Event()
+        token, hands = self.last_sent, self.last_hands
+
+        def run():
+            for _ in ticks(10**9):
+                if stop.is_set():
+                    return
+                self.pub.send(pose_message(token, hands, self.frame))
+                self.frame += 1
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join()
+
+    def hold_for_operator(self, prompt: str | None = None) -> bool:
         """Keep streaming the last token and hands (hands stay closed on a held bottle) until the operator has cleared
         the space and pressed Enter: the blend back to the rest pose sweeps the raised arm down (G1: into the box on
-        the table). Without usable stdin, hold until Ctrl-C. --gate-dir runs (sims) do not stop here."""
+        the table). Without usable stdin, hold until Ctrl-C. --gate-dir runs (sims) do not stop here.
+        Returns True for Enter (or a gate-dir run) and False for Ctrl-C: a cancel is no clearance confirmation, so
+        callers that would move into the box space (raise or go to the ready pose) must not move on it (PR #48)."""
         if self.a.gate_dir is not None:
-            return
+            return True
         token, hands = self.last_sent, self.last_hands
         flush_stdin()
         say(
-            "[streamer] holding the current pose: clear the space (move the box / take the bottle), then press Enter "
-            "to return to the initial pose"
+            prompt
+            or "[streamer] holding the current pose: clear the space (move the box / take the bottle), then press "
+            "Enter to return to the initial pose"
         )
         usable, pending = True, bytearray()
         try:
@@ -354,18 +455,52 @@ class SonicBackend:
                 if usable:
                     pressed = enter_pressed(pending)
                     if pressed:
-                        return
+                        return True
                     if pressed is None:
                         usable = False
                         say("[streamer] stdin unusable: holding the current pose until Ctrl-C")
         except KeyboardInterrupt:
-            say("[streamer] Ctrl-C: returning to the initial pose")
+            say("[streamer] Ctrl-C")
+        return False
 
-    def finish(self):
+    def raise_to_ready(self, prompt: str):
+        """--ready-pose session start: hold until Enter, then raise to the ready pose. Ctrl-C does not raise the arm: it
+        raises KeyboardInterrupt into the session cleanup (hold, then stance and planner mode)."""
+        if not self.hold_for_operator(prompt):
+            raise KeyboardInterrupt
+        if (
+            self.ready_path is not None
+        ):  # along the recorded raise (it cleared the box), not straight to the pose
+            path = self.ready_path
+            self._blend_to(path["raise_tokens"][0], path["raise_hands"][0], "to raise start")
+            self._play50(path["raise_tokens"], path["raise_hands"], "raise")
+        self.go_ready()
+
+    def finish(self, to_ready: bool = False):
+        """End of an episode. to_ready (--ready-pose, all but the last trial): hold, then go to the ready pose and stay
+        in POSE mode. Otherwise (and at the session end): hold, back to the take-over rest pose, hand back."""
         a, startup = self.a, self.startup
-        rest_token, rest_hands = self.rest_token, self.rest_hands
         say(f"[streamer] token slew limit active on {self.slewed} ticks so far")
-        self.hold_for_operator()
+        if to_ready and self.ready is not None:
+            if not self.hold_for_operator(
+                "[streamer] holding the current pose: press Enter to move to the ready pose (hand over the table)"
+            ):
+                raise KeyboardInterrupt  # cancelled: the session cleanup holds again, then stance + planner
+            self.go_ready()
+            return
+        lower = None
+        if self.at_ready and self.stance is not None:  # session end: from the ready pose down to the stance
+            self.rest_token, self.rest_hands = self.stance
+            self.at_ready = False
+            lower = self.ready_path
+        rest_token, rest_hands = self.rest_token, self.rest_hands
+        if not self.hold_for_operator():
+            say("[streamer] returning to the initial pose")
+        if (
+            lower is not None
+        ):  # retrace the recorded raise downward (re-encoded reverse), then blend to the stance
+            self._blend_to(lower["lower_tokens"][0], lower["lower_hands"][0], "to lower start")
+            self._play50(lower["lower_tokens"], lower["lower_hands"], "lower")
         last_token, last_hands = self.last_sent, self.last_hands
         for i in ticks(
             50
@@ -446,7 +581,7 @@ class DecoupledBackend:
     def episode_tick(self, t_ep, k, chunk_t0):
         self.send(self.jres.token_at(t_ep), "episode", t_ep, k, chunk_t0)
 
-    def finish(self):
+    def finish(self, to_ready: bool = False):  # to_ready: --ready-pose is sonic backend only
         last = self.last
         for i in ticks(100):  # 2 s back to the measured start pose
             w = (i + 1) / 100
