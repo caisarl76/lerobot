@@ -276,9 +276,8 @@ the deadline and then sagged by 0.5–1.8 cm. This is the tracking error of #62.
   the grasp. A correction at the grasp pose removes it.
 - The recorded `label78` of run 3 trial 0, replayed in token mode (`g1_sonic`), gives the same `grasped` result and the
   same bottle height on every tick (difference 0.0 cm over 1647 ticks).
-- Two head-camera videos (run 3, trials 0 and 1) are kept with the run for the jitter review.
-- The replay check and the videos are from run 3 only. The run 4 logs were not replayed, and the jitter in time is not
-  checked.
+- Two head-camera videos (run 3, trials 0 and 1) were reviewed by eye (2026-12-02): the motion does not jitter.
+- The replay check and the videos are from run 3 only. The run 4 logs were not replayed or reviewed for jitter.
 - For WS3: correct the height after the lift (closed loop) and wait for `physical_success`; do not use the time from
   the command alone. 46 ticks is the time until a sent target reaches the centre frame (the body token is decoded 1
   tick later); it is not the time the lift physically completes.
