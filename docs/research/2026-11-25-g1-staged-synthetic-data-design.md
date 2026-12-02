@@ -194,18 +194,22 @@ its full prim path, because Isaac Sim 6.1 nests the links and a physics glob spa
 - The references open the hand inside the episode, at the handover release. After that, the bottle rests on the open
   palm and carries its full weight there (4.9 N).
 
-**IK through SONIC (WS1.3), gate not passed yet.** Palm-down targets on a grid (x 0.30–0.50 m, |y| ≤ 0.30 m, z pelvis +
+**IK through SONIC (WS1.3), gate failed (issue caisarl76/lerobot#62).** Palm-down targets on a grid (x 0.30–0.50 m, |y| ≤ 0.30 m, z pelvis +
 0–0.20 m), robot spawned at yaw 30°. The IK converges on 173/175 targets per hand. Tracked (palm ≤ 3 cm and wrist ≤ 10°
 in the env frame, gate ≥ 90 % of converged):
 
-| Run                     | Right  | Left   | Palm p50 / p95 (R) |
-| ----------------------- | ------ | ------ | ------------------ |
-| Open loop               | 13/173 | 20/173 | 4.8 / 7.1 cm       |
-| 2 corrections, gain 1.0 | 98/173 | 86/173 | 2.7 / 7.8 cm       |
+| Run                     | Right   | Left    | Palm p50 / p95 (R) |
+| ----------------------- | ------- | ------- | ------------------ |
+| Open loop               | 13/173  | 20/173  | 4.8 / 7.1 cm       |
+| 2 corrections, gain 1.0 | 98/173  | 86/173  | 2.7 / 7.8 cm       |
+| 3 corrections, gain 0.7 | 123/173 | 121/173 | 2.0 / 6.9 cm       |
 
 - In the open-loop run, about half the error is base sway and half is arm tracking. In the current pelvis frame the palm
   error is 2.4 cm p50, and the sim elbow is 0.2 rad more bent than the IK solution.
 - Near the reach limit (x 0.45–0.50 m), many corrected targets cannot be solved.
+- With 3 corrections the error still falls on each correction (left p50 4.7 → 3.5 → 2.6 → 2.1 cm). For x ≤ 0.40 m, 89/105
+  (right) and 84/105 (left) are tracked; most misses are 3.0–4.5 cm. The gate is recorded as failed, and Task 8 decides
+  whether the tracking is good enough for grasps.
 
 **Dex3 contact settings (WS1.4).** The hold test replays the 6 lifted grid spots. At a lift of 9 cm, it freezes the
 command for 100 ticks. Each trial log alone recomputes the lift tick, the closed hand command and the palm-frame slip.
@@ -228,6 +232,40 @@ and the bottle.
   shapes, it still held with no slip. So the sweep says little about friction itself.
 - The shortfalls and contact flicker come from grasp acquisition, which is sensitive to small changes in the run. The
   Task 8 acceptance test on held-out placements decides whether this matters.
+
+## WS1 acceptance (Task 8): IK -> joint path -> Dex3 grasp -> lift and shake (2026-12-02)
+
+`arena_sonic/ws1_accept.py`. Ten seeded bottle spots in the grid region, each at least 1 cm from every grid spot. Each
+trial uses the grasp of the nearest lifted grid replay: the right palm point and wrist rotation relative to the bottle,
+and the closed hand command at the first `grasped` tick. Every target goes through `g1_sonic_joint`. The right arm uses
+G1IK at the current pelvis pose.
+
+Sequence: pre-grasp 8 cm back along the source approach, then 3 closed-loop corrections there, then 1.5 s to the grasp,
+then 2 corrections at the grasp pose, then close the hand over 0.5 s, then lift the palm 10 cm over 1 s, then ±2 cm
+sideways twice (peak 12.6 cm/s), then a 2 s hold. Commands reach the robot 46 ticks after they are sent, so the lift
+deadline (1.5 s) counts from the first lift tick sent + 46. Gate per trial, recomputed from the log: the bottle 10 ± 1
+cm above the case within the deadline; then contact on every tick to the end of the hold, palm-frame slip ≤ 1 cm,
+penetration ≤ 2 mm. Pass: 9/10.
+
+| Run                                           | Pass | Failures                                           |
+| --------------------------------------------- | ---- | -------------------------------------------------- |
+| 1: pre-grasp sideways (along the palm normal) | 7/10 | 3 × the open thumb hit the bottle at the pre-grasp |
+| 2: pre-grasp from above (source approach)     | 2/10 | 7 × lift short, 1 × tracking                       |
+| 3: run 2 + 2 corrections at the grasp pose    | 7/10 | 3 × lift short (8.0, 8.7, 8.7 cm at the deadline)  |
+
+**Result: FAIL (7/10).** The grasp itself held in all 10 trials of run 3: contact on every window tick, slip ≤ 0.17 cm,
+penetration ≤ 0.04 mm. The failures are the arm's height under load. The 3 short trials reached 9 cm 5–80 ticks after
+the deadline and then sagged by about 1 cm. This is the tracking error of #62.
+
+- In the source replays the palm comes down from 8–9 cm above the bottle. A sideways pre-grasp puts the open thumb
+  against the bottle.
+- The tracking bias depends on the pose. A correction made 8 cm above the grasp leaves the palm about 1.5 cm high at
+  the grasp. A correction at the grasp pose removes it.
+- The recorded `label78` of run 3 trial 0, replayed in token mode (`g1_sonic`), gives the same `grasped` result and the
+  same bottle height on every tick (difference 0.0 cm over 1647 ticks).
+- Two head-camera videos (run 3, trials 0 and 1) are kept with the run for the jitter review.
+- For WS3: correct the height after the lift (closed loop) and wait for `physical_success`; do not use the time from
+  the command alone.
 
 ## Survey (2026-11-25, four parallel searches; claims spot-checked where marked)
 
