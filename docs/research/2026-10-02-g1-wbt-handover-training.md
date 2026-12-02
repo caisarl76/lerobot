@@ -330,11 +330,11 @@ The PC2 streamer copy was re-synced after s03 (10-14 15:33 KST); the only stream
 (each trial records the served checkpoint, `model`). Streamer args are otherwise identical to s03 apart from session
 dir and server port. Trials are numbered from 1 (session files `trial_000` = trial 1).
 
-| Session | When (KST) | Score (user) | Conditions |
-| ------- | ---------- | ------------ | ---------- |
-| `s05_wbt_groot_he_handover` | 10-15 14:47 | 0/1 | two bottles on the box; ran to the 30 s cap |
-| `s06_wbt_groot_he_handover` | 10-15 16:39 | 2/5 | one bottle; box rotated relative to the robot in trials 2–5; operator hands on the box in trials 3–5 |
-| `s07_wbt_groot_he_handover` | 10-16 09:37 | 4/5 | one bottle; box square to the robot (as in s03); fingertips at the far box edge only |
+| Session                     | When (KST)  | Score (user) | Conditions                                                                                           |
+| --------------------------- | ----------- | ------------ | ---------------------------------------------------------------------------------------------------- |
+| `s05_wbt_groot_he_handover` | 10-15 14:47 | 0/1          | two bottles on the box; ran to the 30 s cap                                                          |
+| `s06_wbt_groot_he_handover` | 10-15 16:39 | 2/5          | one bottle; box rotated relative to the robot in trials 2–5; operator hands on the box in trials 3–5 |
+| `s07_wbt_groot_he_handover` | 10-16 09:37 | 4/5          | one bottle; box square to the robot (as in s03); fingertips at the far box edge only                 |
 
 - **s05 relabelled success → fail ("dropped the object").** The robot grasped and lifted bottle A, released it on
   seeing bottle B, and A fell to the floor. The operator then put bottle B on the box (the right hand closed near the
@@ -405,7 +405,13 @@ set). Training notes in the [2026-10-15 note](2026-10-15-g1-handover-261014-out-
   opening and closing at ~3 Hz. The operator scored it a fail; the user corrected it to success at review (10-21),
   in `results.jsonl` and `trial_000.npz` on PC2 and the workstation and in the dataset and draft
   `eval_session.json` (originals kept as `results.jsonl.orig`). The other successes took 81, 72 and 21 s (s08:
-  11–16 s); with s08's 30 s cap only trials 1 (its first attempt) and 10 pass, 2/10.
+  11–16 s), but those are trial lengths: s09 had no cap and several attempts per trial.
+- **First attempt (corrected 2026-12-01; this note said "2/10 within s08's 30 s cap" before):** from the hand data
+  (PR #41), 1/10 with 4 unknown (trials 1, 4, 6, 7: a grasp follows the first release, or the operator failed the
+  trial). In camera frames around each first release, a glove takes the bottle in trials 1, 4 and 7 (released at
+  11.7, 24.3 and 17.7 s). Trial 6, an operator fail that stalled later, shows only a glove tip at the bottle after the
+  release at 16.7 s. Trial 10, the hand-data success, shows no glove. So about 5/10 first attempts ended in a handover,
+  all within 25 s, with trials 6 and 10 the least certain. That is still well below s08's 9/10.
 - **Why the second attempt stalled:** the policy has no memory (`n_obs_steps` 1), so the first attempt does not
   carry over; the input does. 157 of the 200 training frames nearest the stalled pose are from the 10-19 recordings,
   where the robot waited at ready while the operator reset the bottle, and in those frames the arm moves half as
@@ -544,6 +550,14 @@ success may come from the later attempt).
   failure (trial 3, grasp missed on a 2nd attempt). The training episodes end about 2 s after the release and only 20
   of 94 contain a re-grasp, so a second attempt starts from a state the model has rarely seen. Hence one attempt per
   trial: PR #47 `--end-on-handover` (merged `0d97a7b5`).
+- **Camera review of the other unknown first attempts (2026-12-01).** Sessions s01, s05, s12, s13, s16, s22, s22c,
+  s23, s24 and s31 have 17 unknown first attempts, all operator fails ("dropped the object"). In 15 the camera shows a
+  drop: the bottle falls or tumbles out of the hand, and is sometimes caught afterwards. In s23 `trial_005` and s24
+  `trial_002` the glove holds the bottle at the release in the still frames, but the operator watched the videos
+  (2026-12-02) and confirmed both were drops. s01 `trial_001` is unclear (no glove in view) and s22 `trial_000` has no camera frames. A
+  glove near the bottle is not enough on its own: in s01 `trial_002` and s23 `trial_003` it was there and the bottle
+  still fell. Per-trial notes, contact sheets and the script:
+  `/mnt/data/jihun/g1_eval_sessions/camera_review_20261201/`.
 - **s18: 10/10**, every trial ended by itself with "handover complete", one attempt each, no regrasps, 3 % still.
 - **s19: 10/10 on the grid from the ready pose** (PR #48, merged `a662af02`): trials end and start at a recorded pose
   with the hand over the box, so the arm no longer sweeps down through the box after each trial. The model never
