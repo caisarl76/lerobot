@@ -277,7 +277,9 @@ the deadline and then sagged by 0.5–1.8 cm. This is the tracking error of #62.
 - The recorded `label78` of run 3 trial 0, replayed in token mode (`g1_sonic`), gives the same `grasped` result and the
   same bottle height on every tick (difference 0.0 cm over 1647 ticks).
 - Two head-camera videos (run 3, trials 0 and 1) were reviewed by eye (2026-12-02): the motion does not jitter.
-- The replay check and the videos are from run 3 only. The run 4 logs were not replayed or reviewed for jitter.
+- All 10 run 4 (seed 1) logs replayed in token mode (`replay --video_trials 1 --enable_cameras`): same `grasped`
+  result in 10/10, bottle height difference ≤ 0.16 cm at the window end and ≤ 0.20 cm on any tick. Their head videos
+  (`replay_NNN/replay_head.mp4`) were reviewed by eye: the jitter is very minor; trial 4 sways a little. Usable as data.
 - For WS3: correct the height after the lift (closed loop) and wait for `physical_success`; do not use the time from
   the command alone. 46 ticks is the time until a sent target reaches the centre frame (the body token is decoded 1
   tick later); it is not the time the lift physically completes.

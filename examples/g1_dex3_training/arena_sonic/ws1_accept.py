@@ -398,6 +398,7 @@ def replay(args):
         lab, placed = d["label78_all"], info["placed_tick"]
         z, grasped = [], []
         hold = None
+        frames = [] if args.video_trials > 0 else None  # head JPEG per 2nd tick after placement, as in `run`
         for k, a in enumerate(lab):
             if k == placed:
                 c = info["case_pose"]
@@ -410,6 +411,8 @@ def replay(args):
                 _, g = hold.update()
                 grasped.append(bool(g[0]))
                 z.append(sim.bottle_low_z())
+                if frames is not None and len(z) % 2 == 1:
+                    frames.append(sim.image(jpeg=True))
         z_log = low_z(d["bottle_pos"], d["bottle_quat"], isc.BOTTLE_H, isc.BOTTLE_R)
         n = min(len(z), len(z_log))
         w1 = info["window_end"] if info["window_end"] > 0 else n
@@ -422,6 +425,11 @@ def replay(args):
         )
         Path(args.out).mkdir(parents=True, exist_ok=True)
         (Path(args.out) / "replay_check.json").write_text(json.dumps(res, indent=1))
+        if frames:
+            np.savez(
+                Path(args.out) / "replay_frames.npz",
+                jpeg=np.array([np.frombuffer(f, np.uint8) for f in frames], dtype=object),
+            )
         print(f"[ws1_replay] {json.dumps(res)}", flush=True)
         os._exit(0)
 
