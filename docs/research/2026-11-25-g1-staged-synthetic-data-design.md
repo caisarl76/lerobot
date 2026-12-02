@@ -247,18 +247,25 @@ deadline (1.5 s) counts from the first lift tick sent + 46. Gate per trial, reco
 cm above the case within the deadline; then contact on every tick to the end of the hold, palm-frame slip ≤ 1 cm,
 penetration ≤ 2 mm. Pass: 9/10.
 
-| Run                                           | Pass | Failures                                           |
-| --------------------------------------------- | ---- | -------------------------------------------------- |
-| 1: pre-grasp sideways (along the palm normal) | 7/10 | 3 × the open thumb hit the bottle at the pre-grasp |
-| 2: pre-grasp from above (source approach)     | 2/10 | 7 × lift short, 1 × tracking                       |
-| 3: run 2 + 2 corrections at the grasp pose    | 7/10 | 3 × lift short (8.0, 8.7, 8.7 cm at the deadline)  |
+| Run                                                        | Pass     | Failures                                                                |
+| ---------------------------------------------------------- | -------- | ----------------------------------------------------------------------- |
+| 1: pre-grasp sideways (along the palm normal)              | 7/10     | 3 × the open thumb hit the bottle at the pre-grasp                      |
+| 2: pre-grasp from above (source approach)                  | 2/10     | 7 × lift short, 1 × tracking                                            |
+| 3: run 2 + 2 corrections at the grasp pose                 | 7/10     | 3 × lift short (8.0, 8.7, 8.7 cm at the deadline)                       |
+| 4: run 3 + review fixes, same placements                   | 7/10     | 2 × lift short, 1 × the hand hit the bottle on its way to the pre-grasp |
+| 4: run 3 + review fixes, new placements (seed 1, held out) | **8/10** | 2 × lift short (5.7, 8.2 cm)                                            |
 
-**Result: FAIL (7/10).** The grasp itself held in all 10 trials of run 3: contact on every window tick, slip ≤ 0.17 cm,
-penetration ≤ 0.04 mm. The failures are the arm's height under load. The 3 short trials reached 9 cm 5–80 ticks after
-the deadline and then sagged by about 1 cm. This is the tracking error of #62.
+**Result: FAIL.** Runs 1-3 used the same 10 placements, and the protocol was changed between them, so their best score
+is not a held-out result. The checkpoint review fixes (wait 96 ticks before each correction's measurement, keep a
+correction only if it solves, report the hold height) were then run once on new placements: **8/10**. In run 3 the grasp itself held in all 10 trials: contact on every tick from the lift-command start to the
+window end, penetration ≤ 0.04 mm, palm-frame slip ≤ 0.17 cm from the end of the lift ramp (≤ 0.36 cm from the
+lift-command start). The failures are the arm's height under load. The 3 short trials reached 9 cm 5–80 ticks after
+the deadline and then sagged by 0.5–1.8 cm. This is the tracking error of #62.
 
 - In the source replays the palm comes down from 8–9 cm above the bottle. A sideways pre-grasp puts the open thumb
   against the bottle.
+- The bottle's lowest height during the 2 s hold drops below the lift height in many passing trials (run 4 held out:
+  6.5-10.0 cm). The gate checks only that the bottle reaches 9 cm. WS3 transport must check the height while carrying.
 - The tracking bias depends on the pose. A correction made 8 cm above the grasp leaves the palm about 1.5 cm high at
   the grasp. A correction at the grasp pose removes it.
 - The recorded `label78` of run 3 trial 0, replayed in token mode (`g1_sonic`), gives the same `grasped` result and the
