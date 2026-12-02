@@ -198,13 +198,14 @@ its full prim path, because Isaac Sim 6.1 nests the links and a physics glob spa
 0–0.20 m), robot spawned at yaw 30°. The IK converges on 173/175 targets per hand. Tracked (palm ≤ 3 cm and wrist ≤ 10°
 in the env frame). The gate is ≥ 90 % of all 175 targets per hand; the first version counted converged targets only.
 All three runs predate the correction fixes of the Tasks 5-8 review (wait 96 ticks before measuring, keep a correction
-only if it solves): they are rescored with the current gate, not rerun.
+only if it solves): they are rescored with the current gate. The last row is the c3 setting rerun on the fixed code; the result is the same (by reach x 0.30/0.35/0.40/0.45/0.50 m: right 30/28/31/19/15, left 30/27/27/24/14 of 35). Of the misses, half (right 26/52, left 17/53) had a corrected solve fail, and most others end 3-4.5 cm off.
 
-| Run                     | Right   | Left    | Palm p50 / p95 (R) |
-| ----------------------- | ------- | ------- | ------------------ |
-| Open loop               | 13/175  | 20/175  | 4.8 / 7.1 cm       |
-| 2 corrections, gain 1.0 | 98/175  | 86/175  | 2.7 / 7.8 cm       |
-| 3 corrections, gain 0.7 | 123/175 | 121/175 | 2.0 / 6.9 cm       |
+| Run                                        | Right   | Left    | Palm p50 / p95 (R) |
+| ------------------------------------------ | ------- | ------- | ------------------ |
+| Open loop                                  | 13/175  | 20/175  | 4.8 / 7.1 cm       |
+| 2 corrections, gain 1.0                    | 98/175  | 86/175  | 2.7 / 7.8 cm       |
+| 3 corrections, gain 0.7                    | 123/175 | 121/175 | 2.0 / 6.9 cm       |
+| Same, rerun on the fixed code (2026-12-02) | 123/175 | 122/175 | 2.0 / 7.0 cm       |
 
 - In the open-loop run, about half the error is base sway and half is arm tracking. In the current pelvis frame the palm
   error is 2.4 cm p50, and the sim elbow is 0.2 rad more bent than the IK solution.
