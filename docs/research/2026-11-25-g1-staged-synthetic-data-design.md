@@ -196,13 +196,15 @@ its full prim path, because Isaac Sim 6.1 nests the links and a physics glob spa
 
 **IK through SONIC (WS1.3), gate failed (issue caisarl76/lerobot#62).** Palm-down targets on a grid (x 0.30–0.50 m, |y| ≤ 0.30 m, z pelvis +
 0–0.20 m), robot spawned at yaw 30°. The IK converges on 173/175 targets per hand. Tracked (palm ≤ 3 cm and wrist ≤ 10°
-in the env frame, gate ≥ 90 % of converged):
+in the env frame). The gate is ≥ 90 % of all 175 targets per hand; the first version counted converged targets only.
+All three runs predate the correction fixes of the Tasks 5-8 review (wait 96 ticks before measuring, keep a correction
+only if it solves): they are rescored with the current gate, not rerun.
 
 | Run                     | Right   | Left    | Palm p50 / p95 (R) |
 | ----------------------- | ------- | ------- | ------------------ |
-| Open loop               | 13/173  | 20/173  | 4.8 / 7.1 cm       |
-| 2 corrections, gain 1.0 | 98/173  | 86/173  | 2.7 / 7.8 cm       |
-| 3 corrections, gain 0.7 | 123/173 | 121/173 | 2.0 / 6.9 cm       |
+| Open loop               | 13/175  | 20/175  | 4.8 / 7.1 cm       |
+| 2 corrections, gain 1.0 | 98/175  | 86/175  | 2.7 / 7.8 cm       |
+| 3 corrections, gain 0.7 | 123/175 | 121/175 | 2.0 / 6.9 cm       |
 
 - In the open-loop run, about half the error is base sway and half is arm tracking. In the current pelvis frame the palm
   error is 2.4 cm p50, and the sim elbow is 0.2 rad more bent than the IK solution.
@@ -257,9 +259,13 @@ penetration ≤ 2 mm. Pass: 9/10.
 
 **Result: FAIL.** Runs 1-3 used the same 10 placements, and the protocol was changed between them, so their best score
 is not a held-out result. The checkpoint review fixes (wait 96 ticks before each correction's measurement, keep a
-correction only if it solves, report the hold height) were then run once on new placements: **8/10**. In run 3 the grasp itself held in all 10 trials: contact on every tick from the lift-command start to the
+correction only if it solves, report the hold height) were then run once on new placements: **8/10**. Both failures
+missed the height at the deadline. The gate skips contact and slip when the lift is short; over the same window (lift
+command to window end) trial 9 kept contact on every tick (slip 0.02 cm), but trial 0 lost contact on 22 % of the ticks
+(first at 22 ticks after the lift command) and slipped 1.46 cm. So trial 0 is not only a height miss; which came first
+is not known. In run 3 the grasp itself held in all 10 trials: contact on every tick from the lift-command start to the
 window end, penetration ≤ 0.04 mm, palm-frame slip ≤ 0.17 cm from the end of the lift ramp (≤ 0.36 cm from the
-lift-command start). The failures are the arm's height under load. The 3 short trials reached 9 cm 5–80 ticks after
+lift-command start). The run 3 failures are the arm's height under load. The 3 short trials reached 9 cm 5–80 ticks after
 the deadline and then sagged by 0.5–1.8 cm. This is the tracking error of #62.
 
 - In the source replays the palm comes down from 8–9 cm above the bottle. A sideways pre-grasp puts the open thumb
@@ -271,8 +277,15 @@ the deadline and then sagged by 0.5–1.8 cm. This is the tracking error of #62.
 - The recorded `label78` of run 3 trial 0, replayed in token mode (`g1_sonic`), gives the same `grasped` result and the
   same bottle height on every tick (difference 0.0 cm over 1647 ticks).
 - Two head-camera videos (run 3, trials 0 and 1) are kept with the run for the jitter review.
+- The replay check and the videos are from run 3 only. The run 4 logs were not replayed, and the jitter in time is not
+  checked.
 - For WS3: correct the height after the lift (closed loop) and wait for `physical_success`; do not use the time from
-  the command alone.
+  the command alone. 46 ticks is the time until a sent target reaches the centre frame (the body token is decoded 1
+  tick later); it is not the time the lift physically completes.
+- For WS3, hand order: a recorded `label78` goes into `env.step()` as is (the `replay` path above, no reordering).
+  `--dex3_right_order swap` applies only where `Sim.step()` maps the comm-slot order; do not add it to a direct replay.
+- For WS3, streams: keep grasp → lift → carry in one stream and call `finish()` only at the episode end. Resetting the
+  env between subtasks would drop the held bottle.
 
 ## Survey (2026-11-25, four parallel searches; claims spot-checked where marked)
 
