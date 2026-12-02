@@ -551,10 +551,10 @@ success may come from the later attempt).
   of 94 contain a re-grasp, so a second attempt starts from a state the model has rarely seen. Hence one attempt per
   trial: PR #47 `--end-on-handover` (merged `0d97a7b5`).
 - **Camera review of the other unknown first attempts (2026-12-01).** Sessions s01, s05, s12, s13, s16, s22, s22c,
-  s23, s24 and s31 have 17 unknown first attempts, all operator fails ("dropped the object"). In 13 the camera shows a
-  drop: the bottle falls or tumbles out of the hand, and is sometimes caught afterwards. Two look like handovers
-  that were scored as drops, and their videos need a look: in s23 `trial_005` and s24 `trial_002` the glove holds the
-  bottle at the release. s01 `trial_001` is unclear (no glove in view) and s22 `trial_000` has no camera frames. A
+  s23, s24 and s31 have 17 unknown first attempts, all operator fails ("dropped the object"). In 15 the camera shows a
+  drop: the bottle falls or tumbles out of the hand, and is sometimes caught afterwards. In s23 `trial_005` and s24
+  `trial_002` the glove holds the bottle at the release in the still frames, but the operator watched the videos
+  (2026-12-02) and confirmed both were drops. s01 `trial_001` is unclear (no glove in view) and s22 `trial_000` has no camera frames. A
   glove near the bottle is not enough on its own: in s01 `trial_002` and s23 `trial_003` it was there and the bottle
   still fell. Per-trial notes, contact sheets and the script:
   `/mnt/data/jihun/g1_eval_sessions/camera_review_20261201/`.
