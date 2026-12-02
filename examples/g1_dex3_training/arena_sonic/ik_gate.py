@@ -8,11 +8,11 @@ Grid per hand in the robot's spawn frame: right x 0.30-0.50, y -0.30-0.0, z pelv
 xyzw poses, converted with env_pose_to_pelvis at the measured pelvis pose after a 1 s DEFAULT settle. Each target:
 solve from DEFAULT -> 2 s linear ramp from DEFAULT -> 2 s hold, then the look-ahead drained. Measured at the end:
 palm point and wrist rotation against fk(solution) placed at the solve-time pelvis pose (env frame; includes base
-sway), also against the current pelvis pose (arm tracking alone). Gate per hand: converged >= 90 % of total,
-tracked (palm <= 3 cm, wrist <= 10 deg, env frame) >= 90 % of converged.
+sway), also against the current pelvis pose (arm tracking alone). Gate per hand:
+tracked (palm <= 3 cm, wrist <= 10 deg, env frame) >= 90 % of all targets (review 2026-12-02; was: of converged).
 --correct N (closed loop, user decision 2026-12-01): after the hold, N times: measure palm and wrist against the
 original env-frame target, add the error to a running correction (position; rotation about the palm point), re-solve
-IK from the current solution at the current pelvis pose, 1 s ramp to it, --corr_hold ticks hold (default 100). The
+IK from the current solution at the current pelvis pose (the correction is kept only if that solves), 1 s ramp to it, --corr_hold ticks hold (default 100). The
 error enters the correction scaled by --corr_gain (default 1.0; rotation scaled on its axis-angle). Then drained and
 measured as above against the same original target.
 """
@@ -64,6 +64,12 @@ def rot_scale(r, g):
     k = np.array([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]])
     a = g * ang
     return np.eye(3) + np.sin(a) * k + (1 - np.cos(a)) * k @ k
+
+
+def corr_step(corr_p, corr_r, want_p, want_r, pal, wr, gain):
+    """The next running correction (position, rotation about the palm point) from one palm/wrist measurement.
+    Returns a candidate; the caller keeps it only if the corrected target solves (else the error would wind up)."""
+    return corr_p + gain * (want_p - pal), rot_scale(want_r @ wr.T, gain) @ corr_r
 
 
 def quat_xyzw_to_rot(q):
@@ -167,11 +173,12 @@ def run(args):
                     t, sol0 = tgt_env[i]
                     want, w0 = pel0[i] @ t, pel0[i] @ ik.fk(sol0)[side]  # palm point / wrist, env frame
                     pal, wr = p[i, palm_i[side]].mean(0), quat_xyzw_to_rot(q[i, wrist_i[side]])
-                    corr_p[i] += args.corr_gain * (want[:3, 3] - pal)
-                    corr_r[i] = rot_scale(want[:3, :3] @ wr.T, args.corr_gain) @ corr_r[i]
+                    cp, cr = corr_step(
+                        corr_p[i], corr_r[i], want[:3, 3], want[:3, :3], pal, wr, args.corr_gain
+                    )
                     off = w0[:3, :3].T @ (want[:3, 3] - w0[:3, 3])  # palm point in the wrist frame
-                    r_cmd = corr_r[i] @ w0[:3, :3]
-                    pos_cmd = want[:3, 3] + corr_p[i] - r_cmd @ off
+                    r_cmd = cr @ w0[:3, :3]
+                    pos_cmd = want[:3, 3] + cp - r_cmd @ off
                     tgt = env_pose_to_pelvis(
                         pos_cmd, rot_to_xyzw(r_cmd), p[i, pel_i], q[i, pel_i][[3, 0, 1, 2]]
                     )
@@ -182,6 +189,7 @@ def run(args):
                     rows[start + i][f"corr{it}_ik_ok"] = sol is not None
                     if sol is not None:
                         new[i, :29] = sol
+                        corr_p[i], corr_r[i] = cp, cr
                 for k in range(1, CORR_RAMP + 1):
                     step(goal + (new - goal) * k / CORR_RAMP)
                 for _ in range(args.corr_hold):
@@ -225,13 +233,14 @@ def check(out):
         tracked = [r for r in conv if r["palm_cm_env"] <= 3.0 and r["wrist_deg_env"] <= 10.0]
         miss = [(r["x"], r["y"], r["z"], round(r["palm_cm_env"], 1), round(r["wrist_deg_env"], 1)) for r in conv if r not in tracked]  # fmt: skip
         h = {"total": len(rs), "converged": len(conv), "tracked": len(tracked),
+             "corrected_ik_failed": sum(not all(v for k, v in r.items() if k.endswith("_ik_ok")) for r in conv),
              "palm_cm_env_p50_p95": np.percentile([r["palm_cm_env"] for r in conv], [50, 95]).round(2).tolist(),
              "wrist_deg_env_p50_p95": np.percentile([r["wrist_deg_env"] for r in conv], [50, 95]).round(1).tolist(),
              "palm_cm_pelvis_now_p50_p95": np.percentile([r["palm_cm_pelvis_now"] for r in conv], [50, 95]).round(2).tolist(),
              "elbow_sim_minus_ik_rad_mean_maxabs": [round(float(np.mean([r["elbow_sim_minus_ik_rad"] for r in conv])), 3),
                                                      round(float(np.max(np.abs([r["elbow_sim_minus_ik_rad"] for r in conv]))), 3)],
              "untracked (x,y,z,palm_cm,wrist_deg)": miss}  # fmt: skip
-        h["pass"] = len(conv) >= 0.9 * len(rs) and len(tracked) >= 0.9 * len(conv)
+        h["pass"] = len(tracked) >= 0.9 * len(rs)  # over all targets: IK may not drop the hard ones
         res[side] = h
         ok &= h["pass"]
     res["pass"] = bool(ok)

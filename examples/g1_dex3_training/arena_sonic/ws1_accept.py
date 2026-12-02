@@ -11,11 +11,13 @@ grid replays) in x 0.30-0.36, y -0.10..-0.04, >= 1 cm from every grid spot; each
 
 Trial (one env, every target through g1_sonic_joint, right arm by G1IK at the current pelvis pose, warm-started
 from its own previous solution): settle on DEFAULT; place case + bottle; pre-grasp (palm 8 cm back from the grasp
-along the source approach, hands open) 2 s ramp from DEFAULT + 1 s hold; --correct closed-loop
-corrections there (ik_gate.py's, no contact yet); 1.5 s to the grasp pose with the accumulated correction, LOOKAHEAD
-wait, --grasp_correct corrections at the grasp pose (open hand; a correction tuned 8 cm higher leaves the palm
+along the source approach, hands open) 2 s ramp from DEFAULT + WAIT; --correct closed-loop
+corrections there (ik_gate.py's, no contact yet); 1.5 s to the grasp pose with the accumulated correction, WAIT, --grasp_correct corrections at the grasp pose (open hand; a correction tuned 8 cm higher leaves the palm
 ~1.5 cm high there), palm vs grasp pose measured (tracking); close to the source hands over 0.5 s + wait; lift the palm 10 cm over
 1 s; +-2 cm sideways (pelvis-yaw y) as two 1 s sine periods (peak 12.6 cm/s); 2 s hold; drain.
+WAIT = LOOKAHEAD + 50 ticks before every measurement that feeds a correction (the arm has settled). A correction
+is kept only if its target solves; every IK failure (corrections, hold) and any shake IK miss fails the trial as ik.
+Reported, not gated: lift_cm_hold_min, the bottle's lowest height over the hold (the last HOLD window rows).
 Ticks (rows) count from placement. Commands reach the robot as the centre frame LOOKAHEAD ticks after they are sent,
 so the lift-command start is the first lift tick sent + LOOKAHEAD and the window ends (exclusive) LOOKAHEAD + 1 ticks
 after the last hold tick sent. Gate per trial (check, recomputed from the log): lift_tick (grasp_metrics.lift_tick,
@@ -37,7 +39,8 @@ from freeze_check import low_z, rot_to_xyzw  # noqa: E402
 from grasp_metrics import lift_tick, palm_slip_m  # noqa: E402
 
 LOOKAHEAD = 46
-SETTLE, PRE_RAMP, PRE_HOLD, CORR_RAMP = 250, 100, 50, 50
+SETTLE, PRE_RAMP, CORR_RAMP = 250, 100, 50
+WAIT = LOOKAHEAD + 50  # after a ramp, before a measurement: the last target is the centre frame 50 ticks ago
 APPROACH, CLOSE, LIFT, SHAKE, HOLD = 75, 25, 50, 100, 100
 BACK_M, LIFT_M, SHAKE_M = 0.08, 0.10, 0.02
 APPROACH_TICKS = (
@@ -109,7 +112,7 @@ def run(args):
     with SimulationAppContext(args):
         from g1_ik import DEFAULT_Q29, G1IK, env_pose_to_pelvis
         from handover_trials import Sim
-        from ik_gate import quat_xyzw_to_rot, rot_scale
+        from ik_gate import corr_step, quat_xyzw_to_rot
         from isaaclab_arena_environments.cli import (
             get_arena_builder_from_cli,
             get_isaaclab_arena_environments_cli_parser,
@@ -139,7 +142,11 @@ def run(args):
             palm_rel, r_rel, hands_src, approach = src[spot]
             env.reset()
             sim.park()
-            label_all, rec, info = [], {}, {"trial": trial, "bottle_xy": [bx, by], "source": spot}
+            label_all, rec, info = (
+                [],
+                {},
+                {"trial": trial, "bottle_xy": [bx, by], "source": spot, "ik_fail": []},
+            )
             holds = None
             frames = [] if trial < args.video_trials else None
 
@@ -182,9 +189,10 @@ def run(args):
             pre_p = grasp_p + BACK_M * ryaw @ approach
             corr = {"p": np.zeros(3), "r": np.eye(3)}
 
-            def solve(palm, rot, q_init):
-                r_cmd = corr["r"] @ rot
-                wrist = palm + corr["p"] - r_cmd @ off
+            def solve(palm, rot, q_init, c=None):
+                c = corr if c is None else c
+                r_cmd = c["r"] @ rot
+                wrist = palm + c["p"] - r_cmd @ off
                 pel, pq = sim.pelvis()
                 q, _ = ik.solve(
                     {"right": env_pose_to_pelvis(wrist, rot_to_xyzw(r_cmd[None])[0], pel, pq)}, q_init
@@ -212,7 +220,7 @@ def run(args):
                 finish("ik_pregrasp")
                 return
             ramp(DEFAULT_Q29, q_pre, PRE_RAMP, open14, open14, "pregrasp")
-            for _ in range(PRE_HOLD):
+            for _ in range(WAIT):
                 go(q43(q_pre, open14), "pregrasp")
 
             def correct(target, q, n, key, phase):
@@ -221,11 +229,12 @@ def run(args):
                 for _ in range(n):
                     pal, wr = measure()
                     info[key].append(round(100 * float(np.linalg.norm(target - pal)), 2))
-                    corr["p"] += args.corr_gain * (target - pal)
-                    corr["r"] = rot_scale(grasp_r @ wr.T, args.corr_gain) @ corr["r"]
-                    q_new = solve(target, grasp_r, q)
-                    if q_new is None:
+                    cp, cr = corr_step(corr["p"], corr["r"], target, grasp_r, pal, wr, args.corr_gain)
+                    q_new = solve(target, grasp_r, q, {"p": cp, "r": cr})
+                    if q_new is None:  # keep the last correction that solved (no windup)
+                        info["ik_fail"].append(f"{phase} {len(info[key])}")
                         break
+                    corr["p"], corr["r"] = cp, cr
                     ramp(q, q_new, CORR_RAMP, open14, open14, phase)
                     for _ in range(args.corr_hold):
                         go(q43(q_new, open14), phase)
@@ -240,7 +249,7 @@ def run(args):
                 finish("ik_grasp")
                 return
             ramp(q_pre, q_grasp, APPROACH, open14, open14, "approach")
-            for _ in range(LOOKAHEAD + 4):
+            for _ in range(WAIT):
                 go(q43(q_grasp, open14), "approach")
             q_grasp = correct(
                 grasp_p, q_grasp, args.grasp_correct, "grasp_corr_palm_cm_before", "grasp_correct"
@@ -267,6 +276,8 @@ def run(args):
                 q = q if q_k is None else q_k
                 go(q43(q, hands_src), "shake")
             q_end = solve(lift_p, grasp_r, q)
+            if q_end is None:
+                info["ik_fail"].append("hold")
             q = q if q_end is None else q_end
             for _ in range(HOLD):
                 go(q43(q, hands_src), "hold")
@@ -308,7 +319,8 @@ def trial_verdict(npz):
     d = np.load(npz, allow_pickle=True)
     info = json.loads(str(d["info"]))
     v = {k: info.get(k) for k in ("trial", "bottle_xy", "source", "outcome", "pregrasp_palm_cm", "grasp_palm_cm",
-                                  "grasp_wrist_deg", "shake_ik_miss", "corr_palm_cm_before", "grasp_corr_palm_cm_before")}  # fmt: skip
+                                  "grasp_wrist_deg", "shake_ik_miss", "corr_palm_cm_before", "grasp_corr_palm_cm_before",
+                                  "ik_fail")}  # fmt: skip
     if info["outcome"] != "done":
         return {**v, "pass": False, "failure": "ik"}
     z = low_z(d["bottle_pos"], d["bottle_quat"], info["bottle_h"], info["bottle_r"])
@@ -323,10 +335,21 @@ def trial_verdict(npz):
         )
         v["penetration_mm"] = round(1000 * float(d["det_penetration_m"][lt:w1].max()), 2)
         v["window_ticks"] = w1 - lt
-    ok = lt is not None and v["touching_all"] and v["slip_cm"] <= 1.0 and v["penetration_mm"] <= 2.0
+    v["lift_cm_hold_min"] = round(
+        100 * float(z[w1 - HOLD : w1].min() - info["support_z"]), 1
+    )  # reported, not gated
+    ik_failed = bool(info.get("ik_fail")) or info.get("shake_ik_miss", 0) > 0
+    ok = (
+        not ik_failed
+        and lt is not None
+        and v["touching_all"]
+        and v["slip_cm"] <= 1.0
+        and v["penetration_mm"] <= 2.0
+    )
     failure = None
     if not ok:
-        failure = "tracking" if info["grasp_palm_cm"] > 3.0 else "lift_shortfall" if lt is None else "grasp"
+        failure = ("ik" if ik_failed else "tracking" if info["grasp_palm_cm"] > 3.0
+                   else "lift_shortfall" if lt is None else "grasp")  # fmt: skip
     return {**v, "pass": bool(ok), "failure": failure}
 
 
