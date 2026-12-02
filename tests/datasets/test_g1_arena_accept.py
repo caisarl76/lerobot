@@ -14,11 +14,11 @@ import ws1_accept  # noqa: E402
 H, R = 0.155, 0.033
 
 
-def _log(tmp_path, dip_m=0.0, **extra):
+def _log(tmp_path, dip_m=0.0, dip=(345, 350), **extra):
     """400 rows: lift command effective at 100, bottle 10 cm up by 150, window ends at 350 (hold = last 100 rows)."""
     n, lc, w1 = 400, 100, 350
     lift = np.clip((np.arange(n) - lc) / 50, 0, 1) * 0.10
-    lift[300:320] -= dip_m
+    lift[dip[0] : dip[1]] -= dip_m
     pos = np.zeros((n, 3))
     pos[:, 2] = H / 2 + lift
     info = {"trial": 0, "outcome": "done", "grasp_palm_cm": 1.0, "lift_cmd_tick": lc, "window_end": w1,
@@ -43,9 +43,31 @@ def test_verdict_fails_on_any_ik_failure_during_the_trial(tmp_path):
 
 
 def test_verdict_reports_the_lowest_height_in_the_hold(tmp_path):
-    v = ws1_accept.trial_verdict(_log(tmp_path, dip_m=0.03))
+    v = ws1_accept.trial_verdict(_log(tmp_path, dip_m=0.03))  # the last window rows
     assert v["lift_cm_hold_min"] == 7.0
     assert ws1_accept.trial_verdict(_log(tmp_path))["lift_cm_hold_min"] == 10.0
+    # a dip just before the hold window, or at/after its exclusive end, is not part of the hold
+    assert ws1_accept.trial_verdict(_log(tmp_path, dip_m=0.03, dip=(240, 250)))["lift_cm_hold_min"] == 10.0
+    assert ws1_accept.trial_verdict(_log(tmp_path, dip_m=0.03, dip=(350, 360)))["lift_cm_hold_min"] == 10.0
+
+
+def test_correct_loop_keeps_a_correction_only_if_it_solves():
+    """The windup fix: a failed solve leaves the running correction as it was and stops the loop."""
+    corr = {"p": np.zeros(3), "r": np.eye(3)}
+    meas = iter([(np.zeros(3), np.eye(3))] * 3)  # the palm stays 10 cm short every time
+    target = np.array([0.1, 0.0, 0.0])
+    results = iter([1, None, 3])  # second solve fails
+    moved, fails, before = [], [], []
+
+    def solve(_target, _q, c):
+        q = next(results)
+        assert np.allclose(c["p"], corr["p"] + 0.5 * (target - np.zeros(3)))  # tried with the candidate
+        return q
+
+    q = ws1_accept.correct_loop(lambda: next(meas), solve, lambda a, b: moved.append((a, b)), corr, target, np.eye(3),
+                                q=0, n=3, gain=0.5, before=before, fails=fails, phase="correct")  # fmt: skip
+    assert q == 1 and moved == [(0, 1)] and fails == ["correct 2"] and before == [10.0, 10.0]
+    assert np.allclose(corr["p"], [0.05, 0, 0])  # only the first (solved) step was kept
 
 
 def test_corr_step_returns_a_candidate_and_leaves_the_running_correction():

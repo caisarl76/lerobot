@@ -91,6 +91,26 @@ def sources(grid_root, eval_root):
     return out
 
 
+def correct_loop(measure, solve, move, corr, target, rot, q, n, gain, before, fails, phase):
+    """n closed-loop corrections toward a palm target. measure() -> (palm, wrist R); solve(target, q, corr) -> q or
+    None; move(q_old, q_new) drives the robot there and waits. A correction is kept only if its target solves: a
+    failed solve is logged in `fails` and ends the loop with the running correction unchanged (no windup)."""
+    from ik_gate import corr_step
+
+    for _ in range(n):
+        pal, wr = measure()
+        before.append(round(100 * float(np.linalg.norm(target - pal)), 2))
+        cp, cr = corr_step(corr["p"], corr["r"], target, rot, pal, wr, gain)
+        q_new = solve(target, q, {"p": cp, "r": cr})
+        if q_new is None:
+            fails.append(f"{phase} {len(before)}")
+            break
+        corr["p"], corr["r"] = cp, cr
+        move(q, q_new)
+        q = q_new
+    return q
+
+
 def placements(n, seed):
     """n bottle spots (reference world) in the grid region, >= 1 cm from every grid spot; with the nearest lifted spot."""
     rng, out = np.random.default_rng(seed), []
@@ -112,7 +132,7 @@ def run(args):
     with SimulationAppContext(args):
         from g1_ik import DEFAULT_Q29, G1IK, env_pose_to_pelvis
         from handover_trials import Sim
-        from ik_gate import corr_step, quat_xyzw_to_rot
+        from ik_gate import quat_xyzw_to_rot
         from isaaclab_arena_environments.cli import (
             get_arena_builder_from_cli,
             get_isaaclab_arena_environments_cli_parser,
@@ -225,21 +245,15 @@ def run(args):
 
             def correct(target, q, n, key, phase):
                 """n closed-loop corrections toward the palm target (ik_gate.py's); returns the last solution."""
-                info[key] = []
-                for _ in range(n):
-                    pal, wr = measure()
-                    info[key].append(round(100 * float(np.linalg.norm(target - pal)), 2))
-                    cp, cr = corr_step(corr["p"], corr["r"], target, grasp_r, pal, wr, args.corr_gain)
-                    q_new = solve(target, grasp_r, q, {"p": cp, "r": cr})
-                    if q_new is None:  # keep the last correction that solved (no windup)
-                        info["ik_fail"].append(f"{phase} {len(info[key])}")
-                        break
-                    corr["p"], corr["r"] = cp, cr
-                    ramp(q, q_new, CORR_RAMP, open14, open14, phase)
+
+                def move(a, b):
+                    ramp(a, b, CORR_RAMP, open14, open14, phase)
                     for _ in range(args.corr_hold):
-                        go(q43(q_new, open14), phase)
-                    q = q_new
-                return q
+                        go(q43(b, open14), phase)
+
+                info[key] = []
+                return correct_loop(measure, lambda t, q0, c: solve(t, grasp_r, q0, c), move, corr, target,
+                                    grasp_r, q, n, args.corr_gain, info[key], info["ik_fail"], phase)  # fmt: skip
 
             q_pre = correct(pre_p, q_pre, args.correct, "corr_palm_cm_before", "correct")
             pal, _ = measure()
