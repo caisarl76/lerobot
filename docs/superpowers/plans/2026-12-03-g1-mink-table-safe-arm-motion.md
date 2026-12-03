@@ -167,6 +167,27 @@
 - [ ] **Step 4: Run** the same command. Expected: PASS.
 - [ ] **Step 5: Commit** `feat(g1-dex3): re-timing, dense arm+hand verification, encoding, hand paths`
 
+### Task 3b: Bidirectional solve and shortcut smoothing (ruling R17)
+
+**Files:**
+- Modify: `examples/g1_dex3_training/arm_motion_planner.py` (`solve_path`, `plan`)
+- Test: `tests/datasets/test_g1_dex3_arm_motion_planner.py`
+
+**Interfaces:**
+- Consumes: Tasks 1–3 (`solve_path`, `table_rule_violation`, per-pair self-collision, `verify`, `plan`).
+- Produces: same signatures. `solve_path` may return a reversed backward solve; `PlanResult.stats` gains `"direction"` (`"forward"`/`"backward"`) and `"path_rad"` (joint-space length, max-joint norm).
+
+- [ ] **Step 1: Write failing tests**
+  - `test_descent_init_to_stance_plans`: `plan(kind="descent")` from `UNITREE_INIT_ARMS` to `STANCE_ARMS` at gaps 0.10 and 0.15 → `ok`, every Task 3 verify criterion holds.
+  - `test_startup_path_not_wiggly`: gap 0.10 and 0.15 startup → `stats["path_rad"] ≤ 2.0 × ` the straight max-joint distance between start and goal, and motion time ≤ 8 s.
+  - `test_backward_solve_respects_start_rule`: a backward solve whose reversed path would break R15 at the start is refused, not returned.
+- [ ] **Step 2: Run** `$UVT tests/datasets/test_g1_dex3_arm_motion_planner.py`. Expected: new tests FAIL.
+- [ ] **Step 3: Implement.**
+  - On a stall of every forward attempt (plain + via sets), solve from the goal to the start with the same limits and via sets, reverse the samples. Both directions share the wall cap.
+  - Shortcut smoothing after a solve, inside the wall cap: repeatedly pick two samples, try the straight joint segment between them, densely check it (per-geom table rule at `margin + SOLVER_PAD`, per-pair self rule, joint limits), keep it only if it passes. Stop at the wall cap or after a fixed number of tries. The full `verify` still runs on the timed result.
+- [ ] **Step 4: Run** the test file. Expected: PASS. Report path_rad, motion time and plan() time for startup (0.10, 0.15), descent (0.10, 0.15) and return.
+- [ ] **Step 5: Commit** `feat(g1-dex3): bidirectional mink solve and verified shortcut smoothing`
+
 ### Task 4: Plan service and client
 
 **Files:**
