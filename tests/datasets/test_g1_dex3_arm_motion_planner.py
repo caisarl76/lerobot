@@ -547,6 +547,98 @@ class SceneTests(unittest.TestCase):
         self.assertGreaterEqual((moving[-1] - moving[0] + 1) / 30, 1.0)
         self.assertGreaterEqual(res.stats["n_checked"], 200)
 
+    def test_verify_checks_between_rows(self):
+        # both rows clear the table board by > margin; the straight motion between them passes through it
+        mj = self.mujoco
+        arms = {}
+        for name, delta in (("up", -0.5), ("mid", 0.0), ("down", 0.5)):
+            a = UNITREE_INIT_ARMS.copy()
+            a[[3, 10]] += delta  # both elbows: the hands swing up or down
+            arms[name] = a
+        probe = self.amp.Scene(TableBox(near_x=0.25, top_z=0.80))
+
+        def palm_z(a):
+            k = probe.robot.kin
+            k.qpos[:] = probe.set_state(self.state(a), nominal_takeover())
+            mj.mj_kinematics(probe.m, k)
+            return probe.robot.palms(k)[:, 2].mean()
+
+        scene = self.amp.Scene(
+            TableBox(near_x=0.25, top_z=palm_z(arms["mid"]) + 0.015)
+        )  # 3 cm board at mid palms
+        q0 = scene.set_state(self.state(arms["up"]), nominal_takeover())
+        rows = np.array([arms["up"]] * 3 + [arms["down"]] * 3)
+        d = np.array(
+            [scene.table_distances(scene.set_state(self.state(a), nominal_takeover())) for a in rows]
+        )
+        self.assertGreater(d.min(), 0.03)
+        self.assertIsNone(table_rule_violation(d, 0.03, 0.005))  # every row passes on its own
+        q_mid = scene.set_state(self.state(arms["mid"]), nominal_takeover())
+        self.assertLess(scene.table_distances(q_mid).min(), 0)
+        with self.assertRaisesRegex(Refused, "^verify.*table"):  # fps 0.5: 1 rad per row is within the caps
+            self.amp.verify(scene, q0, rows, np.zeros((6, 14)), Limits(), fps=0.5)
+
+    def test_descent_init_to_stance_plans(self):
+        for gap in (0.10, 0.15):
+            res = self.amp.plan(
+                self.request(self.state(UNITREE_INIT_ARMS), self.STANCE, TableBox.from_gap(gap), "descent")
+            )
+            self.assertTrue(res.ok, f"gap {gap}: {res.reason}")
+            n = len(res.arms)
+            self.assertEqual(res.tokens.shape, (n, 64))
+            np.testing.assert_array_equal(res.hands, np.zeros((n, 14)))
+            np.testing.assert_array_equal(res.arms[:30], np.broadcast_to(UNITREE_INIT_ARMS, (30, 14)))
+            np.testing.assert_array_equal(res.arms[-30:], np.broadcast_to(self.STANCE, (30, 14)))
+            self.assertGreaterEqual(res.stats["min_table"], 0.03)  # start and goal are both over the margin
+            self.assertLessEqual(res.stats["max_speed"], 1.0)
+            self.assertLessEqual(res.stats["max_acc"], 4.0)
+            self.assertIn(res.stats["direction"], ("forward", "backward"))
+
+    def test_startup_path_not_wiggly(self):
+        straight = np.abs(UNITREE_INIT_ARMS - self.STANCE).max()
+        for gap in (0.10, 0.15):
+            res = self.amp.plan(
+                self.request(self.state(self.STANCE), UNITREE_INIT_ARMS, TableBox.from_gap(gap), "startup")
+            )
+            self.assertTrue(res.ok, f"gap {gap}: {res.reason}")
+            self.assertLessEqual(res.stats["path_rad"], 3.0 * straight, f"gap {gap}")  # R19
+            self.assertLessEqual(res.stats["duration_s"] - 2 * Limits().hold_s, 12.0, f"gap {gap}")
+
+    def test_backward_solve_respects_start_rule(self):
+        from unittest import mock
+
+        scene = self.scene  # gap 0.05: the stance wrists start under the margin
+        q0 = scene.set_state(self.state(self.STANCE), nominal_takeover())
+        d0 = scene.table_distances(q0)
+        self.assertLess(d0.min(), 0.03)
+        dip = None
+        for j in range(14):  # an arm joint step that brings a geom closer to the table than at the start
+            for step in (0.05, -0.05):
+                q = q0.copy()
+                q[scene.arm_qadr[j]] += step
+                if table_rule_violation(np.stack([d0, scene.table_distances(q)]), 0.03, 0.005) and (
+                    scene.self_collision(q, Limits()) is None
+                ):
+                    dip = q
+        self.assertIsNotNone(dip)
+        q_goal = q0.copy()
+        q_goal[scene.arm_qadr] = UNITREE_INIT_ARMS
+        calls = []
+
+        def fake_solve(scene_, q_from, goal, limits, vias, deadline, **kw):
+            calls.append(q_from)
+            if len(calls) == 1:
+                raise Refused("stalled")  # forward stalls
+            return np.stack([q_goal, dip, q0])  # backward: goal -> dip -> start
+
+        with (
+            mock.patch.object(self.amp, "_solve_one", side_effect=fake_solve),
+            self.assertRaisesRegex(Refused, "start rule"),
+        ):
+            self.amp.solve_path(scene, q0, UNITREE_INIT_ARMS, Limits())
+        self.assertEqual(len(calls), 2)
+        np.testing.assert_array_equal(calls[1], q_goal)  # the backward solve starts at the goal
+
     def test_plan_refusal_is_result_not_exception(self):
         state = replace(self.state(self.STANCE), age_s=0.5)
         res = self.amp.plan(self.request(state, UNITREE_INIT_ARMS, TableBox.from_gap(0.15), "startup"))

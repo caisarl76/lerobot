@@ -458,7 +458,7 @@ VIA_TOL = 0.02  # m, palm to a via-point: reached
 SOLVER_PAD = (
     0.002  # m added to every mink minimum distance (R12): the linearised dip stays above the true floor
 )
-VIA_POSTURE_COST = 0.02  # posture weight while a palm via-point leads (palm error in m, posture in rad)
+VIA_POSTURE_COST = 0.1  # posture weight while a palm via-point leads (palm error in m, posture in rad)
 # stalled: the error (rad, or m for a via-point) has not beaten its best by STALL_PROGRESS in STALL_STEPS steps
 STALL_STEPS, STALL_PROGRESS = 100, 0.002
 
@@ -508,19 +508,51 @@ def _ik_problem(scene: Scene, q0: np.ndarray, limits: Limits):
 
 
 def solve_path(
-    scene: Scene, q0: np.ndarray, goal_arms: np.ndarray, limits: Limits, vias: bool = True
+    scene: Scene,
+    q0: np.ndarray,
+    goal_arms: np.ndarray,
+    limits: Limits,
+    vias: bool = True,
+    info: dict | None = None,
 ) -> np.ndarray:
     """Geometric arm path from the full qpos q0 to goal_arms (14, clipped into the joint range), with mink differential
     IK: only the 14 arm dofs move, at most v_max * IK_DT per step; collision limits keep arm/hand geoms >= margin from the
     table (a pair already closer may not get closer, to first order) and every self-collision pair >= its R14 floor, all
-    with SOLVER_PAD added. A candidate only: Task 3 re-times and verifies it densely. Returns (K, nq) samples, the first q0.
-    Raises Refused("solver" | "stalled" | "timeout")."""
-    import mink
-
+    with SOLVER_PAD added. If every forward attempt stalls, the same search runs from the goal to the start and is
+    reversed (R17); a reversed path that breaks the R15 start rule is refused. Then shortcut smoothing (R17). All of it
+    shares limits.wall_s. A candidate only: plan() re-times and verifies it densely. Returns (K, nq) samples, the first
+    q0; info (if given) gets "direction". Raises Refused("solver" | "stalled" | "timeout" | "stalled: ...")."""
     deadline = time.monotonic() + limits.wall_s
     q0 = np.asarray(q0, float)
     # R9: the goal may sit up to LIMIT_TOL outside the range (validate allows it); clip it in
     goal = np.clip(np.asarray(goal_arms, float), *scene.arm_range.T)
+    direction = "forward"
+    try:
+        path = _solve_one(scene, q0, goal, limits, vias, deadline)
+    except Refused as e:
+        if e.reason != "stalled":
+            raise
+        direction = "backward"
+        q_goal = q0.copy()
+        q_goal[scene.arm_qadr] = goal
+        start = np.clip(q0[scene.arm_qadr], *scene.arm_range.T)
+        # reversed, it ends within GOAL_TOL of the start: begin at the exact start (verified like the rest later)
+        path = np.vstack([q0, _solve_one(scene, q_goal, start, limits, vias, deadline)[::-1]])
+        d = np.array([scene.table_distances(q) for q in path])
+        if why := table_rule_violation(d, limits.margin, limits.start_min, names=scene.table_names):
+            raise Refused(f"stalled: the backward path breaks the start rule: {why}") from None
+    if info is not None:
+        info["direction"] = direction
+    return _shortcut(scene, path, limits, deadline)
+
+
+def _solve_one(
+    scene: Scene, q0: np.ndarray, goal: np.ndarray, limits: Limits, vias: bool, deadline: float
+) -> np.ndarray:
+    """One mink search q0 -> goal (14 arm values, in range): plain, then each via set. Raises Refused("solver" |
+    "stalled" | "timeout")."""
+    import mink
+
     q_goal = q0.copy()
     q_goal[scene.arm_qadr] = goal
     arm_dof = scene.robot.vadr[15:29]
@@ -583,6 +615,54 @@ def solve_path(
         if (path := attempt(via_seq)) is not None:
             return path
     raise Refused("stalled")
+
+
+SHORTCUT_TRIES = 300  # shortcut smoothing: candidate segments tried (and the wall cap)
+SHORTCUT_STEP = (
+    0.005  # rad, max-joint step between the checked samples of a candidate segment (= v_max * IK_DT)
+)
+
+
+def _shortcut(scene: Scene, path: np.ndarray, limits: Limits, deadline: float) -> np.ndarray:
+    """R17 shortcut smoothing: try replacing path[i..j] by the straight joint segment (the whole path first, then random
+    pairs, seeded) and keep it only if its samples, SHORTCUT_STEP apart, pass: joint limits (widened to the start, as in
+    the solve), the R15 table rule at margin + SOLVER_PAD on the segment (given the running maximum before it), the R15
+    rule at margin over the whole new path, and the R14 per-pair floors. Stops after SHORTCUT_TRIES or at the deadline
+    and returns the path so far (never a partial path: every kept piece passed)."""
+    rng = np.random.default_rng(0)
+    lo = np.minimum(scene.arm_range[:, 0], path[0, scene.arm_qadr])
+    hi = np.maximum(scene.arm_range[:, 1], path[0, scene.arm_qadr])
+    table_cap = limits.margin + SOLVER_PAD + VERIFY_CAP_PAD
+    pair_cap = scene.pair_floors(limits).max() + VERIFY_CAP_PAD
+    d = np.array([scene.table_distances(q, table_cap) for q in path])
+    for t in range(SHORTCUT_TRIES):
+        if not time.monotonic() <= deadline or len(path) < 3:
+            break
+        i, j = (0, len(path) - 1) if t == 0 else np.sort(rng.choice(len(path), 2, replace=False))
+        arms = path[i : j + 1, scene.arm_qadr]
+        # gain in the Euclidean joint norm: a bang-bang path can be max-joint-norm straight while the other joints wiggle
+        if (
+            j - i < 2
+            or not np.linalg.norm(arms[-1] - arms[0])
+            < np.linalg.norm(np.diff(arms, axis=0), axis=1).sum() - 1e-6
+        ):
+            continue
+        n = max(math.ceil(np.abs(arms[-1] - arms[0]).max() / SHORTCUT_STEP), 1)
+        seg = path[i] + np.linspace(0, 1, n + 1)[1:-1, None] * (
+            path[j] - path[i]
+        )  # non-arm entries stay exact
+        if not ((seg[:, scene.arm_qadr] >= lo) & (seg[:, scene.arm_qadr] <= hi)).all():
+            continue
+        d_seg = np.array([scene.table_distances(q, table_cap) for q in seg]).reshape(len(seg), d.shape[1])
+        new_d = np.vstack([d[: i + 1], d_seg, d[j:]])
+        if table_rule_violation(
+            np.vstack([d[: i + 1].max(0), d_seg]), limits.margin + SOLVER_PAD, limits.start_min
+        ) or table_rule_violation(new_d, limits.margin, limits.start_min):
+            continue
+        if any(scene.self_collision(q, limits, scene.pair_distances(q, pair_cap)) for q in seg):
+            continue
+        path, d = np.vstack([path[: i + 1], seg, path[j:]]), new_d
+    return path
 
 
 PATH_FPS = 30  # Hz, the played path
@@ -662,7 +742,7 @@ def verify(scene: Scene, q0: np.ndarray, arms_t, hands_t, limits: Limits, fps: f
     if not ((x >= np.minimum(rng[:, 0], x0)) & (x <= np.maximum(rng[:, 1], x0))).all():
         raise Refused("verify: joint limit")
     speed = np.abs(np.diff(x, axis=0)).max() * fps
-    acc = np.abs(np.diff(x, 2, axis=0)).max() * fps**2
+    acc = np.abs(np.diff(np.vstack([x[:1], x, x[-1:]]), 2, axis=0)).max() * fps**2  # at rest before and after
     if not speed <= limits.v_max:
         raise Refused(f"verify: joint speed {speed:.3f} rad/s (max {limits.v_max})")
     if not acc <= limits.a_max:
@@ -677,22 +757,30 @@ def verify(scene: Scene, q0: np.ndarray, arms_t, hands_t, limits: Limits, fps: f
         q[:, scene.arm_qadr], q[:, scene.hand_qadr] = xs[:, :14], xs[:, 14:]
         return q
 
-    def geom_points(qs):
-        out = np.empty((len(qs), len(scene.table_geoms), 3))
+    rbound = scene.m.geom_rbound[scene.table_geoms]
+
+    def travel(
+        qs,
+    ):  # bound on any point's travel per geom between consecutive rows: centre + rbound * rotation angle
+        pos = np.empty((len(qs), len(scene.table_geoms), 3))
+        rot = np.empty((len(qs), len(scene.table_geoms), 3, 3))
         for k, q in enumerate(qs):
             kin.qpos[:] = q
             mj.mj_kinematics(scene.m, kin)
-            out[k] = kin.geom_xpos[scene.table_geoms]
-        return out
+            pos[k] = kin.geom_xpos[scene.table_geoms]
+            rot[k] = kin.geom_xmat[scene.table_geoms].reshape(-1, 3, 3)
+        cos = (np.einsum("tgij,tgij->tg", rot[:-1], rot[1:]) - 1) / 2  # trace(R1^T R2) = 1 + 2 cos(angle)
+        angle = np.arccos(np.clip(cos, -1, 1))
+        return (np.linalg.norm(np.diff(pos, axis=0), axis=2) + rbound * angle).max(1)
 
     u = np.linspace(0, n - 1, math.ceil((n - 1) / fps * DENSE_HZ) + 1)
     for _ in range(10):
         qs = configs(u)
-        travel = np.linalg.norm(np.diff(geom_points(qs), axis=0), axis=2).max(1)
-        over = np.flatnonzero(~(travel <= DENSE_STEP))
+        moved = travel(qs)
+        over = np.flatnonzero(~(moved <= DENSE_STEP))
         if not len(over):
             break
-        extra = [np.linspace(u[i], u[i + 1], math.ceil(travel[i] / DENSE_STEP) + 1)[1:-1] for i in over]
+        extra = [np.linspace(u[i], u[i + 1], math.ceil(moved[i] / DENSE_STEP) + 1)[1:-1] for i in over]
         u = np.sort(np.r_[u, *extra])
     else:
         raise Refused("verify: could not subdivide the path to the dense step")
@@ -755,7 +843,7 @@ def plan(req: PlanRequest, encoder=None, allow_v_max: float = Limits.v_max) -> P
         else:
             goal = np.clip(np.asarray(req.goal, float), *scene.arm_range.T)  # R9
             t = time.monotonic()
-            path = solve_path(scene, q0, goal, lim)[:, scene.arm_qadr]
+            path = solve_path(scene, q0, goal, lim, info=stats)[:, scene.arm_qadr]
             stats["solve_s"] = time.monotonic() - t
             # solve_path stops within GOAL_TOL of the goal: append the exact goal, verified like the rest
             arms = retime(np.vstack([path, goal]), lim.v_max, lim.a_max, lim.hold_s, PATH_FPS)
@@ -785,7 +873,13 @@ def plan(req: PlanRequest, encoder=None, allow_v_max: float = Limits.v_max) -> P
             stats["encoder_clipped"] = report[
                 "clipped_values"
             ]  # a start up to LIMIT_TOL outside the range is clipped
-        stats.update(n_rows=len(arms), duration_s=len(arms) / PATH_FPS, plan_s=time.monotonic() - t_start)
+        path_rad = float(np.abs(np.diff(np.c_[arms, hands], axis=0)).max(1).sum())  # max-joint norm
+        stats.update(
+            n_rows=len(arms),
+            duration_s=len(arms) / PATH_FPS,
+            path_rad=path_rad,
+            plan_s=time.monotonic() - t_start,
+        )
         return PlanResult(req.request_id, True, "ok", arms, hands, tokens, PATH_FPS, stats)
     except Refused as e:
         reason = e.reason
