@@ -1,0 +1,209 @@
+"""Workstation plan service (ZMQ REP) and the PC2 client (REQ) for arm_motion_planner.plan().
+
+Client side imports numpy, zmq, msgpack only. The planner (mink, mujoco) is imported inside serve().
+Protocol (msgpack): arrays are {"b": float32 bytes, "shape": [...]}.
+  {"op": "plan", "request_id", "kind", "state": {body_q, hands_meas, hands_cmd, base_quat, age_s}, "goal",
+   "table": {TableBox fields}, "takeover": {legs, yaw (deg)}, "limits": {Limits fields}}
+     -> {"request_id", "ok", "reason", "arms", "hands", "tokens", "fps", "stats", "stats_note"}
+  {"op": "ping"} -> {"ok": True}
+"""
+
+from __future__ import annotations
+
+import argparse
+import itertools
+import time
+
+import msgpack
+import numpy as np
+import zmq
+
+PORT = 5591
+STATS_NOTE = "min_* are lower bounds (capped above thresholds)"
+
+
+def pack_arrays(x):
+    """Recursively turn ndarrays into {"b", "shape"} (float32) and numpy scalars into Python numbers."""
+    if isinstance(x, np.ndarray):
+        return {"b": np.ascontiguousarray(x, np.float32).tobytes(), "shape": list(x.shape)}
+    if isinstance(x, dict):
+        return {k: pack_arrays(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [pack_arrays(v) for v in x]
+    if isinstance(x, np.generic):
+        return x.item()
+    return x
+
+
+def unpack_arrays(x):
+    if isinstance(x, dict):
+        if set(x) == {"b", "shape"}:
+            return np.frombuffer(x["b"], np.float32).reshape(x["shape"])
+        return {k: unpack_arrays(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [unpack_arrays(v) for v in x]
+    return x
+
+
+class PlanClient:
+    """Lazy-pirate REQ client. Not thread-safe: use it from one thread (ZMQ sockets are not)."""
+
+    def __init__(self, addr: str, timeout_s: float = 6.0):
+        self.addr, self.timeout_s, self.sock = addr, timeout_s, None
+        self._ids = itertools.count(1)
+
+    def _close(self):
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
+
+    def _ask(self, req: dict, timeout_s: float | None = None) -> dict | None:
+        """Send req, wait for the reply with the same request_id (others are dropped). None on timeout; then the socket
+        is closed and recreated on the next call."""
+        if self.sock is None:
+            self.sock = zmq.Context.instance().socket(zmq.REQ)
+            self.sock.setsockopt(zmq.LINGER, 0)
+            self.sock.connect(self.addr)
+        deadline = time.monotonic() + (self.timeout_s if timeout_s is None else timeout_s)
+        self.sock.send(msgpack.packb(pack_arrays(req), use_bin_type=True))
+        while (left := deadline - time.monotonic()) > 0:
+            if self.sock.poll(int(left * 1000) + 1):
+                rep = unpack_arrays(msgpack.unpackb(self.sock.recv(), raw=False))
+                if rep.get("request_id") == req.get("request_id"):
+                    return rep
+        self._close()
+        return None
+
+    def plan(self, **request_fields) -> dict | None:
+        """request_fields: kind, state, goal, table, takeover, limits (see the module docstring)."""
+        return self._ask({"op": "plan", "request_id": next(self._ids), **request_fields})
+
+    def ping(self) -> bool:
+        return bool(self._ask({"op": "ping"}, timeout_s=1.0) is not None)
+
+
+def _arr(x, shape, name):
+    if not (isinstance(x, dict) and set(x) == {"b", "shape"} and isinstance(x["b"], bytes)):
+        raise ValueError(f"{name}: expected an array {{b, shape}}")
+    a = np.frombuffer(x["b"], np.float32)
+    if list(x["shape"]) != list(shape) or a.size != int(np.prod(shape)):
+        raise ValueError(f"{name}: expected shape {list(shape)}")
+    return a.reshape(shape).astype(float)
+
+
+def _num(x, name):
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        raise ValueError(f"{name}: not a number")
+    return float(x)
+
+
+def _fail(request_id, reason):
+    empty = np.zeros((0, 14))
+    return {
+        "request_id": request_id if isinstance(request_id, int) else -1,
+        "ok": False,
+        "reason": reason,
+        "arms": empty,
+        "hands": empty,
+        "tokens": np.zeros((0, 64)),
+        "fps": 0.0,
+        "stats": {},
+    }
+
+
+def handle(req, encoder, allow_v_max: float) -> dict:
+    """One request -> one reply. Never raises."""
+    from arm_motion_planner import (
+        KINDS,
+        Limits,
+        PlanRequest,
+        RobotState,
+        TableBox,
+        Takeover,
+        limits_problems,
+        plan,
+    )
+
+    rid = req.get("request_id", -1) if isinstance(req, dict) else -1
+    try:
+        if not isinstance(req, dict):
+            raise ValueError("request is not a mapping")
+        if req.get("op") == "ping":
+            return {"ok": True}
+        if req.get("op") != "plan":
+            raise ValueError(f"unknown op {req.get('op')!r}")
+        if not isinstance(rid, int) or isinstance(rid, bool):
+            raise ValueError("request_id is not an int")
+        # R16: limits first, before anything else is built from the request
+        if problems := limits_problems(req.get("limits"), allow_v_max):
+            return _fail(rid, "; ".join(problems))
+        if req.get("kind") not in KINDS:
+            raise ValueError(f"unknown kind {req.get('kind')!r}")
+        s, t, tk = req["state"], req["table"], req["takeover"]
+        state = RobotState(
+            _arr(s["body_q"], (29,), "body_q"),
+            _arr(s["hands_meas"], (14,), "hands_meas"),
+            _arr(s["hands_cmd"], (14,), "hands_cmd"),
+            _arr(s["base_quat"], (4,), "base_quat"),
+            _num(s["age_s"], "age_s"),
+        )
+        table = TableBox(**{k: _num(v, f"table.{k}") for k, v in t.items()})
+        takeover = Takeover(_arr(tk["legs"], (12,), "legs"), _num(tk["yaw"], "yaw"))
+        preq = PlanRequest(
+            rid,
+            req["kind"],
+            state,
+            _arr(req["goal"], (14,), "goal"),
+            table,
+            takeover,
+            Limits(**req["limits"]),
+        )
+        res = plan(preq, encoder, allow_v_max)
+        return {
+            "request_id": res.request_id,
+            "ok": res.ok,
+            "reason": res.reason,
+            "arms": res.arms,
+            "hands": res.hands,
+            "tokens": res.tokens,
+            "fps": res.fps,
+            "stats": res.stats,
+            "stats_note": STATS_NOTE,
+        }
+    except Exception as e:  # noqa: BLE001 - a malformed request gets an answer, the server keeps serving
+        return _fail(rid, f"bad request: {type(e).__name__}: {e}")
+
+
+def serve(port: int = PORT, allow_v_max: float = 1.0, bind: str = "tcp://*"):
+    from sonic_roundtrip_audit import MODEL
+    from sonic_targets import SonicEncoder
+
+    encoder = SonicEncoder(MODEL / "model_encoder.onnx", MODEL / "observation_config.yaml")
+    sock = zmq.Context.instance().socket(zmq.REP)
+    sock.bind(f"{bind}:{port}")
+    print(f"arm motion plan service on {port} (allow_v_max {allow_v_max})", flush=True)
+    while True:
+        try:
+            req = msgpack.unpackb(sock.recv(), raw=False)
+        except Exception as e:  # noqa: BLE001 - undecodable bytes still get a reply
+            rep = _fail(-1, f"bad request: msgpack {type(e).__name__}: {e}")
+        else:
+            t0 = time.monotonic()
+            rep = handle(req, encoder, allow_v_max)
+            if isinstance(req, dict) and req.get("op") == "plan":
+                print(
+                    f"plan {req.get('kind')} id={rep['request_id']} ok={rep['ok']} {rep.get('reason')} "
+                    f"{time.monotonic() - t0:.2f}s",
+                    flush=True,
+                )
+        sock.send(msgpack.packb(pack_arrays(rep), use_bin_type=True))
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=PORT)
+    ap.add_argument(
+        "--allow-v-max", type=float, default=1.0, help="offline candidate only; never for the robot"
+    )
+    a = ap.parse_args()
+    serve(a.port, a.allow_v_max)
