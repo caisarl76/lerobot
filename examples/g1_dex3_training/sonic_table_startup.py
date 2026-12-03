@@ -1,37 +1,34 @@
-"""Table-safe startup for tabletop evaluation: planner stance (arms down) -> fixed initial pose, hands never in the table.
+"""Table-safe startup for tabletop evaluation: planner stance (arms down) -> a scenario's initial pose, hands never in
+the table.
 
 NVIDIA's standing token (LATENT_INITIAL_MOTION_TOKEN) raises the hands to ~0.8 m, 0.28-0.36 m in front of the
 pelvis: into an 80 cm table whose near edge is 5-12 cm from the torso. At the table the streamer skips it and
-plays this precomputed arm trajectory instead (legs stay at SONIC's nominal standing):
+plays this precomputed path instead (legs stay at SONIC's nominal standing):
 
-  plan:  search arm waypoints (tuck behind the table edge, spread and raise at the sides, optionally raise over the top) so every arm
-         collision geom stays >= --margin from the table and clear of the robot's own body along the joint-space
-         path stance -> tuck -> side raise -> raise -> initial pose; smoothstep segments capped at --max-speed; encode to SONIC tokens
-         with the dataset converter (mode 0, no slew limit). Writes startup .npz (30 Hz arms, hands, tokens).
+  plan:  the startup and shutdown paths between the stance and an init pose (make_init_pose.py) for one table, planned
+         and verified with arm_motion_planner.plan (mink; table margin, self-collision floors, speed and acceleration
+         caps) and encoded to SONIC tokens. Arm paths keep the hands fixed; a separate hand path (token held) moves
+         the hands. Writes the startup .npz (30 Hz arms, hands, tokens, rev_*; meta names the hands-only rows).
   check: MuJoCo closed loop with the v1.1 decoder (offline harness, validated against NVIDIA's deploy) and a
          physical table: min reached clearance, table contacts, tilt, foot contacts, per table-edge distance.
 
-Fixed initial pose = per-joint median of the Unitree joint28 episodes' first action. Stance = the arm pose the
-official deploy reaches in planner mode (measured in sim, streamer logs 2026-09-24).
-Usage (audit container, PYTHONPATH=/audit/pylib:/code, /gear_sonic mounted, /run-output read-only):
-  python sonic_table_startup.py plan --out /audit/table_startup/startup.npz
-  python sonic_table_startup.py check --startup /audit/table_startup/startup.npz
+Stance = the arm pose the official deploy reaches in planner mode (measured in sim, streamer logs 2026-09-24).
+Usage (GEAR_ROOT=<GR00T-WholeBodyControl checkout>, or the audit container with /gear_sonic mounted):
+  python make_init_pose.py init.npz --gap 0.15 --left 0.30 0.20 0.88 --right 0.30 -0.20 0.88
+  python sonic_table_startup.py plan --init-pose init.npz --gap 0.15 --out startup.npz
+  python sonic_table_startup.py check --startup startup.npz --gaps 0.10 0.15 0.20
 """
 
 from __future__ import annotations
 
 import argparse
-import glob
-import heapq
-import itertools
+import dataclasses
 import json
 from pathlib import Path
 
 import mujoco
 import numpy as np
-import pyarrow.parquet as pq
 from sonic_roundtrip_audit import (
-    CONVERTER_XML,
     DEFAULT,
     MODEL,
     SCENE,
@@ -41,7 +38,7 @@ from sonic_roundtrip_audit import (
     gravity,
     startup_hang,
 )
-from sonic_targets import SonicEncoder, build_encoder_inputs, load_joint_limits
+from sonic_targets import SonicEncoder
 
 FPS = 30
 TORSO_FRONT_X = 0.08  # torso mesh max x, pelvis frame (G1 43dof scene)
@@ -105,220 +102,99 @@ class Clearance:
         return table, body
 
 
-def segment(a: np.ndarray, b: np.ndarray, max_speed: float) -> np.ndarray:
-    """Smoothstep from a to b at FPS; duration so the peak joint speed (1.5x mean) stays <= max_speed."""
-    t = max(1.5 * float(np.abs(b - a).max()) / max_speed, 0.5)
-    s = np.linspace(0, 1, int(np.ceil(t * FPS)) + 1)[1:, None]
-    return a + (b - a) * (3 * s**2 - 2 * s**3)
-
-
-def path_ok(clear, pts, margin, body_min, final_min, start_min=None) -> bool:
-    """Every other sample (<= 1 cm hand travel) clears the table by margin (start_min over the first 10%, final_min
-    over the last 10%) and the robot's own body by body_min."""
-    for i in range(0, len(pts), 2):
-        need = start_min if start_min is not None and i < 0.1 * len(pts) else margin
-        need = final_min if i >= 0.9 * len(pts) else need
-        table, _ = clear(pts[i], table_only=True)
-        if table < need or clear(pts[i])[1] < body_min:
-            return False
-    return True
-
-
-def plan_arm(clear, start, goal, margin, max_speed, transit_margin):
-    """Shortest safe waypoint path for one arm through layers: tuck (hands back behind the edge) -> side raise (arms
-    spread, hands still behind the edge) -> raise (optional, hands above the table) -> goal. Dijkstra over the
-    layers with lazy segment checks; cost = sum of each segment's largest joint change (= duration at the cap).
-    Returns 3 intermediate waypoints (a skipped raise repeats the side raise)."""
-    sign = 1.0 if clear.col.start == 15 else -1.0  # roll/yaw mirror for the right arm
-    final_table, _ = clear(goal)
-    body_min = min(0.01, clear(start)[1])
-    final_min = min(margin, final_table - 0.005)
-    grid = itertools.product
-    layers = [
-        [start],
-        [
-            np.r_[sp, sign * r, 0.0, el, start[4:]]
-            for sp, r, el in grid((0.0, 0.3, 0.6), (0.15, 0.35), (0.0, 0.3, 0.6))
-        ],
-        [
-            np.r_[sp, sign * r, sign * yaw, el, start[4:]]
-            for sp, r, yaw, el in grid(
-                (-0.3, -0.15, 0.0, 0.15, 0.3),
-                np.linspace(0.6, 1.8, 7),
-                (-0.6, -0.3, 0.0, 0.3, 0.6),
-                np.linspace(0, 1.8, 7),
-            )
-        ],
-        [
-            np.r_[sp, sign * r, sign * yaw, el, (start[4:] + goal[4:]) / 2]
-            for sp, r, yaw, el in grid(
-                np.linspace(-1.2, 0.6, 7),
-                np.linspace(0.3, 1.8, 6),
-                (-0.8, -0.4, 0.0, 0.4, 0.8),
-                np.linspace(0, 2.0, 6),
-            )
-        ],
-        [goal],
-    ]
-    # leaving the stance may not get closer than the stance already is (its wrists sit near the table's underside
-    # edge) and must reach the margin by the end of that move
-    first_margin = min(margin, clear(start)[0] - 0.005)
-
-    def safe(la, a, lb, b):
-        """Leaving the stance: no closer than the stance, margin by the end. Spread/raise transit: transit_margin
-        in the middle (covers SONIC tracking drift), margin at the ends. Settling: margin, then the goal's own."""
-        pts = segment(layers[la][a], layers[lb][b], max_speed)
-        if la == 0:
-            return path_ok(clear, pts, first_margin, body_min, margin)
-        if lb == 4:
-            return path_ok(clear, pts, margin, body_min, final_min)
-        return path_ok(clear, pts, transit_margin, body_min, margin, start_min=margin)
-
-    def nexts(layer):
-        return (2,) if layer == 1 else (3, 4) if layer == 2 else (4,) if layer == 3 else (1,)
-
-    heap, settled, checked = [(0.0, 0, 0, None)], {}, 0
-    while heap:
-        cost, layer, idx, parent = heapq.heappop(heap)
-        if (layer, idx) in settled:
-            continue
-        if parent is not None:
-            checked += 1
-            if not safe(parent[0], parent[1], layer, idx):
-                continue
-        settled[layer, idx] = parent
-        if layer == 4:
-            break
-        for nl in nexts(layer):
-            here = layers[layer][idx]
-            for k, w in enumerate(layers[nl]):
-                if (nl, k) not in settled:
-                    heapq.heappush(heap, (cost + float(np.abs(w - here).max()), nl, k, (layer, idx)))
-    else:
-        raise RuntimeError(f"no safe path found for arm at column {clear.col.start}")
-    path, node = [], (4, 0)
-    while node is not None:
-        path.append(node)
-        node = settled[node]
-    path = path[::-1]  # (0,0) start ... (4,0) goal
-    ws = [layers[la][k] for la, k in path[1:-1]]
-    if len(ws) == 2:  # raise skipped
-        ws.append(ws[1])
-    print(f"[plan] column {clear.col.start}: cost {cost:.2f} rad, {checked} segments checked", flush=True)
-    info = {
-        "start_table_clearance_m": first_margin + 0.005,
-        "final_table_clearance_m": final_table,
-        "body_min_m": body_min,
-        "path_cost_rad": cost,
-        "raise_skipped": len(path) == 4,
-    }
-    return tuple(ws), info
-
-
-def initial_pose(joint28_root: str) -> tuple[np.ndarray, int]:
-    first = []
-    for f in sorted(glob.glob(f"{joint28_root}/data/*/*.parquet")):
-        t = pq.read_table(f, columns=["frame_index", "action"]).to_pandas()
-        first += [np.asarray(a) for a in t[t.frame_index == 0]["action"]]
-    return np.median(np.stack(first), 0), len(first)
+def concat(parts, held) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[dict]]:
+    """Concatenate planned segments [(kind, PlanResult)] into the rows the streamer plays: arms, hands, tokens and one
+    segment dict each (rows [a, b), hands_only). A hand path has no tokens: its rows repeat the token held at that
+    point (the previous segment's last token, or `held` for a first segment)."""
+    arms, hands, tokens, segs, n = [], [], [], [], 0
+    for kind, res in parts:
+        hands_only = kind == "hands"
+        if hands_only:
+            last = tokens[-1][-1] if tokens else held
+            if last is None:
+                raise ValueError("a hand path needs a held token before it")
+            toks = np.repeat(np.asarray(last, np.float32)[None], len(res.hands), 0)
+        else:
+            toks = np.asarray(res.tokens, np.float32)
+        arms.append(res.arms)
+        hands.append(res.hands)
+        tokens.append(toks)
+        segs.append({"kind": kind, "rows": [n, n + len(toks)], "start_s": n / FPS, "duration_s": len(toks) / FPS,
+                     "hands_only": hands_only, "stats": res.stats})  # fmt: skip
+        n += len(toks)
+    return np.concatenate(arms), np.concatenate(hands), np.concatenate(tokens), segs
 
 
 def plan(a):
-    goal28, n_ep = initial_pose(a.joint28)
-    robot = Robot()
-    robot.reset(DEFAULT)
-    table = with_table(robot, a.gap)
-    waypoints, info = {}, {}
-    for side, cols in (("left", slice(0, 7)), ("right", slice(7, 14))):
-        clear = Clearance(robot, table, side)
-        mids, info[side] = plan_arm(
-            clear, STANCE_ARMS[cols], goal28[cols], a.margin, a.max_speed, a.transit_margin
-        )
-        waypoints[side] = (STANCE_ARMS[cols], *mids, goal28[cols])
-    # both arms share segment timing: each segment lasts as long as the slower arm needs
-    arms = [STANCE_ARMS[None]]
-    names = ("tuck: hands back behind the edge", "spread: arms up at the sides", "raise: over the table top",
-             "settle: into the initial pose")  # fmt: skip
-    segments, frame = [], 1
-    for k in range(4):
-        a0 = np.r_[waypoints["left"][k], waypoints["right"][k]]
-        a1 = np.r_[waypoints["left"][k + 1], waypoints["right"][k + 1]]
-        if np.abs(a1 - a0).max() > 1e-9:  # a skipped raise on both arms adds no segment
-            arms.append(segment(a0, a1, a.max_speed))
-            segments.append({"name": names[k], "start_s": frame / FPS, "duration_s": len(arms[-1]) / FPS,
-                             "max_joint_change_rad": round(float(np.abs(a1 - a0).max()), 3)})  # fmt: skip
-            frame += len(arms[-1])
-    arms.append(np.repeat(goal28[None, :14], int(a.hold_s * FPS), 0))
-    segments.append({"name": "hold at the initial pose", "start_s": frame / FPS, "duration_s": a.hold_s})
-    arms = np.concatenate(arms)
-    hands = np.linspace(np.zeros(14), goal28[14:], len(arms))
-    limits = load_joint_limits(Path(a.robot_xml))
-    inputs, enc_hands, report = build_encoder_inputs(
-        np.c_[arms, hands], limits, arm_speed_limit=None, hand_speed_limit=None, fps=FPS
-    )
+    """Startup and shutdown paths for one init pose and table, planned with arm_motion_planner.plan from the nominal
+    state (R1: legs and waist DEFAULT, upright, take-over = the same state, hands measured = command). Forward: arm path
+    stance -> init arms (hands 0), then a hand path 0 -> init hands if they are not 0. Reverse: a hand path init hands
+    -> 0 (if needed), then the descent init arms -> stance (hands 0). Hands never move during an arm path."""
+    import arm_motion_planner as amp
+    from make_init_pose import load_init_pose
+
+    init_arms, init_hands = load_init_pose(a.init_pose)
+    table = amp.TableBox.from_gap(a.gap, a.top_z)
     enc = SonicEncoder(MODEL / "model_encoder.onnx", MODEL / "observation_config.yaml")
-    tokens = enc.encode(inputs)
-    # End of an evaluation: the same path backwards (initial pose -> stance), then a hold at the stance. It is
-    # re-encoded, not the forward tokens reversed: each token also encodes the next ~1 s of intended motion.
-    # Own speed: SONIC's tracking lag points the other way on the way down; at 1 rad/s the reverse spread passed
-    # 0.2 cm from a 5 cm table edge.
-    rev_speed = a.reverse_max_speed or a.max_speed
-    rev_wp = waypoints
-    if (
-        a.reverse_transit_margin
-    ):  # a separate path with more mid-path clearance (the way down sags toward the edge)
-        rev_wp = {}
-        for side, cols in (("left", slice(0, 7)), ("right", slice(7, 14))):
-            mids, info[f"reverse_{side}"] = plan_arm(
-                Clearance(robot, table, side), STANCE_ARMS[cols], goal28[cols], a.margin, rev_speed,
-                a.reverse_transit_margin,
-            )  # fmt: skip
-            rev_wp[side] = (STANCE_ARMS[cols], *mids, goal28[cols])
-    rev_arms = [np.repeat(goal28[None, :14], int(a.hold_s * FPS), 0)]
-    rev_segments = [{"name": "reverse hold at the initial pose", "start_s": 0.0, "duration_s": a.hold_s}]
-    frame = len(rev_arms[0])
-    for k in range(4, 0, -1):
-        a0 = np.r_[rev_wp["left"][k], rev_wp["right"][k]]
-        a1 = np.r_[rev_wp["left"][k - 1], rev_wp["right"][k - 1]]
-        if np.abs(a1 - a0).max() > 1e-9:
-            rev_arms.append(segment(a0, a1, rev_speed))
-            rev_segments.append({"name": "reverse " + names[k - 1].split(":")[0], "start_s": frame / FPS,
-                                 "duration_s": len(rev_arms[-1]) / FPS})  # fmt: skip
-            frame += len(rev_arms[-1])
-    rev_arms.append(np.repeat(STANCE_ARMS[None], int(a.hold_s * FPS), 0))
-    rev_segments.append({"name": "hold at the stance", "start_s": frame / FPS, "duration_s": a.hold_s})
-    rev_arms = np.concatenate(rev_arms)
-    rev_hands_in = np.linspace(goal28[14:], np.zeros(14), len(rev_arms))
-    rev_inputs, rev_hands, _ = build_encoder_inputs(
-        np.c_[rev_arms, rev_hands_in], limits, arm_speed_limit=None, hand_speed_limit=None, fps=FPS
-    )
-    rev_tokens = enc.encode(rev_inputs)
-    speed = np.abs(np.diff(arms, axis=0)).max() * FPS
+    zero = np.zeros(14)
+
+    def run(kind, arms, hands, goal):
+        body = DEFAULT.copy()
+        body[15:29] = arms
+        state = amp.RobotState(body, hands, hands, np.array([1.0, 0, 0, 0]), 0.0)
+        req = amp.PlanRequest(
+            0, kind, state, goal, table, amp.Takeover(DEFAULT[:12].copy(), 0.0), amp.Limits()
+        )
+        res = amp.plan(req, enc)
+        if not res.ok:
+            raise SystemExit(f"[plan] {kind} refused: {res.reason}")
+        print(f"[plan] {kind}: {res.stats['duration_s']:.1f} s, min table {res.stats['min_table'] * 100:.2f} cm, "
+              f"planned in {res.stats['plan_s']:.2f} s", flush=True)  # fmt: skip
+        return res
+
+    start = run("startup", STANCE_ARMS, zero, init_arms)
+    at_init = start.arms[-1]  # = init arms clipped into the joint range (R9)
+    fwd = [("startup", start)]
+    rev = []
+    if np.any(init_hands != 0):
+        fwd.append(("hands", run("hands", at_init, zero, init_hands)))
+        rev.append(("hands", run("hands", at_init, init_hands, zero)))
+    rev.append(("descent", run("descent", at_init, zero, STANCE_ARMS)))
+    arms, hands, tokens, segments = concat(fwd, held=None)
+    # the reverse starts where the streamer rests: holding the forward path's last token
+    rev_arms, rev_hands, rev_tokens, rev_segments = concat(rev, held=tokens[-1])
+    init_meta = json.loads(str(np.load(a.init_pose)["meta"]))
     meta = {
         "fps": FPS,
         "duration_s": len(arms) / FPS,
-        "max_joint_speed_rad_s": float(speed),
-        "initial_pose": f"median first action over {n_ep} Unitree joint28 episodes",
-        "table": {
-            "top_z_m": TABLE_TOP_Z,
-            "planned_gap_from_torso_m": a.gap,
-            "margin_m": a.margin,
-            "transit_margin_m": a.transit_margin,
-        },
+        "reverse_duration_s": len(rev_arms) / FPS,
+        "max_joint_speed_rad_s": float(np.abs(np.diff(np.c_[arms, hands], axis=0)).max() * FPS),
+        "planner": "arm_motion_planner.plan (mink), nominal state (R1)",
+        "init_pose": {
+            "file": str(a.init_pose),
+            "arms": init_arms.tolist(),
+            "hands": init_hands.tolist(),
+            "meta": init_meta,
+        },  # fmt: skip
+        "table": {**dataclasses.asdict(table), "planned_gap_from_torso_m": a.gap},
+        "limits": dataclasses.asdict(amp.Limits()),
+        # hands-only rows: the hands move, the token is held (the last token before them); arms constant
+        "hands_only_rows": {
+            "forward": [s["rows"] for s in segments if s["hands_only"]],
+            "reverse": [s["rows"] for s in rev_segments if s["hands_only"]],
+        },  # fmt: skip
+        # token change where the reverse leaves the held forward token for the descent's own first token
+        "held_to_descent_token_jump_max": float(np.abs(tokens[-1] - rev[-1][1].tokens[0]).max()),
         "segments": segments,
         "reverse_segments": rev_segments,
-        "reverse_duration_s": len(rev_arms) / FPS,
-        "waypoints": {s: [np.round(w, 3).tolist() for w in ws] for s, ws in waypoints.items()},
-        "reverse_waypoints": {s: [np.round(w, 3).tolist() for w in ws] for s, ws in rev_wp.items()},
-        "per_arm": info,
-        "encoder": report,
     }
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     np.savez(
-        a.out, arms=arms, hands=enc_hands, tokens=tokens, rev_arms=rev_arms, rev_hands=rev_hands, rev_tokens=rev_tokens,
-        meta=json.dumps(meta),
+        a.out, arms=arms, hands=hands, tokens=tokens, rev_arms=rev_arms, rev_hands=rev_hands, rev_tokens=rev_tokens,
+        meta=json.dumps(meta, default=float),
     )  # fmt: skip
-    print(json.dumps(meta, indent=1, default=float))
+    print(json.dumps({k: v for k, v in meta.items() if k not in ("segments", "reverse_segments")}, indent=1,
+                     default=float))  # fmt: skip
 
 
 def play(robot, dec, table, clears, rec, tokens, t0):
@@ -397,32 +273,9 @@ if __name__ == "__main__":
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("plan")
     s.add_argument("--out", required=True)
-    s.add_argument("--joint28", default="/run-output/datasets/joint28")
-    s.add_argument("--robot-xml", default=str(CONVERTER_XML))
-    s.add_argument(
-        "--gap", type=float, default=0.05, help="table edge distance from the torso front (worst case)"
-    )
-    s.add_argument("--margin", type=float, default=0.03)
-    s.add_argument(
-        "--transit-margin", type=float, default=0.05, help="mid spread/raise clearance (tracking drift)"
-    )
-    s.add_argument(
-        "--max-speed",
-        type=float,
-        default=1.0,
-        help="startup joint speed cap (decided 2026-09-26: 8.2 s path)",
-    )
-    s.add_argument("--hold-s", type=float, default=1.0)
-    s.add_argument(
-        "--reverse-max-speed",
-        type=float,
-        default=2.0,
-        help="joint speed cap for the reverse (shutdown) path; decided 2026-09-27: 2 rad/s keeps 1.8 cm from a table "
-        "5 cm away (1 rad/s: 0.2 cm, 0.5 rad/s: touches), because the arm sags toward the edge the longer it lingers",
-    )
-    s.add_argument(
-        "--reverse-transit-margin", type=float, help="plan the reverse path separately with this margin"
-    )
+    s.add_argument("--init-pose", required=True, type=Path, help="make_init_pose.py file (arms, hands)")
+    s.add_argument("--gap", type=float, required=True, help="table near edge in front of the torso, m")
+    s.add_argument("--top-z", type=float, default=TABLE_TOP_Z)
     s = sub.add_parser("check")
     s.add_argument("--startup", required=True)
     s.add_argument("--gaps", type=float, nargs="+", default=[0.05, 0.085, 0.12])
