@@ -579,10 +579,18 @@ class SceneTests(unittest.TestCase):
             self.amp.verify(scene, q0, rows, np.zeros((6, 14)), Limits(), fps=0.5)
 
     def test_descent_init_to_stance_plans(self):
+        limits = Limits(wall_s=1.0)  # R20: a slower or loaded machine; stricter than the default (R16)
         for gap in (0.10, 0.15):
-            res = self.amp.plan(
-                self.request(self.state(UNITREE_INIT_ARMS), self.STANCE, TableBox.from_gap(gap), "descent")
+            req = PlanRequest(
+                1,
+                "descent",
+                self.state(UNITREE_INIT_ARMS),
+                self.STANCE,
+                TableBox.from_gap(gap),
+                nominal_takeover(),
+                limits,
             )
+            res = self.amp.plan(req)
             self.assertTrue(res.ok, f"gap {gap}: {res.reason}")
             n = len(res.arms)
             self.assertEqual(res.tokens.shape, (n, 64))
@@ -592,17 +600,58 @@ class SceneTests(unittest.TestCase):
             self.assertGreaterEqual(res.stats["min_table"], 0.03)  # start and goal are both over the margin
             self.assertLessEqual(res.stats["max_speed"], 1.0)
             self.assertLessEqual(res.stats["max_acc"], 4.0)
-            self.assertIn(res.stats["direction"], ("forward", "backward"))
+            self.assertEqual(res.stats["direction"], "backward")  # a descent tries backward first
 
-    def test_startup_path_not_wiggly(self):
+    def test_arm_paths_not_wiggly(self):
         straight = np.abs(UNITREE_INIT_ARMS - self.STANCE).max()
-        for gap in (0.10, 0.15):
-            res = self.amp.plan(
-                self.request(self.state(self.STANCE), UNITREE_INIT_ARMS, TableBox.from_gap(gap), "startup")
-            )
-            self.assertTrue(res.ok, f"gap {gap}: {res.reason}")
-            self.assertLessEqual(res.stats["path_rad"], 3.0 * straight, f"gap {gap}")  # R19
-            self.assertLessEqual(res.stats["duration_s"] - 2 * Limits().hold_s, 12.0, f"gap {gap}")
+        for kind, start, goal in (
+            ("startup", self.STANCE, UNITREE_INIT_ARMS),
+            ("descent", UNITREE_INIT_ARMS, self.STANCE),
+        ):
+            for gap in (0.10, 0.15):
+                res = self.amp.plan(self.request(self.state(start), goal, TableBox.from_gap(gap), kind))
+                self.assertTrue(res.ok, f"{kind} gap {gap}: {res.reason}")
+                self.assertLessEqual(res.stats["path_rad"], 3.0 * straight, f"{kind} gap {gap}")  # R19
+                self.assertLessEqual(res.stats["duration_s"] - 2 * Limits().hold_s, 12.0, f"{kind} gap {gap}")
+
+    def test_plan_falls_back_to_unsmoothed_path(self):
+        from unittest import mock
+
+        def bad_shortcut(scene, path, limits, deadline):
+            return path[[0, -1]]  # straight start -> goal: through the table edge at gap 0.10
+
+        req = self.request(self.state(self.STANCE), UNITREE_INIT_ARMS, TableBox.from_gap(0.10), "startup")
+        with mock.patch.object(self.amp, "_shortcut", side_effect=bad_shortcut) as patched:
+            res = self.amp.plan(req)
+        self.assertTrue(patched.called)
+        self.assertTrue(res.ok, res.reason)
+        self.assertFalse(res.stats["smoothed"])
+        self.assertIn("verify", res.stats["smoothed_refused"])
+        self.assertGreater(res.stats["path_rad"], 1.5 * np.abs(UNITREE_INIT_ARMS - self.STANCE).max())
+
+    def test_verify_rotation_bound_subdivides(self):
+        scene = self.amp.Scene(TableBox(near_x=0.6, top_z=0.8))  # far from the hands
+        q0 = scene.set_state(self.state(UNITREE_INIT_ARMS), nominal_takeover())
+        arms = retime(
+            np.array([UNITREE_INIT_ARMS, UNITREE_INIT_ARMS + np.eye(14)[4] * 0.3]), 1.0, 4.0, 1.0
+        )  # left wrist roll
+        hands = np.zeros((len(arms), 14))
+        plain = self.amp.verify(scene, q0, arms, hands, Limits())["n_checked"]
+        self.assertEqual(plain, math.ceil((len(arms) - 1) / 30 * 200) + 1)  # no subdivision: < 5 mm per check
+        g = scene.table_names.index("left_wrist_roll_link/0")
+        scene.m.geom_rbound[scene.table_geoms[g]] = 2.0  # same centre travel, a far larger rotating radius
+        bigger = self.amp.verify(scene, q0, arms, hands, Limits())["n_checked"]
+        self.assertGreater(bigger, plain)  # centre + rbound * angle over 5 mm: subdivided
+
+    def test_verify_refuses_motion_without_rest(self):
+        scene = self.amp.Scene(TableBox(near_x=0.6, top_z=0.8))  # far from the hands
+        ramp = UNITREE_INIT_ARMS + np.outer(
+            np.arange(20) / 30 * 0.5, np.eye(14)[4]
+        )  # 0.5 rad/s from the first row on
+        for arms in (ramp, ramp[::-1]):  # starts at speed; ends at speed
+            q = scene.set_state(self.state(arms[0]), nominal_takeover())
+            with self.assertRaisesRegex(Refused, "^verify: joint acceleration"):
+                self.amp.verify(scene, q, arms, np.zeros((20, 14)), Limits())
 
     def test_backward_solve_respects_start_rule(self):
         from unittest import mock

@@ -514,35 +514,51 @@ def solve_path(
     limits: Limits,
     vias: bool = True,
     info: dict | None = None,
+    backward_first: bool = False,
 ) -> np.ndarray:
     """Geometric arm path from the full qpos q0 to goal_arms (14, clipped into the joint range), with mink differential
     IK: only the 14 arm dofs move, at most v_max * IK_DT per step; collision limits keep arm/hand geoms >= margin from the
     table (a pair already closer may not get closer, to first order) and every self-collision pair >= its R14 floor, all
     with SOLVER_PAD added. If every forward attempt stalls, the same search runs from the goal to the start and is
-    reversed (R17); a reversed path that breaks the R15 start rule is refused. Then shortcut smoothing (R17). All of it
-    shares limits.wall_s. A candidate only: plan() re-times and verifies it densely. Returns (K, nq) samples, the first
-    q0; info (if given) gets "direction". Raises Refused("solver" | "stalled" | "timeout" | "stalled: ...")."""
+    reversed (R17); a reversed path that breaks the R15 start rule counts as a stall. backward_first (R20, descents:
+    their forward search always stalls) swaps the order. Then shortcut smoothing (R17). All of it shares limits.wall_s.
+    A candidate only: plan() re-times and verifies it densely. Returns (K, nq) samples, the first q0; info (if given)
+    gets "direction" and "unsmoothed" (the path before smoothing). Raises Refused("solver" | "stalled" | "timeout" |
+    "stalled: ...")."""
     deadline = time.monotonic() + limits.wall_s
     q0 = np.asarray(q0, float)
     # R9: the goal may sit up to LIMIT_TOL outside the range (validate allows it); clip it in
     goal = np.clip(np.asarray(goal_arms, float), *scene.arm_range.T)
-    direction = "forward"
-    try:
-        path = _solve_one(scene, q0, goal, limits, vias, deadline)
-    except Refused as e:
-        if e.reason != "stalled":
-            raise
-        direction = "backward"
-        q_goal = q0.copy()
-        q_goal[scene.arm_qadr] = goal
+    q_goal = q0.copy()
+    q_goal[scene.arm_qadr] = goal
+
+    def forward():
+        return _solve_one(scene, q0, goal, limits, vias, deadline)
+
+    def backward():
         start = np.clip(q0[scene.arm_qadr], *scene.arm_range.T)
         # reversed, it ends within GOAL_TOL of the start: begin at the exact start (verified like the rest later)
         path = np.vstack([q0, _solve_one(scene, q_goal, start, limits, vias, deadline)[::-1]])
         d = np.array([scene.table_distances(q) for q in path])
         if why := table_rule_violation(d, limits.margin, limits.start_min, names=scene.table_names):
-            raise Refused(f"stalled: the backward path breaks the start rule: {why}") from None
+            raise Refused(f"stalled: the backward path breaks the start rule: {why}")
+        return path
+
+    order = (
+        [("backward", backward), ("forward", forward)]
+        if backward_first
+        else [("forward", forward), ("backward", backward)]
+    )
+    for k, (name, solve) in enumerate(order):
+        try:
+            path, direction = solve(), name
+            break
+        except Refused as e:
+            if k == 1 or not e.reason.startswith("stalled"):
+                raise
     if info is not None:
         info["direction"] = direction
+        info["unsmoothed"] = path
     return _shortcut(scene, path, limits, deadline)
 
 
@@ -617,7 +633,9 @@ def _solve_one(
     raise Refused("stalled")
 
 
-SHORTCUT_TRIES = 300  # shortcut smoothing: candidate segments tried (and the wall cap)
+SHORTCUT_TRIES = (
+    45  # shortcut smoothing: candidate segments tried (R20: fixed, repeatable; the wall cap backs it up)
+)
 SHORTCUT_STEP = (
     0.005  # rad, max-joint step between the checked samples of a candidate segment (= v_max * IK_DT)
 )
@@ -843,13 +861,28 @@ def plan(req: PlanRequest, encoder=None, allow_v_max: float = Limits.v_max) -> P
         else:
             goal = np.clip(np.asarray(req.goal, float), *scene.arm_range.T)  # R9
             t = time.monotonic()
-            path = solve_path(scene, q0, goal, lim, info=stats)[:, scene.arm_qadr]
+            path = solve_path(scene, q0, goal, lim, info=stats, backward_first=req.kind == "descent")
+            raw = stats.pop("unsmoothed")
             stats["solve_s"] = time.monotonic() - t
-            # solve_path stops within GOAL_TOL of the goal: append the exact goal, verified like the rest
-            arms = retime(np.vstack([path, goal]), lim.v_max, lim.a_max, lim.hold_s, PATH_FPS)
-            hands = np.tile(hands0, (len(arms), 1))
+
+            def timed(p):
+                """solve_path stops within GOAL_TOL of the goal: append the exact goal, verified like the rest."""
+                arms = retime(
+                    np.vstack([p[:, scene.arm_qadr], goal]), lim.v_max, lim.a_max, lim.hold_s, PATH_FPS
+                )
+                return arms, np.tile(hands0, (len(arms), 1))
+
         t = time.monotonic()
-        stats.update(verify(scene, q0, arms, hands, lim, PATH_FPS))
+        if req.kind == "hands":
+            stats.update(verify(scene, q0, arms, hands, lim, PATH_FPS))
+        else:
+            try:
+                arms, hands = timed(path)
+                stats.update(verify(scene, q0, arms, hands, lim, PATH_FPS), smoothed=True)
+            except Refused as e:  # the smoothed path failed: use the unsmoothed one, verified the same way
+                stats.update(smoothed=False, smoothed_refused=e.reason)
+                arms, hands = timed(raw)
+                stats.update(verify(scene, q0, arms, hands, lim, PATH_FPS))
         stats["verify_s"] = time.monotonic() - t
         tokens = np.zeros((0, 64), np.float32)
         if req.kind != "hands":
