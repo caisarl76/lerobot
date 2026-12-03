@@ -320,6 +320,7 @@ def validate(req: PlanRequest, scene: Scene) -> None:
 IK_DT = 1 / 200  # s per IK step: each step moves an arm joint at most v_max * IK_DT
 GOAL_TOL = 0.01  # rad, every arm joint: goal reached
 VIA_TOL = 0.02  # m, palm to a via-point: reached
+SOLVER_PAD = 0.002  # m added to the table margin in mink: its linearised dip stays above the true margin
 VIA_POSTURE_COST = 0.02  # posture weight while a palm via-point leads (palm error in m, posture in rad)
 # stalled: the error (rad, or m for a via-point) has not beaten its best by STALL_PROGRESS in STALL_STEPS steps
 STALL_STEPS, STALL_PROGRESS = 100, 0.002
@@ -369,7 +370,7 @@ def solve_path(
     mink_limits = [
         mink.ConfigurationLimit(m),
         mink.VelocityLimit(m, {m.joint(j).name: limits.v_max for j in arm_jnt}),
-        avoid([(left + right, [scene.table_geom])], limits.margin),
+        avoid([(left + right, [scene.table_geom])], limits.margin + SOLVER_PAD),  # R12
         # R5: the stance sits at about -1 cm body clearance in the hull model, so the floor follows start and goal
         avoid([(left, scene.body_geoms), (right, scene.body_geoms)], body_floor(scene, q0, q_goal, limits)),
         avoid([(left, right)], limits.body_min),

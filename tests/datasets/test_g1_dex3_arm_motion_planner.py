@@ -380,7 +380,7 @@ class PathTests(unittest.TestCase):
             cls.goal_q[gap][cls.scenes[gap].arm_qadr] = UNITREE_INIT_ARMS
         cls.path = amp.solve_path(cls.scenes[0.10], cls.q0[0.10], UNITREE_INIT_ARMS, Limits())
 
-    def assert_clear(self, gap, path, limits=Limits()):
+    def assert_clear(self, gap, path, limits=Limits(), table_tol=1e-3):
         scene = self.scenes[gap]
         floor = self.amp.body_floor(scene, self.q0[gap], self.goal_q[gap], limits)
         table_min = min(
@@ -388,7 +388,7 @@ class PathTests(unittest.TestCase):
         )  # a start inside the margin may not close in
         for k, q in enumerate(path):
             table, body, arms = scene.clearances(q)
-            self.assertGreaterEqual(table, table_min - 1e-3, f"table, sample {k}")
+            self.assertGreaterEqual(table, table_min - table_tol, f"table, sample {k}")
             # R5: the stance sits at about -1 cm body clearance in the hull model, so the floor is body_floor, not 1 cm
             self.assertGreaterEqual(body, floor - 1e-3, f"body, sample {k}")
             self.assertGreaterEqual(arms, limits.body_min - 1e-3, f"arm to arm, sample {k}")
@@ -398,7 +398,7 @@ class PathTests(unittest.TestCase):
         self.assertGreater(len(path), 1)
         self.assertEqual(path.shape[1], self.scenes[0.10].m.nq)
         np.testing.assert_array_equal(path[0], self.q0[0.10])
-        self.assert_clear(0.10, path)
+        self.assert_clear(0.10, path, table_tol=0.0)  # R12: SOLVER_PAD keeps the table at >= margin exactly
         arm_qadr = self.scenes[0.10].arm_qadr
         self.assertLess(np.abs(path[-1, arm_qadr] - UNITREE_INIT_ARMS).max(), 0.02)
 
