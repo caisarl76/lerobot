@@ -14,6 +14,7 @@ import copy
 import dataclasses
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Literal
 
@@ -352,28 +353,40 @@ class Scene:
         own = [h for h in own if self.m.geom_contype[h] or self.m.geom_conaffinity[h]]
         return self.m.geom(g).name or f"{self.m.body(b).name}/{own.index(g)}"
 
-    def _distances(self, qpos: np.ndarray, pairs) -> np.ndarray:
+    def _distances(self, qpos: np.ndarray, pairs, distmax: float = 0.5) -> np.ndarray:
+        """mj_geomDistance of each pair, capped at distmax. A pair whose bounding spheres are already farther apart
+        than distmax gets distmax without the call: the same value mj_geomDistance returns for it, only cheaper."""
         mj, k = self._mj, self.robot.kin
         k.qpos[:] = qpos
         mj.mj_kinematics(self.m, k)
+        a, b = np.asarray(pairs).T
+        lower = (
+            np.linalg.norm(k.geom_xpos[a] - k.geom_xpos[b], axis=1)
+            - self.m.geom_rbound[a]
+            - self.m.geom_rbound[b]
+        )
+        out = np.full(len(a), float(distmax))
         ft = np.zeros(6)
-        return np.array([mj.mj_geomDistance(self.m, k, a, b, 0.5, ft) for a, b in pairs])
+        for i in np.flatnonzero(~(lower > distmax)):
+            out[i] = mj.mj_geomDistance(self.m, k, a[i], b[i], distmax, ft)
+        return out
 
-    def table_distances(self, qpos: np.ndarray) -> np.ndarray:
-        """Distance of each geom in table_geoms to the table, metres (0.5 means 'farther')."""
-        return self._distances(qpos, [(g, self.table_geom) for g in self.table_geoms])
+    def table_distances(self, qpos: np.ndarray, distmax: float = 0.5) -> np.ndarray:
+        """Distance of each geom in table_geoms to the table, metres (distmax means 'farther')."""
+        return self._distances(qpos, [(g, self.table_geom) for g in self.table_geoms], distmax)
 
-    def pair_distances(self, qpos: np.ndarray) -> np.ndarray:
-        """Distance of each self_pairs pair, metres (0.5 means 'farther')."""
-        return self._distances(qpos, self.self_pairs)
+    def pair_distances(self, qpos: np.ndarray, distmax: float = 0.5) -> np.ndarray:
+        """Distance of each self_pairs pair, metres (distmax means 'farther')."""
+        return self._distances(qpos, self.self_pairs, distmax)
 
     def pair_floors(self, limits: Limits) -> np.ndarray:
         """R14: per-pair minimum distance: the ALLOWED_BODY_PAIRS floor, else limits.body_min."""
         return np.array([ALLOWED_BODY_PAIRS.get(n, limits.body_min) for n in self.pair_names])
 
-    def self_collision(self, qpos: np.ndarray, limits: Limits) -> str | None:
-        """The pair deepest under its floor, as a message, or None. NaN counts as under."""
-        d = self.pair_distances(qpos)
+    def self_collision(self, qpos: np.ndarray, limits: Limits, d: np.ndarray | None = None) -> str | None:
+        """The pair deepest under its floor, as a message, or None. NaN counts as under. d: pair_distances(qpos), if
+        the caller already has it."""
+        d = self.pair_distances(qpos) if d is None else d
         floors = self.pair_floors(limits)
         short = np.where(np.isnan(d), np.inf, floors - d)
         i = int(np.argmax(short))
@@ -458,25 +471,12 @@ def _via_sets(table: TableBox, margin: float):
         yield [(table.near_x - 0.10, z), (table.near_x + 0.05, z)]
 
 
-def solve_path(
-    scene: Scene, q0: np.ndarray, goal_arms: np.ndarray, limits: Limits, vias: bool = True
-) -> np.ndarray:
-    """Geometric arm path from the full qpos q0 to goal_arms (14, clipped into the joint range), with mink differential
-    IK: only the 14 arm dofs move, at most v_max * IK_DT per step; collision limits keep arm/hand geoms >= margin from the
-    table (a pair already closer may not get closer, to first order) and every self-collision pair >= its R14 floor, all
-    with SOLVER_PAD added. A candidate only: Task 3 re-times and verifies it densely. Returns (K, nq) samples, the first q0.
-    Raises Refused("solver" | "stalled" | "timeout")."""
+def _ik_problem(scene: Scene, q0: np.ndarray, limits: Limits):
+    """The mink model, limits and constraints solve_path uses: (model, limits, [DofFreezingTask on every non-arm dof])."""
     import mink
 
-    deadline = time.monotonic() + limits.wall_s
-    q0 = np.asarray(q0, float)
-    # R9: the goal may sit up to LIMIT_TOL outside the range (validate allows it); clip it in
-    goal = np.clip(np.asarray(goal_arms, float), *scene.arm_range.T)
-    q_goal = q0.copy()
-    q_goal[scene.arm_qadr] = goal
     arm_dof = scene.robot.vadr[15:29]
     arm_jnt = scene.m.dof_jntid[arm_dof]
-
     # mink model: non-arm joints unlimited (frozen anyway), arm ranges widened to contain a start up to LIMIT_TOL outside
     m = copy.deepcopy(scene.m)
     m.jnt_limited[:] = 0
@@ -504,6 +504,27 @@ def solve_path(
         ),
     ]
     freeze = [mink.DofFreezingTask(m, sorted(set(range(m.nv)) - set(arm_dof.tolist())))]
+    return m, mink_limits, freeze
+
+
+def solve_path(
+    scene: Scene, q0: np.ndarray, goal_arms: np.ndarray, limits: Limits, vias: bool = True
+) -> np.ndarray:
+    """Geometric arm path from the full qpos q0 to goal_arms (14, clipped into the joint range), with mink differential
+    IK: only the 14 arm dofs move, at most v_max * IK_DT per step; collision limits keep arm/hand geoms >= margin from the
+    table (a pair already closer may not get closer, to first order) and every self-collision pair >= its R14 floor, all
+    with SOLVER_PAD added. A candidate only: Task 3 re-times and verifies it densely. Returns (K, nq) samples, the first q0.
+    Raises Refused("solver" | "stalled" | "timeout")."""
+    import mink
+
+    deadline = time.monotonic() + limits.wall_s
+    q0 = np.asarray(q0, float)
+    # R9: the goal may sit up to LIMIT_TOL outside the range (validate allows it); clip it in
+    goal = np.clip(np.asarray(goal_arms, float), *scene.arm_range.T)
+    q_goal = q0.copy()
+    q_goal[scene.arm_qadr] = goal
+    arm_dof = scene.robot.vadr[15:29]
+    m, mink_limits, freeze = _ik_problem(scene, q0, limits)
     posture = mink.PostureTask(m, cost=1.0)
     posture.set_target(q_goal)
     # keeps the redundant arm dofs near the goal while a palm via-point leads
@@ -519,14 +540,14 @@ def solve_path(
     }
 
     def run(cfg, path, tasks, error):
-        """Step until error() < 0 (reached, True) or stalled (False)."""
+        """Step until error() < 0 (reached, True) or stalled (False). Fail-closed: a NaN error is never "reached"."""
         best, since = np.inf, 0
-        while (err := error(cfg)) >= 0:
+        while not (err := error(cfg)) < 0:
             if err < best - STALL_PROGRESS:
                 best, since = err, 0
             elif (since := since + 1) >= STALL_STEPS:
                 return False
-            if time.monotonic() > deadline:
+            if not time.monotonic() <= deadline:
                 raise Refused("timeout")
             try:
                 v = mink.solve_ik(cfg, tasks, IK_DT, "daqp", limits=mink_limits, constraints=freeze)
@@ -562,3 +583,222 @@ def solve_path(
         if (path := attempt(via_seq)) is not None:
             return path
     raise Refused("stalled")
+
+
+PATH_FPS = 30  # Hz, the played path
+DENSE_HZ = 200  # verify: check rate
+DENSE_STEP = 0.005  # m, verify: largest arm/hand geom travel between two checks
+VERIFY_CAP_PAD = 0.01  # m, verify: distances computed up to threshold + this; larger ones read as the cap
+RETIME_DS = 0.005  # rad, retime: speed-profile grid step along the path
+RETIME_TRIES = 40  # retime: profile passes that may lower the speed at corners
+ENCODE_THREADS = 8  # encoder rows run in parallel (one ONNX run per row, ~4 ms)
+
+
+def retime(
+    path, v_max: float, a_max: float, hold_s: float, fps: float = PATH_FPS, min_s: float = 0.0
+) -> np.ndarray:
+    """Time a geometric path [K, J] at fps, keeping its geometry: arc length s in the max-joint norm (|dq_j/ds| <= 1), a
+    speed profile on s that starts and ends at rest with |ds/dt| <= v_max and |d2s/dt2| <= a_max (forward/backward
+    pass), uniformly slowed down to at least min_s of motion, and hold_s at both ends. The first and last rows are the
+    path's own. The path's corners (IK active-set changes, via-point switches) add acceleration the profile on s does not
+    see: wherever the sampled acceleration is over a_max, the speed there is lowered (the corner part scales with speed
+    squared) and the profile is redone, at most RETIME_TRIES times, else Refused("retime")."""
+    path = np.asarray(path, float)
+    if path.ndim != 2 or not len(path) or not np.isfinite(path).all():
+        raise Refused("retime: the path must be finite [K, J]")
+    step = np.abs(np.diff(path, axis=0)).max(1)
+    knots, path = np.r_[0.0, np.cumsum(step[step > 0])], path[np.r_[True, step > 0]]
+    length = knots[-1]
+    # profile grid: the knots plus points every RETIME_DS, at least one inside (both ends are at rest)
+    grid = np.unique(np.r_[knots, np.linspace(0, length, max(math.ceil(length / RETIME_DS), 2) + 1)])
+    ds = np.diff(grid)
+    v, a = v_max * (1 - 1e-9), a_max * (1 - 1e-9)  # 1e-9: float rounding stays under the caps
+    cap = np.full(len(grid), v)
+    cap[[0, -1]] = 0.0
+    hold = math.ceil(hold_s * fps - 1e-9)
+    for _ in range(RETIME_TRIES):
+        speed = cap.copy()
+        for i in range(1, len(grid)):
+            speed[i] = min(speed[i], math.sqrt(speed[i - 1] ** 2 + 2 * a * ds[i - 1]))
+        for i in range(len(grid) - 2, -1, -1):
+            speed[i] = min(speed[i], math.sqrt(speed[i + 1] ** 2 + 2 * a * ds[i]))
+        # constant acceleration on each piece
+        t_grid = np.r_[0.0, np.cumsum(2 * ds / (speed[:-1] + speed[1:]))]
+        total = t_grid[-1]
+        n = math.ceil(max(total, min_s) * fps - 1e-9)
+        s = np.interp(total * np.arange(n + 1) / max(n, 1), t_grid, grid)  # n / fps s: a uniform slow-down
+        s[-1] = length
+        motion = np.column_stack([np.interp(s, knots, path[:, j]) for j in range(path.shape[1])])
+        out = np.vstack([np.repeat(path[:1], hold, 0), motion, np.repeat(path[-1:], hold, 0)])
+        vel = np.abs(np.diff(out, axis=0)).max() * fps
+        acc = np.abs(np.diff(out, 2, axis=0)).max(1) * fps**2
+        if vel <= v_max and acc.max() <= a_max:
+            return out
+        for k in np.flatnonzero(~(acc <= a)):  # out row k + 1 is the centre of the over-cap second difference
+            m = k + 1 - hold
+            near = (grid >= s[max(m - 1, 0)]) & (grid <= s[min(m + 1, n)])
+            cap[near] = np.minimum(cap[near], speed[near] * 0.9 * math.sqrt(a / acc[k]))
+    raise Refused(
+        f"retime: acceleration {acc.max():.2f} rad/s2 still over the cap {a_max} after {RETIME_TRIES} tries"
+    )
+
+
+def verify(scene: Scene, q0: np.ndarray, arms_t, hands_t, limits: Limits, fps: float = PATH_FPS) -> dict:
+    """THE final check of a timed path: exactly the arms and hands that will be sent, on the full-state model q0.
+    Start at the measured state, joint limits (the measured start may sit outside, as validated), speed and
+    acceleration caps at fps on every arm and hand joint; then, linearly interpolated at DENSE_HZ and subdivided until no
+    arm/hand geom moves more than DENSE_STEP between checks: the R15 per-geom table rule (table_rule_violation) and the
+    R14 per-pair self-collision floors (Scene.self_collision) at every check, with no tolerance beyond theirs. Raises
+    Refused("verify: ..."); returns the clearances (capped VERIFY_CAP_PAD over margin / the largest floor: a value
+    at the cap means "at least that") and the speed and acceleration reached."""
+    x = np.c_[np.asarray(arms_t, float), np.asarray(hands_t, float)]
+    n = len(x)
+    if np.shape(arms_t) != (n, 14) or np.shape(hands_t) != (n, 14) or n < 3 or not np.isfinite(x).all():
+        raise Refused("verify: arms and hands must be finite [N, 14] each, N >= 3")
+    x0 = np.r_[q0[scene.arm_qadr], q0[scene.hand_qadr]]
+    if not np.abs(x[0] - x0).max() <= 1e-9:
+        raise Refused("verify: the path does not start at the measured state")
+    rng = np.r_[scene.arm_range, scene.hand_range]
+    if not ((x >= np.minimum(rng[:, 0], x0)) & (x <= np.maximum(rng[:, 1], x0))).all():
+        raise Refused("verify: joint limit")
+    speed = np.abs(np.diff(x, axis=0)).max() * fps
+    acc = np.abs(np.diff(x, 2, axis=0)).max() * fps**2
+    if not speed <= limits.v_max:
+        raise Refused(f"verify: joint speed {speed:.3f} rad/s (max {limits.v_max})")
+    if not acc <= limits.a_max:
+        raise Refused(f"verify: joint acceleration {acc:.3f} rad/s2 (max {limits.a_max})")
+
+    mj, kin = scene._mj, scene.robot.kin
+
+    def configs(u):  # u: fractional sample index -> full qpos rows
+        i = np.minimum(u.astype(int), n - 2)
+        xs = x[i] + (u - i)[:, None] * (x[i + 1] - x[i])
+        q = np.repeat(q0[None], len(u), 0)
+        q[:, scene.arm_qadr], q[:, scene.hand_qadr] = xs[:, :14], xs[:, 14:]
+        return q
+
+    def geom_points(qs):
+        out = np.empty((len(qs), len(scene.table_geoms), 3))
+        for k, q in enumerate(qs):
+            kin.qpos[:] = q
+            mj.mj_kinematics(scene.m, kin)
+            out[k] = kin.geom_xpos[scene.table_geoms]
+        return out
+
+    u = np.linspace(0, n - 1, math.ceil((n - 1) / fps * DENSE_HZ) + 1)
+    for _ in range(10):
+        qs = configs(u)
+        travel = np.linalg.norm(np.diff(geom_points(qs), axis=0), axis=2).max(1)
+        over = np.flatnonzero(~(travel <= DENSE_STEP))
+        if not len(over):
+            break
+        extra = [np.linspace(u[i], u[i + 1], math.ceil(travel[i] / DENSE_STEP) + 1)[1:-1] for i in over]
+        u = np.sort(np.r_[u, *extra])
+    else:
+        raise Refused("verify: could not subdivide the path to the dense step")
+
+    # distances capped just above every threshold: the table rule and the floors give the same verdicts as uncapped
+    table_cap = limits.margin + VERIFY_CAP_PAD
+    pair_cap = scene.pair_floors(limits).max() + VERIFY_CAP_PAD
+    table = np.empty((len(qs), len(scene.table_geoms)))
+    pairs = np.empty((len(qs), len(scene.self_pairs)))
+    for k, q in enumerate(qs):
+        table[k], pairs[k] = scene.table_distances(q, table_cap), scene.pair_distances(q, pair_cap)
+        if why := scene.self_collision(q, limits, pairs[k]):
+            raise Refused(f"verify: self-collision at {u[k] / fps:.3f} s: {why}")
+    if why := table_rule_violation(table, limits.margin, limits.start_min, names=scene.table_names):
+        raise Refused(f"verify: {why}")
+    return {
+        "min_table": float(table.min()),
+        "min_body": float(pairs[:, ~scene.left_right].min()),
+        "min_arm_arm": float(pairs[:, scene.left_right].min()),
+        "max_speed": float(speed),
+        "max_acc": float(acc),
+        "n_checked": len(qs),
+    }
+
+
+@dataclass
+class PlanResult:
+    request_id: int
+    ok: bool
+    reason: str
+    arms: np.ndarray  # [N, 14] at fps
+    hands: np.ndarray  # [N, 14] at fps, command order
+    tokens: np.ndarray  # [N, 64]; (0, 64) for a hand path (the held token is kept)
+    fps: float
+    stats: dict
+
+
+def plan(req: PlanRequest, encoder=None, allow_v_max: float = Limits.v_max) -> PlanResult:
+    """validate -> path (arm kinds: solve_path + the exact goal, hands held at hands_cmd; "hands": straight hands_cmd ->
+    goal over >= hand_path_s, arms held) -> retime -> verify -> encode (arm kinds). Never raises: a refusal or any error
+    gives ok=False and empty arrays. encoder: a SonicEncoder to reuse (built here when None and needed)."""
+    t_start = time.monotonic()
+    try:
+        lim = req.limits
+        if problems := limits_problems(lim, allow_v_max) or table_problems(
+            req.table
+        ):  # R16: before the Scene
+            raise Refused("; ".join(problems))
+        scene = Scene(req.table)
+        validate(req, scene, allow_v_max)
+        q0 = scene.set_state(req.state, req.takeover)
+        arms0, hands0 = req.state.body_q[15:29], req.state.hands_cmd
+        stats = {}
+        if req.kind == "hands":
+            goal = np.clip(np.asarray(req.goal, float), *scene.hand_range.T)  # R9
+            hands = retime(
+                np.array([hands0, goal]), lim.v_max, lim.a_max, lim.hold_s, PATH_FPS, lim.hand_path_s
+            )
+            arms = np.tile(arms0, (len(hands), 1))
+        else:
+            goal = np.clip(np.asarray(req.goal, float), *scene.arm_range.T)  # R9
+            t = time.monotonic()
+            path = solve_path(scene, q0, goal, lim)[:, scene.arm_qadr]
+            stats["solve_s"] = time.monotonic() - t
+            # solve_path stops within GOAL_TOL of the goal: append the exact goal, verified like the rest
+            arms = retime(np.vstack([path, goal]), lim.v_max, lim.a_max, lim.hold_s, PATH_FPS)
+            hands = np.tile(hands0, (len(arms), 1))
+        t = time.monotonic()
+        stats.update(verify(scene, q0, arms, hands, lim, PATH_FPS))
+        stats["verify_s"] = time.monotonic() - t
+        tokens = np.zeros((0, 64), np.float32)
+        if req.kind != "hands":
+            from sonic_roundtrip_audit import CONVERTER_XML, MODEL
+            from sonic_targets import SonicEncoder, build_encoder_inputs, load_joint_limits
+
+            t = time.monotonic()
+            encoder = encoder or SonicEncoder(MODEL / "model_encoder.onnx", MODEL / "observation_config.yaml")
+            inputs, _, report = build_encoder_inputs(
+                np.c_[arms, hands],
+                load_joint_limits(CONVERTER_XML),
+                arm_speed_limit=None,
+                hand_speed_limit=None,
+                fps=PATH_FPS,
+            )
+            with ThreadPoolExecutor(ENCODE_THREADS) as pool:  # the ONNX session is thread-safe
+                tokens = np.concatenate(
+                    list(pool.map(encoder.encode, np.array_split(inputs, min(ENCODE_THREADS, len(inputs)))))
+                )
+            stats["encode_s"] = time.monotonic() - t
+            stats["encoder_clipped"] = report[
+                "clipped_values"
+            ]  # a start up to LIMIT_TOL outside the range is clipped
+        stats.update(n_rows=len(arms), duration_s=len(arms) / PATH_FPS, plan_s=time.monotonic() - t_start)
+        return PlanResult(req.request_id, True, "ok", arms, hands, tokens, PATH_FPS, stats)
+    except Refused as e:
+        reason = e.reason
+    except Exception as e:  # noqa: BLE001 - plan() never raises: any error is a refusal
+        reason = f"error: {type(e).__name__}: {e}"
+    empty = np.zeros((0, 14))
+    return PlanResult(
+        getattr(req, "request_id", -1),
+        False,
+        reason,
+        empty,
+        empty.copy(),
+        np.zeros((0, 64), np.float32),
+        PATH_FPS,
+        {},
+    )
