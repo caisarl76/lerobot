@@ -108,6 +108,15 @@ class StateProblemTests(unittest.TestCase):
         body[20] = np.nan
         self.assertEqual(self.problems(make_state(body)), ["finite"])
 
+    def test_refuses_malformed_input(self):
+        for quat in ([0.0, 0, 0, 0], [0.5, 0, 0, 0]):
+            self.assertIn("quaternion", " ".join(self.problems(make_state(quat=np.array(quat)))))
+        self.assertIn("shape", " ".join(self.problems(make_state(body_q=np.zeros(20)))))
+        self.assertIn("shape", " ".join(self.problems(make_state(quat=np.array([1.0, 0, 0])))))
+        self.assertIn("stale", " ".join(self.problems(make_state(age_s=-5))))
+        short = Takeover(legs=np.zeros(11), yaw=0.0)
+        self.assertIn("shape", " ".join(self.problems(make_state(), short)))
+
     def test_from_msg(self):
         msg = {
             "body_q": list(range(29)),
@@ -193,6 +202,10 @@ class SceneTests(unittest.TestCase):
         q0 = self.scene.set_state(state0, nominal_takeover())
         q4 = self.scene.set_state(state4, nominal_takeover())
         np.testing.assert_allclose(q4[3:7], quat_yaw(4), atol=1e-9)
+        for takeover_yaw, now in ((30, 34), (178, -178)):  # the second one wraps around +-180
+            st = replace(state0, base_quat=quat_yaw(now))
+            q = self.scene.set_state(st, nominal_takeover(takeover_yaw))
+            np.testing.assert_allclose(q[3:7], quat_yaw(4), atol=1e-9, err_msg=f"{takeover_yaw} -> {now}")
 
         def palm_and_table(q):
             d = self.mujoco.MjData(self.scene.m)
@@ -236,8 +249,53 @@ class SceneTests(unittest.TestCase):
 
     def test_refuses_table_units(self):
         state = self.state(self.STANCE)
-        with self.assertRaisesRegex(Refused, "table"):
-            self.validate(state, self.STANCE, TableBox(near_x=18, top_z=80))
+        for table in (
+            TableBox(near_x=18, top_z=80),
+            TableBox(near_x=18, top_z=0.8),
+            TableBox(near_x=0.81, top_z=0.8),
+        ):
+            with self.assertRaisesRegex(Refused, "table"):
+                self.validate(state, self.STANCE, table)
+        self.assertEqual(self.amp.table_problems(TableBox.from_gap(0.05)), [])
+        self.assertTrue(self.amp.table_problems(TableBox(near_x=0.3, top_z=80)))
+
+    def test_nan_clearance_refuses(self):
+        from unittest import mock
+
+        table = TableBox.from_gap(0.15)
+        scene = self.amp.Scene(table)
+        req = self.request(self.state(self.STANCE), self.STANCE, table)
+        with (
+            mock.patch.object(scene, "clearances", return_value=(np.nan, np.nan, np.nan)),
+            self.assertRaises(Refused),
+        ):
+            self.amp.validate(req, scene)
+
+    def test_scene_must_match_request_table(self):
+        req = self.request(self.state(self.STANCE), self.STANCE, TableBox.from_gap(0.15))
+        with self.assertRaises(ValueError):
+            self.amp.validate(req, self.scene)
+
+    def test_goal_limit_tolerance(self):
+        state = self.state(self.ready_arms, self.ready_hands)
+        table = self.table_at_clearance(state, 0.04)
+        lo = self.amp.Scene(table).hand_range[:, 0]
+        j = int(np.argmin(np.abs(lo)))  # a joint whose lower limit is 0: the open hand sits on it
+        for delta, ok in ((0.003, True), (0.05, False)):
+            goal = np.zeros(14)
+            goal[j] = lo[j] - delta
+            if ok:
+                self.validate(state, goal, table, "hands")
+            else:
+                with self.assertRaisesRegex(Refused, "joint limit"):
+                    self.validate(state, goal, table, "hands")
+
+    def test_hands_goal_may_start_inside_margin(self):
+        state = self.state(self.ready_arms, self.ready_hands)
+        table = self.table_at_clearance(state, 0.015)
+        self.validate(state, np.zeros(14), table, "hands")  # open fingers do not get closer than the start
+        with self.assertRaisesRegex(Refused, "goal clearance"):
+            self.validate(state, np.zeros(14), table, "descent")  # an arm kind still needs the full margin
 
     def test_refuses_goal_inside_margin(self):
         state = self.state(self.STANCE)

@@ -18,9 +18,6 @@ import numpy as np
 from sonic_targets import ACTION_NAMES, NOMINAL_BODY
 
 TORSO_FRONT_X = 0.08  # torso mesh max x, pelvis frame (same as sonic_table_startup.TORSO_FRONT_X)
-# Measured left_hand_q / right_hand_q are already in command order: stream_backends.observation_state concatenates
-# left_hand_q and right_hand_q[RIGHT_ORDER] (RIGHT_ORDER is the identity; not imported, it pulls in the streamer stack).
-NOMINAL_LEGS_WAIST = NOMINAL_BODY[:15]
 BODY_PENETRATION = 0.02  # a start or goal deeper than this into the body is refused
 LIMIT_TOL = 0.02  # a measured joint may sit this far past its limit (encoder noise at the stop)
 
@@ -85,7 +82,9 @@ class RobotState:
 
     @classmethod
     def from_msg(cls, msg: dict, hands_cmd, age_s: float) -> RobotState:
-        """From a g1_debug-like dict (hand q already in command order)."""
+        """From a g1_debug-like dict. Measured left_hand_q / right_hand_q are already in command order:
+        stream_backends.observation_state concatenates left_hand_q and right_hand_q[RIGHT_ORDER] (RIGHT_ORDER is the
+        identity; not imported, it pulls in the streamer stack)."""
         meas = np.concatenate([np.asarray(msg["left_hand_q"], float), np.asarray(msg["right_hand_q"], float)])
         return cls(
             np.asarray(msg["body_q"], float), meas, np.asarray(hands_cmd, float), msg["base_quat"], age_s
@@ -123,12 +122,37 @@ def _wrap_deg(a: float) -> float:
     return (a + 180.0) % 360.0 - 180.0
 
 
-def state_problems(state: RobotState, limits: Limits, takeover: Takeover) -> list[str]:
-    arrays = (state.body_q, state.hands_meas, state.hands_cmd, state.base_quat, takeover.legs)
-    if not (all(np.isfinite(a).all() for a in arrays) and np.isfinite(state.age_s + takeover.yaw)):
-        return ["finite"]
+def table_problems(table: TableBox) -> list[str]:
+    """Plausibility of a table box in metres in the take-over frame (catches cm or mm entered by mistake)."""
+    vals = (table.near_x, table.top_z, table.y, table.width, table.depth, table.thickness)
+    if not np.isfinite(vals).all():
+        return ["table: not finite"]
     out = []
-    if state.age_s > limits.max_age_s:
+    if not (0.05 <= table.near_x <= 0.6 and 0.4 <= table.top_z <= 1.2 and abs(table.y) <= 1.0):
+        out.append(
+            f"table: near_x {table.near_x}, top_z {table.top_z}, y {table.y} are not metres in the take-over frame"
+        )
+    if min(table.width, table.depth, table.thickness) <= 0:
+        out.append("table: width, depth and thickness must be positive")
+    return out
+
+
+def state_problems(state: RobotState, limits: Limits, takeover: Takeover) -> list[str]:
+    shapes = (
+        (state.body_q, (29,)),
+        (state.hands_meas, (14,)),
+        (state.hands_cmd, (14,)),
+        (state.base_quat, (4,)),
+        (takeover.legs, (12,)),
+    )
+    if any(np.shape(a) != shape for a, shape in shapes):
+        return ["shape: expected body_q 29, hands 14 and 14, base_quat 4, take-over legs 12"]
+    if not (all(np.isfinite(a).all() for a, _ in shapes) and np.isfinite(state.age_s + takeover.yaw)):
+        return ["finite"]
+    if not abs(np.linalg.norm(state.base_quat) - 1) < 0.05:
+        return ["quaternion: base_quat is not a unit quaternion"]
+    out = []
+    if not 0 <= state.age_s <= limits.max_age_s:
         out.append(f"stale: state is {state.age_s:.3f} s old (max {limits.max_age_s} s)")
     if (tilt := tilt_deg(state.base_quat)) > limits.max_tilt_deg:
         out.append(f"tilt: {tilt:.1f} deg (max {limits.max_tilt_deg})")
@@ -242,42 +266,42 @@ def body_floor(scene: Scene, q_start: np.ndarray, q_goal: np.ndarray, limits: Li
 
 
 def validate(req: PlanRequest, scene: Scene) -> None:
-    """state_problems, table bounds, joint limits, start rule, goal clearance, body penetration. Raises Refused."""
+    """state_problems, table bounds, joint limits, start rule, goal clearance, body penetration. Raises Refused.
+    Every comparison is written so that NaN refuses."""
     lim, state, table = req.limits, req.state, req.table
-    if problems := state_problems(state, lim, req.takeover):
+    if problems := table_problems(table) + state_problems(state, lim, req.takeover):
         raise Refused("; ".join(problems))
-    # metres in the take-over frame: catches cm / mm entered by mistake
-    if not (TORSO_FRONT_X <= table.near_x <= 1.0 and 0.4 <= table.top_z <= 1.2 and abs(table.y) <= 1.0):
-        raise Refused(
-            f"table: near_x {table.near_x}, top_z {table.top_z}, y {table.y} are not metres in the take-over frame"
-        )
-    if min(table.width, table.depth, table.thickness) <= 0:
-        raise Refused("table: width, depth and thickness must be positive")
+    if scene.table != table:
+        raise ValueError("scene was built for a different table than the request")
     goal = np.asarray(req.goal, float)
     hands_kind = req.kind == "hands"
     lo, hi = scene.hand_range.T if hands_kind else scene.arm_range.T
     if goal.shape != (14,) or not np.isfinite(goal).all():
         raise Refused("finite: goal must be 14 finite values")
-    if ((goal < lo) | (goal > hi)).any():
-        raise Refused("joint limit: goal outside the joint range")
-    arms, hands = state.body_q[15:29], state.hands_cmd
-    for name, vals, rng in (("arms", arms, scene.arm_range), ("hands", hands, scene.hand_range)):
-        if ((vals < rng[:, 0] - LIMIT_TOL) | (vals > rng[:, 1] + LIMIT_TOL)).any():
-            raise Refused(f"joint limit: start {name} outside the joint range")
+    # measured start and goal may sit LIMIT_TOL past a limit (Task 3 clips the goal)
+    for name, vals, lo_, hi_ in (
+        ("goal", goal, lo, hi),
+        ("start arms", state.body_q[15:29], *scene.arm_range.T),
+        ("start hands", state.hands_cmd, *scene.hand_range.T),
+    ):
+        if not ((vals >= lo_ - LIMIT_TOL) & (vals <= hi_ + LIMIT_TOL)).all():
+            raise Refused(f"joint limit: {name} outside the joint range")
     q_start = scene.set_state(state, req.takeover)
-    if (start := scene.clearances(q_start)[0]) < lim.start_min:
+    start = scene.clearances(q_start)[0]
+    if not start >= lim.start_min:
         raise Refused(
             f"start clearance: {start * 100:.2f} cm to the table (min {lim.start_min * 100:.1f} cm)"
         )
     q_goal = q_start.copy()
     q_goal[scene.hand_qadr if hands_kind else scene.arm_qadr] = goal
     table_min = scene.clearances(q_goal)[0]
-    if table_min < lim.margin:
-        raise Refused(
-            f"goal clearance: {table_min * 100:.2f} cm to the table (margin {lim.margin * 100:.1f} cm)"
-        )
+    # a hand path may start closer than the margin: its fingers must not get closer than the start (minus 1 mm)
+    need = max(min(lim.margin, start) - 0.001, lim.start_min) if hands_kind else lim.margin
+    if not table_min >= need:
+        raise Refused(f"goal clearance: {table_min * 100:.2f} cm to the table (need {need * 100:.1f} cm)")
     for name, q in (("start", q_start), ("goal", q_goal)):
-        if (body := scene.clearances(q)[1]) < -BODY_PENETRATION:
+        body = scene.clearances(q)[1]
+        if not body >= -BODY_PENETRATION:
             raise Refused(
                 f"{name} body clearance: {body * 100:.2f} cm (deeper than {BODY_PENETRATION * 100:.0f} cm in)"
             )
