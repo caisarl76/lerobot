@@ -216,10 +216,10 @@ class SceneTests(unittest.TestCase):
         self.assertNotAlmostEqual(c0, c4, places=3)
 
     def test_hand_order_maps_like_streamer(self):
-        from stream_backends import OFFICIAL_HAND_ORDER
+        # measured hand q is already in command order (stream_backends.observation_state); slot i drives ACTION_NAMES[14 + i]
+        from sonic_targets import ACTION_NAMES
 
-        names = ("index_0", "index_1", "middle_0", "middle_1", "thumb_0", "thumb_1", "thumb_2")
-        for side in ("left", "right"):
+        for side, names in (("left", ACTION_NAMES[14:21]), ("right", ACTION_NAMES[21:28])):
             raw = np.arange(1, 8) * 0.1 + (0.5 if side == "right" else 0.0)
             msg = {
                 "body_q": self.DEFAULT,
@@ -230,11 +230,9 @@ class SceneTests(unittest.TestCase):
             state = RobotState.from_msg(msg, np.zeros(14), 0.0)
             state = replace(state, hands_cmd=state.hands_meas.copy())
             q = self.scene.set_state(state, nominal_takeover())
-            for name, want in zip(names, raw[OFFICIAL_HAND_ORDER], strict=True):
-                jid = self.mujoco.mj_name2id(
-                    self.scene.m, self.mujoco.mjtObj.mjOBJ_JOINT, f"{side}_hand_{name}_joint"
-                )
-                self.assertAlmostEqual(q[self.scene.m.jnt_qposadr[jid]], want, places=9, msg=f"{side} {name}")
+            for name, want in zip(names, raw, strict=True):
+                jid = self.mujoco.mj_name2id(self.scene.m, self.mujoco.mjtObj.mjOBJ_JOINT, name)
+                self.assertAlmostEqual(q[self.scene.m.jnt_qposadr[jid]], want, places=9, msg=name)
 
     def test_refuses_table_units(self):
         state = self.state(self.STANCE)
@@ -255,6 +253,29 @@ class SceneTests(unittest.TestCase):
         goal[3] = 5.0
         with self.assertRaisesRegex(Refused, "joint limit"):
             self.validate(self.state(self.STANCE), goal, TableBox.from_gap(0.3))
+
+    def test_stance_goal_allowed_but_goal_in_torso_refused(self):
+        table = TableBox.from_gap(0.15)
+        state = self.state(self.STANCE)  # stance sits at about -1 cm body clearance in the hull model
+        self.validate(state, self.STANCE, table)
+        goal = self.STANCE.copy()
+        goal[1] = -0.2  # left shoulder roll into the torso: about -3.7 cm
+        with self.assertRaisesRegex(Refused, "goal body clearance"):
+            self.validate(state, goal, table)
+        with self.assertRaisesRegex(Refused, "start body clearance"):
+            self.validate(self.state(goal), self.STANCE, table)
+
+    def test_body_floor(self):
+        table = TableBox.from_gap(0.15)
+        scene = self.amp.Scene(table)
+        q = scene.set_state(self.state(self.STANCE), nominal_takeover())
+        stance_body = scene.clearances(q)[1]
+        self.assertLess(stance_body, 0.0)
+        self.assertAlmostEqual(self.amp.body_floor(scene, q, q, Limits()), stance_body - 0.001)
+        q2 = scene.set_state(self.state(self.ready_arms, self.ready_hands), nominal_takeover())
+        want = min(0.01, stance_body, scene.clearances(q2)[1]) - 0.001
+        self.assertAlmostEqual(self.amp.body_floor(scene, q, q2, Limits()), want)
+        self.assertAlmostEqual(self.amp.body_floor(scene, q, q2, Limits(body_min=-0.5)), -0.501)
 
     def test_start_clearance_three_cases(self):
         start = self.state(self.ready_arms, self.ready_hands)

@@ -18,18 +18,10 @@ import numpy as np
 from sonic_targets import ACTION_NAMES, NOMINAL_BODY
 
 TORSO_FRONT_X = 0.08  # torso mesh max x, pelvis frame (same as sonic_table_startup.TORSO_FRONT_X)
-# Dex3 hand_q slot -> robot model order (index 0/1, middle 0/1, thumb 0/1/2); same as stream_backends.OFFICIAL_HAND_ORDER
-# (not imported: stream_backends pulls in the whole streamer stack).
-OFFICIAL_HAND_ORDER = np.array([3, 4, 5, 6, 0, 1, 2])
-MODEL_HAND_JOINTS = ("index_0", "index_1", "middle_0", "middle_1", "thumb_0", "thumb_1", "thumb_2")
-# model order -> command order, per side (the command order is ACTION_NAMES[14:]: left and right differ)
-_HAND_FROM_MODEL = {
-    side: np.array(
-        [MODEL_HAND_JOINTS.index(n.removeprefix(f"{side}_hand_").removesuffix("_joint")) for n in names]
-    )
-    for side, names in (("left", ACTION_NAMES[14:21]), ("right", ACTION_NAMES[21:28]))
-}
+# Measured left_hand_q / right_hand_q are already in command order: stream_backends.observation_state concatenates
+# left_hand_q and right_hand_q[RIGHT_ORDER] (RIGHT_ORDER is the identity; not imported, it pulls in the streamer stack).
 NOMINAL_LEGS_WAIST = NOMINAL_BODY[:15]
+BODY_PENETRATION = 0.02  # a start or goal deeper than this into the body is refused
 LIMIT_TOL = 0.02  # a measured joint may sit this far past its limit (encoder noise at the stop)
 
 
@@ -52,7 +44,7 @@ class TableBox:
 @dataclass
 class Takeover:
     legs: np.ndarray  # 12 leg joints at the POSE switch
-    yaw: float  # base yaw at the POSE switch, degrees
+    yaw: float  # base yaw at the POSE switch, in degrees (same unit as yaw_deg)
 
     @classmethod
     def from_msg(cls, msg: dict) -> Takeover:
@@ -93,13 +85,8 @@ class RobotState:
 
     @classmethod
     def from_msg(cls, msg: dict, hands_cmd, age_s: float) -> RobotState:
-        """From a g1_debug-like dict; raw Dex3 hand_q is converted to the command order."""
-        meas = np.concatenate(
-            [
-                np.asarray(msg[f"{side}_hand_q"], float)[OFFICIAL_HAND_ORDER][_HAND_FROM_MODEL[side]]
-                for side in ("left", "right")
-            ]
-        )
+        """From a g1_debug-like dict (hand q already in command order)."""
+        meas = np.concatenate([np.asarray(msg["left_hand_q"], float), np.asarray(msg["right_hand_q"], float)])
         return cls(
             np.asarray(msg["body_q"], float), meas, np.asarray(hands_cmd, float), msg["base_quat"], age_s
         )
@@ -248,8 +235,14 @@ class Scene:
         )
 
 
+def body_floor(scene: Scene, q_start: np.ndarray, q_goal: np.ndarray, limits: Limits) -> float:
+    """Lowest body clearance a path may reach: limits.body_min, relaxed to the start or goal value if that is lower
+    (the stance sits at about -1 cm in the hull model), minus 1 mm."""
+    return min(limits.body_min, scene.clearances(q_start)[1], scene.clearances(q_goal)[1]) - 0.001
+
+
 def validate(req: PlanRequest, scene: Scene) -> None:
-    """state_problems, table bounds, joint limits, start rule, goal clearance. Raises Refused."""
+    """state_problems, table bounds, joint limits, start rule, goal clearance, body penetration. Raises Refused."""
     lim, state, table = req.limits, req.state, req.table
     if problems := state_problems(state, lim, req.takeover):
         raise Refused("; ".join(problems))
@@ -271,18 +264,20 @@ def validate(req: PlanRequest, scene: Scene) -> None:
     for name, vals, rng in (("arms", arms, scene.arm_range), ("hands", hands, scene.hand_range)):
         if ((vals < rng[:, 0] - LIMIT_TOL) | (vals > rng[:, 1] + LIMIT_TOL)).any():
             raise Refused(f"joint limit: start {name} outside the joint range")
-    q = scene.set_state(state, req.takeover)
-    if (start := scene.clearances(q)[0]) < lim.start_min:
+    q_start = scene.set_state(state, req.takeover)
+    if (start := scene.clearances(q_start)[0]) < lim.start_min:
         raise Refused(
             f"start clearance: {start * 100:.2f} cm to the table (min {lim.start_min * 100:.1f} cm)"
         )
-    q[scene.hand_qadr if hands_kind else scene.arm_qadr] = goal
-    table_min, body_min, _ = scene.clearances(q)
+    q_goal = q_start.copy()
+    q_goal[scene.hand_qadr if hands_kind else scene.arm_qadr] = goal
+    table_min = scene.clearances(q_goal)[0]
     if table_min < lim.margin:
         raise Refused(
             f"goal clearance: {table_min * 100:.2f} cm to the table (margin {lim.margin * 100:.1f} cm)"
         )
-    if body_min < lim.body_min:
-        raise Refused(
-            f"goal clearance: {body_min * 100:.2f} cm to the body (min {lim.body_min * 100:.1f} cm)"
-        )
+    for name, q in (("start", q_start), ("goal", q_goal)):
+        if (body := scene.clearances(q)[1]) < -BODY_PENETRATION:
+            raise Refused(
+                f"{name} body clearance: {body * 100:.2f} cm (deeper than {BODY_PENETRATION * 100:.0f} cm in)"
+            )
