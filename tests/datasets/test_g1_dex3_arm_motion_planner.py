@@ -1,0 +1,268 @@
+import math
+import os
+import subprocess
+import sys
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+EXAMPLES = Path(__file__).parents[2] / "examples" / "g1_dex3_training"
+sys.path.insert(0, str(EXAMPLES))
+from arm_motion_planner import (  # noqa: E402
+    Limits,
+    PlanRequest,
+    Refused,
+    RobotState,
+    TableBox,
+    Takeover,
+    state_problems,
+    tilt_deg,
+    yaw_deg,
+)
+
+HAS_SCENE = Path(
+    f"{os.environ.get('GEAR_ROOT', '/nonexistent')}/gear_sonic/data/robot_model/model_data/g1/scene_43dof.xml"
+).exists()
+
+
+def quat_pitch(deg):
+    a = math.radians(deg) / 2
+    return np.array([math.cos(a), 0.0, math.sin(a), 0.0])
+
+
+def quat_yaw(deg):
+    a = math.radians(deg) / 2
+    return np.array([math.cos(a), 0.0, 0.0, math.sin(a)])
+
+
+def make_state(body_q=None, hands_cmd=None, hands_meas=None, quat=None, age_s=0.05):
+    from sonic_targets import NOMINAL_BODY
+
+    hands_cmd = np.zeros(14) if hands_cmd is None else np.asarray(hands_cmd, float)
+    return RobotState(
+        body_q=NOMINAL_BODY.copy() if body_q is None else np.asarray(body_q, float),
+        hands_meas=hands_cmd.copy() if hands_meas is None else np.asarray(hands_meas, float),
+        hands_cmd=hands_cmd,
+        base_quat=np.array([1.0, 0, 0, 0]) if quat is None else quat,
+        age_s=age_s,
+    )
+
+
+def nominal_takeover(yaw=0.0):
+    from sonic_targets import NOMINAL_BODY
+
+    return Takeover(legs=NOMINAL_BODY[:12].copy(), yaw=yaw)
+
+
+class StateProblemTests(unittest.TestCase):
+    def problems(self, state, takeover=None):
+        return state_problems(state, Limits(), takeover or nominal_takeover())
+
+    def test_nominal_state_is_clean(self):
+        self.assertEqual(self.problems(make_state()), [])
+
+    def test_refuses_stale_state(self):
+        self.assertIn("stale", " ".join(self.problems(make_state(age_s=0.3))))
+
+    def test_refuses_tilt(self):
+        self.assertAlmostEqual(tilt_deg(quat_pitch(4)), 4.0, places=6)
+        self.assertIn("tilt", " ".join(self.problems(make_state(quat=quat_pitch(4)))))
+
+    def test_refuses_waist_and_leg_out_of_range(self):
+        from sonic_targets import NOMINAL_BODY
+
+        body = NOMINAL_BODY.copy()
+        body[12] += 0.2
+        self.assertIn("waist", " ".join(self.problems(make_state(body))))
+        body = NOMINAL_BODY.copy()
+        body[3] += 0.2
+        self.assertIn("leg", " ".join(self.problems(make_state(body))))
+
+    def test_refuses_moved_since_takeover(self):
+        from sonic_targets import NOMINAL_BODY
+
+        body = NOMINAL_BODY.copy()
+        body[3] += 0.12  # inside the 0.15 nominal tolerance, outside the 0.1 take-over one
+        text = " ".join(self.problems(make_state(body)))
+        self.assertIn("moved since take-over", text)
+        self.assertNotIn("leg", text.replace("take-over", ""))
+        self.assertEqual(yaw_deg(quat_yaw(6)), pytest.approx(6.0))
+        self.assertIn("moved since take-over", " ".join(self.problems(make_state(quat=quat_yaw(6)))))
+        self.assertEqual(self.problems(make_state(quat=quat_yaw(4))), [])
+
+    def test_refuses_hands_not_settled(self):
+        cmd = np.zeros(14)
+        meas = cmd.copy()
+        meas[9] += 0.2
+        self.assertIn(
+            "hands not settled", " ".join(self.problems(make_state(hands_cmd=cmd, hands_meas=meas)))
+        )
+
+    def test_refuses_nonfinite(self):
+        from sonic_targets import NOMINAL_BODY
+
+        body = NOMINAL_BODY.copy()
+        body[20] = np.nan
+        self.assertEqual(self.problems(make_state(body)), ["finite"])
+
+    def test_from_msg(self):
+        msg = {
+            "body_q": list(range(29)),
+            "left_hand_q": np.arange(7),
+            "right_hand_q": np.arange(7),
+            "base_quat": list(quat_yaw(10)),
+        }
+        state = RobotState.from_msg(msg, np.zeros(14), 0.1)
+        self.assertEqual(state.body_q.shape, (29,))
+        self.assertEqual(state.hands_meas.shape, (14,))
+        self.assertEqual(state.age_s, 0.1)
+        self.assertAlmostEqual(Takeover.from_msg(msg).yaw, 10.0)
+        np.testing.assert_array_equal(Takeover.from_msg(msg).legs, np.arange(12))
+
+    def test_table_from_gap(self):
+        self.assertAlmostEqual(TableBox.from_gap(0.05).near_x, 0.13)
+        self.assertEqual(TableBox.from_gap(0.05).top_z, 0.80)
+
+    def test_numpy_only_import(self):
+        code = (
+            "import sys; sys.modules['mujoco'] = None; sys.modules['mink'] = None\n"
+            f"sys.path.insert(0, {str(EXAMPLES)!r})\n"
+            "import numpy as np, arm_motion_planner as p\n"
+            "from sonic_targets import NOMINAL_BODY\n"
+            "s = p.RobotState(NOMINAL_BODY.copy(), np.zeros(14), np.zeros(14), np.array([1., 0, 0, 0]), 0.0)\n"
+            "print(p.state_problems(s, p.Limits(), p.Takeover(NOMINAL_BODY[:12].copy(), 0.0)))\n"
+        )
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip(), "[]")
+
+
+@unittest.skipUnless(HAS_SCENE, "GEAR_ROOT has no scene_43dof.xml")
+class SceneTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        pytest.importorskip("mink")
+        import arm_motion_planner as amp
+        import mujoco
+        from sonic_roundtrip_audit import DEFAULT
+        from sonic_table_startup import STANCE_ARMS
+
+        cls.mujoco, cls.amp, cls.DEFAULT, cls.STANCE = mujoco, amp, DEFAULT, STANCE_ARMS
+        ready = np.load(EXAMPLES / "ready_pose_261020_ep76.npz")["state"]
+        cls.ready_arms, cls.ready_hands = ready[:14].astype(float), ready[14:].astype(float)
+        cls.scene = amp.Scene(TableBox.from_gap(0.05))
+
+    def state(self, arms, hands=None, quat=None):
+        body = self.DEFAULT.copy()
+        body[15:29] = arms
+        return make_state(body, hands_cmd=hands, quat=quat)
+
+    def table_at_clearance(self, state, clearance):
+        """A table (from a gap of 0.05 m) whose top is moved until the state's table clearance is `clearance`."""
+        top_z = 0.80
+        for _ in range(30):  # clearance falls monotonically as the top rises under the hands: bisect
+            table = TableBox(near_x=0.13, top_z=top_z)
+            scene = self.amp.Scene(table)
+            got = scene.clearances(scene.set_state(state, nominal_takeover()))[0]
+            if abs(got - clearance) < 2e-4:
+                return table
+            top_z += (got - clearance) * 0.8
+        self.fail(f"no table height gives clearance {clearance}")
+
+    def request(self, state, goal, table, kind="descent"):
+        return PlanRequest(1, kind, state, np.asarray(goal, float), table, nominal_takeover(), Limits())
+
+    def validate(self, state, goal, table, kind="descent"):
+        self.amp.validate(self.request(state, goal, table, kind), self.amp.Scene(table))
+
+    def test_nominal_state_frame(self):
+        q = self.scene.set_state(make_state(), nominal_takeover())
+        np.testing.assert_allclose(q[3:7], [1, 0, 0, 0], atol=1e-12)
+        np.testing.assert_allclose(q[:2], 0)
+        self.scene.robot.d.qpos[:] = q
+        self.mujoco.mj_kinematics(self.scene.m, self.scene.robot.d)
+        self.assertLess(abs(self.scene.robot.sole_min_z()), 1e-3)
+
+    def test_yaw_since_takeover_turns_robot_not_table(self):
+        state0 = self.state(self.ready_arms, self.ready_hands)
+        state4 = replace(state0, base_quat=quat_yaw(4))
+        self.assertEqual(state_problems(state4, Limits(), nominal_takeover()), [])
+        q0 = self.scene.set_state(state0, nominal_takeover())
+        q4 = self.scene.set_state(state4, nominal_takeover())
+        np.testing.assert_allclose(q4[3:7], quat_yaw(4), atol=1e-9)
+
+        def palm_and_table(q):
+            d = self.mujoco.MjData(self.scene.m)
+            d.qpos[:] = q
+            self.mujoco.mj_kinematics(self.scene.m, d)
+            tid = self.mujoco.mj_name2id(self.scene.m, self.mujoco.mjtObj.mjOBJ_GEOM, "table_top")
+            return self.scene.robot.palms(d), d.geom_xpos[tid].copy(), d.geom_xmat[tid].copy()
+
+        p0, t0, m0 = palm_and_table(q0)
+        p4, t4, m4 = palm_and_table(q4)
+        a = math.radians(4)
+        rot = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
+        np.testing.assert_allclose(p4[:, :2], p0[:, :2] @ rot.T, atol=1e-6)
+        np.testing.assert_allclose(p4[:, 2], p0[:, 2], atol=1e-6)
+        np.testing.assert_array_equal(t0, t4)
+        np.testing.assert_array_equal(m0, m4)
+        table = self.table_at_clearance(state0, 0.03)
+        scene = self.amp.Scene(table)
+        c0 = scene.clearances(scene.set_state(state0, nominal_takeover()))[0]
+        c4 = scene.clearances(scene.set_state(state4, nominal_takeover()))[0]
+        self.assertNotAlmostEqual(c0, c4, places=3)
+
+    def test_hand_order_maps_like_streamer(self):
+        from stream_backends import OFFICIAL_HAND_ORDER
+
+        names = ("index_0", "index_1", "middle_0", "middle_1", "thumb_0", "thumb_1", "thumb_2")
+        for side in ("left", "right"):
+            raw = np.arange(1, 8) * 0.1 + (0.5 if side == "right" else 0.0)
+            msg = {
+                "body_q": self.DEFAULT,
+                "left_hand_q": raw if side == "left" else np.zeros(7),
+                "right_hand_q": raw if side == "right" else np.zeros(7),
+                "base_quat": [1, 0, 0, 0],
+            }
+            state = RobotState.from_msg(msg, np.zeros(14), 0.0)
+            state = replace(state, hands_cmd=state.hands_meas.copy())
+            q = self.scene.set_state(state, nominal_takeover())
+            for name, want in zip(names, raw[OFFICIAL_HAND_ORDER], strict=True):
+                jid = self.mujoco.mj_name2id(
+                    self.scene.m, self.mujoco.mjtObj.mjOBJ_JOINT, f"{side}_hand_{name}_joint"
+                )
+                self.assertAlmostEqual(q[self.scene.m.jnt_qposadr[jid]], want, places=9, msg=f"{side} {name}")
+
+    def test_refuses_table_units(self):
+        state = self.state(self.STANCE)
+        with self.assertRaisesRegex(Refused, "table"):
+            self.validate(state, self.STANCE, TableBox(near_x=18, top_z=80))
+
+    def test_refuses_goal_inside_margin(self):
+        state = self.state(self.STANCE)
+        goal_state = self.state(
+            self.ready_arms, self.ready_hands
+        )  # hands raised in front, like NVIDIA's standing pose
+        table = self.table_at_clearance(goal_state, 0.01)
+        with self.assertRaisesRegex(Refused, "goal clearance"):
+            self.validate(state, self.ready_arms, table)
+
+    def test_refuses_goal_outside_joint_limits(self):
+        goal = self.STANCE.copy()
+        goal[3] = 5.0
+        with self.assertRaisesRegex(Refused, "joint limit"):
+            self.validate(self.state(self.STANCE), goal, TableBox.from_gap(0.3))
+
+    def test_start_clearance_three_cases(self):
+        start = self.state(self.ready_arms, self.ready_hands)
+        with self.assertRaisesRegex(Refused, "start clearance"):
+            self.validate(start, self.STANCE, self.table_at_clearance(start, 0.003))
+        for c in (0.015, 0.04):
+            self.validate(start, self.DEFAULT[15:29], self.table_at_clearance(start, c))
+
+
+if __name__ == "__main__":
+    unittest.main()
