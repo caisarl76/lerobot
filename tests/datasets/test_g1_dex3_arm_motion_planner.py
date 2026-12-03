@@ -23,6 +23,13 @@ from arm_motion_planner import (  # noqa: E402
     yaw_deg,
 )
 
+# sonic_table_startup.initial_pose arms (median first action of the 3152 Unitree joint28 episodes), recorded 2026-12-03
+# by running initial_pose() on a copy of the H100 host's datasets/joint28/data.
+UNITREE_INIT_ARMS = np.array(
+    [-0.144539, 0.119247, 0.131669, 0.151163, -0.090913, -0.168943, -0.088861]
+    + [-0.198478, -0.106022, -0.07918, 0.203915, 0.063689, -0.102715, 0.088909]
+)
+
 HAS_SCENE = Path(
     f"{os.environ.get('GEAR_ROOT', '/nonexistent')}/gear_sonic/data/robot_model/model_data/g1/scene_43dof.xml"
 ).exists()
@@ -116,6 +123,10 @@ class StateProblemTests(unittest.TestCase):
         self.assertIn("stale", " ".join(self.problems(make_state(age_s=-5))))
         short = Takeover(legs=np.zeros(11), yaw=0.0)
         self.assertIn("shape", " ".join(self.problems(make_state(), short)))
+
+    def test_refuses_nonfinite_limits(self):
+        self.assertEqual(state_problems(make_state(), Limits(margin=np.nan), nominal_takeover()), ["finite"])
+        self.assertEqual(state_problems(make_state(), Limits(wall_s=np.inf), nominal_takeover()), ["finite"])
 
     def test_from_msg(self):
         msg = {
@@ -323,6 +334,11 @@ class SceneTests(unittest.TestCase):
         with self.assertRaisesRegex(Refused, "start body clearance"):
             self.validate(self.state(goal), self.STANCE, table)
 
+    def test_refuses_unknown_kind(self):
+        table = TableBox.from_gap(0.15)
+        with self.assertRaisesRegex(Refused, "kind"):
+            self.validate(self.state(self.STANCE), self.STANCE, table, kind="dance")
+
     def test_body_floor(self):
         table = TableBox.from_gap(0.15)
         scene = self.amp.Scene(table)
@@ -341,6 +357,78 @@ class SceneTests(unittest.TestCase):
             self.validate(start, self.STANCE, self.table_at_clearance(start, 0.003))
         for c in (0.015, 0.04):
             self.validate(start, self.DEFAULT[15:29], self.table_at_clearance(start, c))
+
+
+@unittest.skipUnless(HAS_SCENE, "GEAR_ROOT has no scene_43dof.xml")
+class PathTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        pytest.importorskip("mink")
+        import arm_motion_planner as amp
+        from sonic_roundtrip_audit import DEFAULT
+        from sonic_table_startup import STANCE_ARMS
+
+        cls.amp = amp
+        body = DEFAULT.copy()
+        body[15:29] = STANCE_ARMS
+        cls.stance = make_state(body)
+        cls.scenes = {gap: amp.Scene(TableBox.from_gap(gap)) for gap in (0.05, 0.10)}
+        cls.q0 = {gap: s.set_state(cls.stance, nominal_takeover()) for gap, s in cls.scenes.items()}
+        cls.goal_q = {}
+        for gap, q in cls.q0.items():
+            cls.goal_q[gap] = q.copy()
+            cls.goal_q[gap][cls.scenes[gap].arm_qadr] = UNITREE_INIT_ARMS
+        cls.path = amp.solve_path(cls.scenes[0.10], cls.q0[0.10], UNITREE_INIT_ARMS, Limits())
+
+    def assert_clear(self, gap, path, limits=Limits()):
+        scene = self.scenes[gap]
+        floor = self.amp.body_floor(scene, self.q0[gap], self.goal_q[gap], limits)
+        table_min = min(
+            limits.margin, scene.clearances(self.q0[gap])[0]
+        )  # a start inside the margin may not close in
+        for k, q in enumerate(path):
+            table, body, arms = scene.clearances(q)
+            self.assertGreaterEqual(table, table_min - 1e-3, f"table, sample {k}")
+            # R5: the stance sits at about -1 cm body clearance in the hull model, so the floor is body_floor, not 1 cm
+            self.assertGreaterEqual(body, floor - 1e-3, f"body, sample {k}")
+            self.assertGreaterEqual(arms, limits.body_min - 1e-3, f"arm to arm, sample {k}")
+
+    def test_stance_to_raised_goal_clears_table(self):
+        path = self.path
+        self.assertGreater(len(path), 1)
+        self.assertEqual(path.shape[1], self.scenes[0.10].m.nq)
+        np.testing.assert_array_equal(path[0], self.q0[0.10])
+        self.assert_clear(0.10, path)
+        arm_qadr = self.scenes[0.10].arm_qadr
+        self.assertLess(np.abs(path[-1, arm_qadr] - UNITREE_INIT_ARMS).max(), 0.02)
+
+    def test_non_arm_dofs_exactly_frozen(self):
+        keep = np.ones(self.scenes[0.10].m.nq, bool)
+        keep[self.scenes[0.10].arm_qadr] = False
+        np.testing.assert_allclose(
+            self.path[:, keep],
+            np.broadcast_to(self.q0[0.10][keep], self.path[:, keep].shape),
+            rtol=0,
+            atol=1e-9,
+        )
+
+    def test_steps_respect_speed_cap(self):
+        arm = self.path[:, self.scenes[0.10].arm_qadr]
+        self.assertLessEqual(np.abs(np.diff(arm, axis=0)).max(), Limits().v_max / 200 + 1e-6)  # QP tolerance
+
+    def test_stall_without_vias_refuses(self):
+        try:
+            path = self.amp.solve_path(
+                self.scenes[0.05], self.q0[0.05], UNITREE_INIT_ARMS, Limits(), vias=False
+            )
+        except Refused as e:
+            self.assertEqual(e.reason, "stalled")
+        else:
+            self.assert_clear(0.05, path)
+
+    def test_timeout(self):
+        with self.assertRaisesRegex(Refused, "timeout"):
+            self.amp.solve_path(self.scenes[0.10], self.q0[0.10], UNITREE_INIT_ARMS, Limits(wall_s=1e-4))
 
 
 if __name__ == "__main__":

@@ -10,7 +10,10 @@ legs 0:12, waist 12:15, arms 15:29. Hands: 14 values in sonic_targets.ACTION_NAM
 
 from __future__ import annotations
 
+import copy
+import dataclasses
 import math
+import time
 from dataclasses import dataclass
 from typing import Literal
 
@@ -20,6 +23,7 @@ from sonic_targets import ACTION_NAMES, NOMINAL_BODY
 TORSO_FRONT_X = 0.08  # torso mesh max x, pelvis frame (same as sonic_table_startup.TORSO_FRONT_X)
 BODY_PENETRATION = 0.02  # a start or goal deeper than this into the body is refused
 LIMIT_TOL = 0.02  # a measured joint may sit this far past its limit (encoder noise at the stop)
+KINDS = ("startup", "return", "descent", "hands")
 
 
 @dataclass
@@ -147,7 +151,11 @@ def state_problems(state: RobotState, limits: Limits, takeover: Takeover) -> lis
     )
     if any(np.shape(a) != shape for a, shape in shapes):
         return ["shape: expected body_q 29, hands 14 and 14, base_quat 4, take-over legs 12"]
-    if not (all(np.isfinite(a).all() for a, _ in shapes) and np.isfinite(state.age_s + takeover.yaw)):
+    if not (
+        all(np.isfinite(a).all() for a, _ in shapes)
+        and np.isfinite(state.age_s + takeover.yaw)
+        and np.isfinite(dataclasses.astuple(limits)).all()
+    ):
         return ["finite"]
     if not abs(np.linalg.norm(state.base_quat) - 1) < 0.05:
         return ["quaternion: base_quat is not a unit quaternion"]
@@ -269,6 +277,8 @@ def validate(req: PlanRequest, scene: Scene) -> None:
     """state_problems, table bounds, joint limits, start rule, goal clearance, body penetration. Raises Refused.
     Every comparison is written so that NaN refuses."""
     lim, state, table = req.limits, req.state, req.table
+    if req.kind not in KINDS:
+        raise Refused(f"kind: {req.kind!r} is not one of {KINDS}")
     if problems := table_problems(table) + state_problems(state, lim, req.takeover):
         raise Refused("; ".join(problems))
     if scene.table != table:
@@ -305,3 +315,121 @@ def validate(req: PlanRequest, scene: Scene) -> None:
             raise Refused(
                 f"{name} body clearance: {body * 100:.2f} cm (deeper than {BODY_PENETRATION * 100:.0f} cm in)"
             )
+
+
+IK_DT = 1 / 200  # s per IK step: each step moves an arm joint at most v_max * IK_DT
+GOAL_TOL = 0.01  # rad, every arm joint: goal reached
+VIA_TOL = 0.02  # m, palm to a via-point: reached
+VIA_POSTURE_COST = 0.02  # posture weight while a palm via-point leads (palm error in m, posture in rad)
+# stalled: the error (rad, or m for a via-point) has not beaten its best by STALL_PROGRESS in STALL_STEPS steps
+STALL_STEPS, STALL_PROGRESS = 100, 0.002
+
+
+def _via_sets(table: TableBox, margin: float):
+    """Palm via-point sequences, tried in order after a stall: hands spread at the sides behind the near edge, then
+    over the top, at two heights above the top plus the margin. Each sequence then goes to the goal posture."""
+    for dz in (0.05, 0.15):
+        z = table.top_z + margin + dz
+        yield [(table.near_x - 0.10, z), (table.near_x + 0.05, z)]
+
+
+def solve_path(
+    scene: Scene, q0: np.ndarray, goal_arms: np.ndarray, limits: Limits, vias: bool = True
+) -> np.ndarray:
+    """Geometric arm path from the full qpos q0 to goal_arms (14, clipped into the joint range), with mink differential
+    IK: only the 14 arm dofs move, at most v_max * IK_DT per step; collision limits keep arm/hand geoms >= margin from the
+    table (a pair already closer may not get closer, to first order), >= body_floor from the body and >= body_min
+    between the arms. A candidate only: Task 3 re-times and verifies it densely. Returns (K, nq) samples, the first q0.
+    Raises Refused("solver" | "stalled" | "timeout")."""
+    import mink
+
+    deadline = time.monotonic() + limits.wall_s
+    q0 = np.asarray(q0, float)
+    # R9: the goal may sit up to LIMIT_TOL outside the range (validate allows it); clip it in
+    goal = np.clip(np.asarray(goal_arms, float), *scene.arm_range.T)
+    q_goal = q0.copy()
+    q_goal[scene.arm_qadr] = goal
+    arm_dof = scene.robot.vadr[15:29]
+    arm_jnt = scene.m.dof_jntid[arm_dof]
+
+    # mink model: non-arm joints unlimited (frozen anyway), arm ranges widened to contain a start up to LIMIT_TOL outside
+    m = copy.deepcopy(scene.m)
+    m.jnt_limited[:] = 0
+    m.jnt_limited[arm_jnt] = 1
+    m.jnt_range[arm_jnt, 0] = np.minimum(m.jnt_range[arm_jnt, 0], q0[scene.arm_qadr])
+    m.jnt_range[arm_jnt, 1] = np.maximum(m.jnt_range[arm_jnt, 1], q0[scene.arm_qadr])
+
+    left, right = scene.arm_geoms["left"], scene.arm_geoms["right"]
+
+    def avoid(pairs, d_min):
+        return mink.CollisionAvoidanceLimit(
+            m, pairs, minimum_distance_from_collisions=d_min, collision_detection_distance=d_min + 0.05
+        )
+
+    mink_limits = [
+        mink.ConfigurationLimit(m),
+        mink.VelocityLimit(m, {m.joint(j).name: limits.v_max for j in arm_jnt}),
+        avoid([(left + right, [scene.table_geom])], limits.margin),
+        # R5: the stance sits at about -1 cm body clearance in the hull model, so the floor follows start and goal
+        avoid([(left, scene.body_geoms), (right, scene.body_geoms)], body_floor(scene, q0, q_goal, limits)),
+        avoid([(left, right)], limits.body_min),
+    ]
+    freeze = [mink.DofFreezingTask(m, sorted(set(range(m.nv)) - set(arm_dof.tolist())))]
+    posture = mink.PostureTask(m, cost=1.0)
+    posture.set_target(q_goal)
+    # keeps the redundant arm dofs near the goal while a palm via-point leads
+    lean = mink.PostureTask(m, cost=VIA_POSTURE_COST)
+    lean.set_target(q_goal)
+    palm_bodies = scene.robot.palm  # Robot.palms: mean of the index_0 and middle_0 finger base links per hand
+    palm_tasks = {
+        s: [
+            mink.FrameTask(m.body(b).name, "body", position_cost=1.0, orientation_cost=0.0)
+            for b in palm_bodies[s]
+        ]
+        for s in ("left", "right")
+    }
+
+    def run(cfg, path, tasks, error):
+        """Step until error() < 0 (reached, True) or stalled (False)."""
+        best, since = np.inf, 0
+        while (err := error(cfg)) >= 0:
+            if err < best - STALL_PROGRESS:
+                best, since = err, 0
+            elif (since := since + 1) >= STALL_STEPS:
+                return False
+            if time.monotonic() > deadline:
+                raise Refused("timeout")
+            try:
+                v = mink.solve_ik(cfg, tasks, IK_DT, "daqp", limits=mink_limits, constraints=freeze)
+            except mink.NoSolutionFound as e:
+                raise Refused("solver") from e
+            q = cfg.q.copy()
+            q[scene.arm_qadr] += v[arm_dof] * IK_DT  # hinge joints; every other entry stays exactly q0
+            cfg.update(q)
+            path.append(q)
+        return True
+
+    def to_goal(cfg):
+        return np.abs(cfg.q[scene.arm_qadr] - goal).max() - GOAL_TOL
+
+    def attempt(via_seq):
+        cfg = mink.Configuration(m, q0.copy())
+        path = [q0.copy()]
+        for x, z in via_seq:
+            targets = {s: np.array([x, y, z]) for s, y in (("left", 0.35), ("right", -0.35))}
+            for s, tasks in palm_tasks.items():
+                for t in tasks:
+                    t.set_target(mink.SE3.from_translation(targets[s]))
+
+            def to_via(cfg, targets=targets):
+                gaps = [cfg.data.xpos[palm_bodies[s]].mean(0) - targets[s] for s in ("left", "right")]
+                return np.linalg.norm(gaps, axis=1).max() - VIA_TOL
+
+            # a via-point only guides: reached or stalled, the sequence goes on; only the goal must be reached
+            run(cfg, path, [*palm_tasks["left"], *palm_tasks["right"], lean], to_via)
+        return np.array(path) if run(cfg, path, [posture], to_goal) else None
+
+    for via_seq in [[]] + (list(_via_sets(scene.table, limits.margin)) if vias else []):
+        if (path := attempt(via_seq)) is not None:
+            return path
+    raise Refused("stalled")
