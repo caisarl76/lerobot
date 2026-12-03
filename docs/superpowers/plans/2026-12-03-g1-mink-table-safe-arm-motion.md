@@ -20,9 +20,9 @@
 
 - No installs on the H100 hosts or on PC2. Containers on the H100 hosts take extra packages through `pip install --target` into a **mounted host folder**. On the workstation, use `uv run --no-project --with ...`. PC2 stays as it is.
 - Workstation test command, called `$UVT` below:
-  `GEAR_ROOT=$HOME/work/GR00T-WholeBodyControl uv run --no-project --python 3.12 --with mink==1.4.0 --with mujoco==4.1.0 --with daqp==0.11.2 --with onnxruntime --with pyarrow --with pyyaml --with pyzmq --with msgpack --with pytest python -m pytest -q`
+  `GEAR_ROOT=$HOME/work/GR00T-WholeBodyControl env -u PYTHONPATH uv run --no-project --python 3.12 --with mink==1.4.0 --with mujoco==4.1.0 --with daqp==0.11.2 --with onnxruntime --with pyarrow --with pyyaml --with pyzmq --with msgpack --with pytest python -m pytest -q --noconftest` (ROS PYTHONPATH breaks pytest; the root conftest imports lerobot)
 - Tests live in `tests/datasets/test_g1_dex3_<module>.py`, in the existing style: `sys.path.insert` of `examples/g1_dex3_training`, unittest classes. Planner tests start with `pytest.importorskip("mink")` and skip if `$GEAR_ROOT` has no `scene_43dof.xml`. Client and backend tests need no mink.
-- Motor order: `body_q` has 29 values; legs = `body_q[0:12]`, waist = `body_q[12:15]`, arms = `body_q[15:29]` (left 7, then right 7). Hands: 14 Dex3 values, left 7 then right 7, in the streamer's command order. Measured `left_hand_q`/`right_hand_q` map to it with `stream_backends.OFFICIAL_HAND_ORDER`.
+- Motor order: `body_q` has 29 values; legs = `body_q[0:12]`, waist = `body_q[12:15]`, arms = `body_q[15:29]` (left 7, then right 7). Hands: 14 Dex3 values, left 7 then right 7, in the streamer's command order. Measured `left_hand_q`/`right_hand_q` are already in command order (as `stream_backends.observation_state` uses them: right hand through `RIGHT_ORDER`); command slot i drives model joint `sonic_targets.ACTION_NAMES[14+i]`.
 - Take-over frame: fixed at the POSE switch. Origin on the floor under the pelvis, x forward along the pelvis yaw at that moment, z up. Table = box: `near_x`, `top_z`, `y`, `width`, `depth`, `thickness` (metres). `TableBox.from_gap(gap, top_z=0.80)` gives `near_x = 0.08 + gap` (`sonic_table_startup.TORSO_FRONT_X`).
 - Motion kinds: `startup`, `return`, `descent` = arm path, hands fixed at the held hand command. `hands` = hand path, arms held, token not re-encoded. Never both at once.
 - Defaults from the spec:
@@ -31,7 +31,7 @@
   |---|---|
   | margin | 0.03 m |
   | start clearance | < 0.005 m refuse; 0.005–0.03 m allowed, non-decreasing until 0.03 m |
-  | minimum body clearance | 0.01 m |
+  | minimum body clearance | min(0.01 m, start, goal) − 0.001 m; start or goal under −0.02 m refused |
   | speed / acceleration caps | 1.0 rad/s / 4.0 rad/s² |
   | maximum state age | 0.2 s (streamer's monotonic clock) |
   | maximum tilt | 3° |
