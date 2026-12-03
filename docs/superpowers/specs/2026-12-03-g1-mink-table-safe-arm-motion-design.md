@@ -1,0 +1,320 @@
+# G1 table-safe arm motion with mink (design, 2026-12-03, rev 3)
+
+Rev 2 applies the 12-03 review: full robot state in the plan request, no completeness claim for local IK,
+an execution contract while waiting for a plan, token boundaries checked as part of the whole session, the
+hand-open order the user chose, and 2 rad/s limited to an offline candidate.
+
+Rev 3 applies the second 12-03 review:
+- hands and arms never move together, and every hand motion is a verified path too;
+- on arrival, the state is re-checked for age (local clock), validity and change, including the body;
+- the table frame is fixed at take-over;
+- a sender-ownership rule, and a plan-mode cleanup that never falls back to an unverified blend;
+- the offline check drives the real streamer backend, with numeric pass criteria;
+- three start-clearance cases.
+
+## Intent
+
+At a table, the robot must move its arms between the planner stance (arms down) and the policy's initial pose
+slowly and without touching the table: at the session start, between trials, and at the session end. Today
+LeRobot has two partial answers, each tied to one situation:
+
+- `sonic_table_startup.py plan`: a hand-written layered grid search over arm waypoints. It has one fixed start
+  (the measured planner stance) and one fixed goal (median first frame of the Unitree joint28 episodes). It is
+  precomputed offline into a `.npz` (`--startup-tokens`).
+- `make_ready_pose.py` + `--ready-pose`: a recorded raise path, a re-encoded reverse, and a 1 s blend from
+  wherever a trial ended back to the ready pose. None of these is collision-checked.
+
+The goal is one planner, built on **mink** (differential IK on MuJoCo, Apache 2.0, collision avoidance
+between geom pairs). Within a stated range of robot states and table poses, it finds a path, verifies it, and
+plays it. If it cannot find a verified path, it refuses clearly and the robot keeps holding. It does not
+promise a path from every pose. This session ports LeRobot. GR00T-WholeBodyControl follows through
+caisarl76/GR00T-WholeBodyControl#23.
+
+## Session flow (user, 2026-12-03)
+
+1. The robot hangs from the crane (sim: elastic band). The SONIC deploy prints `Init Done`.
+2. `k` (LeRobot: Enter at the `deploy_ready` gate): control on, PLANNER mode, standing stance.
+3. The robot is lowered and released. In the sim, the table appears only now, 10–20 cm in front of the
+   torso. If it is there from the start, the hanging robot can collide with it.
+4. `i` (LeRobot: Enter at the next gate): switch to POSE mode on the planner's own token (no jump, as with
+   GR00T-WBC `--initial-pose planner`). This fixes the table frame (see "Plan request"). Then:
+   1. the hands go to open (a hand path, arms held);
+   2. the planned arm path to the initial pose, hands fixed: the arms spread at the sides behind the table's
+      near edge, the hands rise above the top, then they go into the initial pose;
+   3. if the initial pose's hands are not open, a hand path to them, arms held.
+5. `p` (LeRobot: Enter): the trial runs.
+6. Trial end, in this order:
+   1. The operator presses Enter. The arms hold. The operator clears the space or takes the object.
+   2. The hands open while the arms hold (a verified hand path).
+   3. The streamer confirms the hands are open.
+   4. An arm path is planned from the latest measured state back to the initial pose. The hands stay open.
+   5. The path plays. If the initial pose's hands are not open, a hand path to them follows. Then the next
+      trial.
+7. Session end: hands open (hand path), then an arm path from the initial pose down to the stance (spread at
+   the sides, down past the near edge). Then a blend to the planner token and PLANNER mode.
+
+**Hands and arms never move together.** Every motion is one of two kinds: an arm path with the hands
+fixed, or a hand path with the arms held on the same token. Both kinds are planned and verified by the
+service, with the arms and the hands of every sample in the check.
+
+## Goals
+
+1. **Planner module**, `examples/g1_dex3_training/arm_motion_planner.py` (mink). The full contract is under
+   "Plan request" and "Planning and verification". In short:
+   - Input: a time-stamped robot state and a table pose in a named frame.
+   - Output: either a verified 30 Hz arm and hand path with its tokens, or a refusal with a reason.
+2. **Plan service** on the workstation (ZMQ REQ/REP, like `sonic_policy_server.py`). The PC2 streamer asks it
+   at steps 4, 6 and 7 and plays the result. Nothing new is installed on PC2.
+3. **`sonic_table_startup.py plan` uses the planner** instead of `plan_arm`. The `.npz` format stays the same.
+4. **`make_init_pose`**: makes a scenario's initial pose in MuJoCo.
+   - Hand targets above the table, solved with mink IK under the same limits.
+   - It saves joints and tokens and renders a picture.
+   - A recorded ready pose (`make_ready_pose.py`) is the other source.
+5. **Whole-session check in MuJoCo**, closed loop. See "Verification".
+
+## Non-goals
+
+- Code changes in GR00T-WholeBodyControl (issue #23 only).
+- Obstacles other than the table. No perception: the table pose comes from parameters.
+- Planning leg or waist motion. Those joints are measured and kept fixed (see below).
+- Moving the hands and the arms at the same time at trial end. That would be a separate user decision.
+
+## Anti-goals (fails even if it "works")
+
+- Fast or jerky arm motion: speed and acceleration caps both hold.
+- A path that only clears the table on paper. SONIC follows the joint path loosely (09-27: the arm sagged
+  toward the edge on the way down). The closed-loop whole-session result decides.
+- Playing a partial or unverified path.
+- New installs on the H100 hosts or on PC2.
+
+## Plan request (input contract)
+
+- `request_id`: a counter, echoed in the reply.
+- `kind`: `startup`, `return` or `descent` (arm paths, hands fixed), or `hands` (hand path, arms held).
+- `state`, from one `g1_debug` message, with its age on the streamer's monotonic clock:
+  - `body_q` (29, motor order);
+  - Dex3 hand q (14);
+  - `base_quat`, for the gravity direction;
+  - the command now being held (hands). An arm path keeps these hands; a hand path starts from them.
+- `goal`: arm joints (14) for an arm path, or hand targets (14) for a hand path. Sources: `make_init_pose`,
+  a ready pose, or the stance.
+- `table`: a box in the **take-over frame**.
+  - The frame is fixed once, at the POSE switch: origin on the floor under the pelvis, x forward along the
+    pelvis yaw at that moment, z up. It does not move with the pelvis later.
+  - Fields: near-edge x, top height z, lateral offset y (0 = centred), width, depth, thickness.
+  - Yaw relative to the robot is 0 and stays out of scope.
+  - On the real robot the operator measures it with the robot standing at take-over. In the sim it comes
+    from the scene at the same moment.
+- `takeover`: the leg joints (12) and the base yaw recorded at the POSE switch.
+- `margin` and the speed and acceleration caps. Defaults: 3 cm, 1 rad/s, 4 rad/s².
+
+**Validity range.** The planner refuses the request with a reason if any of these fail. All bounds are
+initial values, tuned by the checks:
+- the state is older than 0.2 s;
+- tilt from `base_quat` is over 3°;
+- a waist joint is more than 0.1 rad from nominal;
+- a leg joint is more than 0.15 rad from nominal standing;
+- **the robot moved since take-over:** a leg joint differs by more than 0.1 rad from the take-over legs, or
+  the base yaw by more than 5°. The table pose is then unknown. The streamer says to re-measure the table and
+  restart the session;
+- the measured hands differ by more than 0.1 rad from the held hand command (not settled);
+- any value is not finite.
+
+**Known limit.** The robot has no position estimate. A step that ends with the same leg joints and yaw is not
+detected. The operator restarts the session if the robot steps. In the sim checks, the feet must not move.
+
+**Fixed joints are not in the optimisation.** For each request, the model's configuration is set to the
+measured pose:
+- The pelvis height comes from leg forward kinematics, with the feet on the floor.
+- The base roll and pitch come from `base_quat`. The base yaw is the current yaw minus the take-over yaw:
+  the table stays fixed in the take-over frame and the robot model turns. The pelvis x and y stay at the
+  origin (no position estimate; see "Known limit").
+
+Every non-arm degree of freedom is then held by mink's `DofFreezingTask` as a hard equality constraint (zero
+velocity). This covers the free base, legs, waist and hands. So the solver cannot trade leg motion for
+clearance. A large posture weight would only make that less likely.
+
+## Planning and verification
+
+mink is local IK. Collision limits are linearised at each step. So the planner treats every result as a
+candidate and verifies it separately.
+
+1. **Validate the start and the goal.**
+   - Both must be inside the joint limits.
+   - The goal must clear the table by at least `margin` and the body by at least 1 cm.
+   - The start may be closer to the table, for example at a trial end. Three cases:
+     - start clearance under 0.5 cm: refuse;
+     - 0.5 cm to `margin` (3 cm): allowed, but the path must not bring the arm any closer until it reaches
+       `margin` (as `plan_arm` handles its first segment today);
+     - `margin` or more: normal.
+   - Otherwise: refuse.
+   - A hand path uses the same rule for the finger geoms.
+2. **Find a geometric path with mink.**
+   - `PostureTask` to the goal, plus optional hand `FrameTask` via-points.
+   - Limits: `ConfigurationLimit`, `VelocityLimit` and `CollisionAvoidanceLimit`. The pairs are arm and hand
+     geoms vs table, arm vs torso/legs, and left arm vs right arm.
+   - Stop conditions:
+     - success: within tolerance of the goal;
+     - QP solver failure;
+     - an iteration cap, a wall-time cap (default 2 s), or no progress for N steps.
+   - If it gets stuck, try a fixed short list of via-points: the hands spread at the sides behind the near
+     edge, at some heights, then up over the top plus the margin.
+   - If every attempt fails: refuse.
+3. **Re-time the path.**
+   - Arc-length resample, then a trapezoidal velocity profile along the path. The peak joint speed and the
+     peak joint acceleration stay under their caps.
+   - Add a ≥ 1 s hold at the start and at the end (see "Token boundaries").
+4. **Verify the timed path densely, on the full-state model.**
+   - The check takes the arms and the hands of every sample: exactly the configuration that will be sent.
+   - A hand path is a straight joint interpolation over at least 1 s, re-timed and checked the same way.
+   - Check at 200 Hz, with at most 5 mm of hand or fingertip travel between checks.
+   - Each sample must hold: table clearance (with the start rule from step 1), body and arm-to-arm
+     clearance, joint limits, and the speed and acceleration caps.
+   - Any violation: refuse. Never send a partial path.
+5. **Encode.** Turn the timed 30 Hz joint path into tokens (`build_encoder_inputs`, no slew limit, +
+   `SonicEncoder`). Reply with tokens, hands, the joint path and the verification numbers.
+
+## Execution contract (streamer side)
+
+- **Exactly one sender at every moment, with POSE mode never starved.** The main thread sends, tick by
+  tick, except inside `holding()`. Inside `holding()`, only its thread sends; it repeats the command that was
+  last sent when it started. The hand-over between the two is within one tick (gaps ≤ 30 ms).
+  | Phase | Sender |
+  |---|---|
+  | operator gate (Enter) | main thread (`hold_for_operator`) |
+  | plan RPC (hand path or arm path) | `holding()` thread; the RPC runs on a worker with a 3 s timeout |
+  | playing a hand path (held token, hands moving) | main thread |
+  | waiting for the measured hands to settle | main thread (held command) |
+  | playing an arm path (blend, path, end hold) | main thread |
+  | refusal, timeout or failed re-check | main thread, back at the operator gate (Enter = retry) |
+  So a failure never just returns: the planned step itself goes back to the operator gate and holds there.
+  It returns only after a verified motion has played, or it raises `KeyboardInterrupt`.
+- **Stale replies are dropped.** If the reply's `request_id` does not match, or it comes after the timeout,
+  it is dropped. After a timeout, the REQ socket is closed and recreated (lazy-pirate pattern), so a late
+  reply cannot be taken as the answer to the next request.
+- **Still valid on arrival?** When a reply arrives, read the newest `g1_debug` message and check again, on
+  the streamer side:
+  - its age on the streamer's monotonic clock is at most 0.2 s (not the `age_s` sent with the request). No
+    new message during the RPC means the state is stale: refuse;
+  - the full validity range above (tilt, waist, legs, take-over drift, hands settled, finite);
+  - the change from the request's state: any arm joint, hand joint, waist or leg joint by more than
+    0.05 rad, or the tilt by more than 1°.
+  A change means: throw the path away and plan again, up to 3 tries, then the operator gate. Invalid or
+  stale means: the operator gate with the reason.
+- **Hand open at trial end** (step 6): a `hands` plan request (arms held, hands to open). The service checks
+  the whole 1 s finger motion, not only the open hand. Play it with the arm token held, then wait ≤ 2 s for
+  the measured hands within 0.1 rad of open. Then the arm path request.
+- **Plan mode never uses the old unverified moves.** With `--plan-server`, `finish()` and the error cleanup
+  never run the 1 s blend back to the rest pose, the recorded `--ready-pose` paths or the table path reverse.
+  - Trial end: the step-6 sequence above.
+  - Session end and the error cleanup: the step-7 sequence (hands open, planned descent), then the existing
+    planner blend from the stance.
+  - Ctrl-C at any operator gate or during an RPC: no motion is sent. It goes to the cleanup, which starts at
+    an operator gate ("Enter = plan the descent").
+  - A second Ctrl-C inside the cleanup is a **forced exit**: the streamer stops sending and exits. It sends no
+    stop and no PLANNER command. Its message says only what is known: "streamer stopped sending; what the
+    deploy does next needs a separate check". This is **not** the real-robot exit policy. Repeating the last
+    token is not a safe stop either (a token from the middle of a descent can carry motion). The policy is
+    decided after the send-cut experiments under "Verification", before any robot run.
+
+## Token boundaries
+
+A token re-encoded from joints does not give an exact pose. The encoder sees joint positions, velocities and
+about 1 s of future reference. So the token for a given pose depends on the motion that follows it, and SONIC
+tracks it with some error. A hand path is not encoded: it sends the held token unchanged, so it adds no
+token boundary. Each arm-path boundary is handled and checked on its own:
+
+1. **Held token (the planner token, or the trial-end command) → first path token.**
+   - The path starts with a ≥ 1 s hold at the measured start, so its first tokens encode "still here".
+   - The streamer blends from the held token to the first path token over 0.5 s.
+   - Check: the jump in reached joint position at the switch.
+2. **Last path token → hold at the initial pose → first policy chunk.**
+   - The path ends with a ≥ 1 s hold at the goal. Its last token is the token held between trials.
+   - The policy start uses the existing 1 s ease-in.
+   - Check: the reached pose vs the goal, and the error at the policy start.
+3. **Descent path → planner token → PLANNER mode.**
+   - The path ends with a hold at the measured stance arms, then the existing blend to the planner token.
+   - On 09-27, this last blend touched the table once at 5 cm, because the stance wrists sit about 2 cm under
+     the near edge there.
+   - This blend is part of the check. If a table gap fails only because of the stance itself, the result says
+     so, and that gap is outside the supported range.
+
+## Verification
+
+- The whole session is judged, not only the arm paths. The timeline:
+  1. release, then the table is placed;
+  2. POSE switch, startup path, hold;
+  3. for each trial: a scripted move to an end pose, Enter, hands open, the planned return, hold;
+  4. descent, planner blend, then PLANNER mode for 5 s.
+- Every hold and transition counts.
+- **Pass over the whole timeline** (initial values, reported as measured):
+  - no table contact;
+  - reached clearance of at least 1.5 cm (arms, hands and fingers);
+  - 8 foot contacts, and the feet do not move (≤ 1 cm);
+  - tilt below 5°;
+  - reached arm joint speed (over 0.1 s windows) at most 1.5 rad/s: the 1 rad/s cap plus 0.5 rad/s for
+    tracking;
+  - at each token boundary, the reached-arm change over the 0.2 s after the switch differs from the commanded
+    change by at most 0.05 rad (no jump);
+  - at the end of each hold, the reached arms are within 0.10 rad of the goal (max joint).
+- **Table gaps:** 10, 15 and 20 cm. 5 cm is run and reported; the result decides whether it is supported.
+- **Harnesses:**
+  - The offline decoder harness runs every case. It drives the real `SonicBackend` (same take-over, hand
+    paths, blends, holds, policy ease-in, trial end and descent code). Its publisher steps the decoder and
+    physics one tick per message, and its state source reports the reached state. So the checked command
+    sequence is the one the streamer sends.
+  - NVIDIA's deploy through `sonic_official_sim_host.py` runs one 3-trial session per gap, with
+    `place_table()` after the robot stands. There are no objects, so no trial reset is needed.
+- **End poses for the return test:**
+  - synthetic: hands just above the top at a grid of reach positions (mink IK);
+  - the last frames of recorded episodes that clear the table.
+- **Refusal cases are tested too:** a start under 0.5 cm, an out-of-range waist or tilt, a stale state, and
+  a robot that moved since take-over. Each must give a refusal with the right reason. A start between 0.5 cm
+  and 3 cm must be accepted with a non-decreasing clearance until 3 cm.
+- **Video:** recorded per gap, as for the 12-03 startup video.
+- **Send-cut experiments** (NVIDIA deploy sim only; physics must keep running on its own clock, so not the
+  offline lockstep harness):
+  - Record the deploy source revision, the binary's hash and its run options.
+  - Cut the stream during a still hold, a hand opening, an arm descent and the planner blend.
+  - Three ways to cut: normal process exit, abrupt kill (SIGKILL), and a dropped connection with the
+    process still alive.
+  - For 10 s after the cut, record the deploy mode, the token it uses, the reached arm and hand motion,
+    clearance, contacts, foot travel and tilt.
+  - The result decides the real-robot exit policy. Local source reading (12-03 review): the deploy warns
+    after 150 ms without input and keeps its last ZMQ data; no automatic PLANNER switch or stop was seen.
+    The PC2 binary may differ.
+
+## Speed
+
+- 1 rad/s and 4 rad/s² for every path by default.
+- 2 rad/s for descent segments is only an **offline candidate**: compare it in the checks, and use it for a
+  path configuration only if that exact configuration passes. It is never a rule that speeds up at run time.
+
+## Constraints
+
+- Real robot: the streamer on PC2 (`~/g1_sonic_eval/.venv`) only plays tokens. Planning runs on the
+  workstation, which reaches PC2 over the lab WiFi.
+- H100 runs are in containers. Extra packages go into a `pip install --target` pylib directory on a mounted
+  host folder. In the sim check, the plan service runs in its own CPU container with the workstation's pinned
+  versions (mink 1.4.0, mujoco 4.1.0, daqp 0.11.2), apart from the sim image.
+- Model: the MuJoCo G1 43-DoF scene and collision geoms used by `sonic_roundtrip_audit` / `Clearance`.
+
+## Decided by the user (2026-12-03)
+
+- mink. LeRobot in this session; GR00T-WBC through issue #23.
+- The table appears in the sim after release, with a 10–20 cm gap.
+- Planning on the workstation; the PC2 streamer plays the result.
+- Between trials the robot stays in POSE mode at the initial pose. The planned paths replace `--ready-pose`'s
+  recorded raise and lower paths and its 1 s blend.
+- The initial pose comes from a recorded ready pose or from a MuJoCo-made pose for each scenario.
+- Trial end: Enter gate, then the hands open (arms holding), then the return.
+
+## Builder's calls (marked)
+
+- Validity bounds, timeouts, retry counts and the caps above are initial values. The checks tune them.
+- The via-point list and the stall detection.
+- Trapezoidal re-timing, rather than a full time-optimal method such as TOPP.
+- The table frame and its fields (take-over frame; yaw out of scope) and the take-over drift bounds.
+- The numeric pass criteria under "Verification".
+- A second Ctrl-C in the plan-mode cleanup is a forced exit for the sim checks only. The real-robot exit
+  policy is open until the send-cut experiments are done.
