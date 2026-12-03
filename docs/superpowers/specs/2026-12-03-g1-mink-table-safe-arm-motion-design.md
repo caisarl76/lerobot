@@ -141,11 +141,18 @@ candidate and verifies it separately.
 
 1. **Validate the start and the goal.**
    - Both must be inside the joint limits.
-   - The goal must clear the table by at least `margin` and the body by at least 1 cm.
+   - The goal must clear the table by at least `margin`.
+   - Self-collision is checked per geom pair: every arm/hand–body pair and every left–right arm pair keeps at
+     least 1 cm, except an explicit list of adjacent-hull pairs that overlap in the model at the known poses
+     (each with its own floor). The path search and the dense check use the same per-pair rule.
+   - The request's limits are checked first: real finite numbers, positive caps, 0 < start minimum ≤ margin,
+     and never looser than the service defaults (a looser offline candidate needs an offline-only switch).
    - The start may be closer to the table, for example at a trial end. Three cases:
      - start clearance under 0.5 cm: refuse;
-     - 0.5 cm to `margin` (3 cm): allowed, but the path must not bring the arm any closer until it reaches
-       `margin` (as `plan_arm` handles its first segment today);
+     - 0.5 cm to `margin` (3 cm): allowed. The rule is per geom: each arm or hand geom keeps a running
+       maximum of its table distance, and until that maximum reaches `margin` the geom may not drop below it
+       (minus a fixed 0.5 mm numeric tolerance, never accumulated). One geom being close never lets another
+       geom come closer;
      - `margin` or more: normal.
    - Otherwise: refuse.
    - A hand path uses the same rule for the finger geoms.

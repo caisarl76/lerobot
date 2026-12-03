@@ -30,8 +30,9 @@
   | Setting | Value |
   |---|---|
   | margin | 0.03 m |
-  | start clearance | < 0.005 m refuse; 0.005–0.03 m allowed, non-decreasing until 0.03 m |
-  | minimum body clearance | min(0.01 m, start, goal) − 0.001 m; start or goal under −0.02 m refused |
+  | start clearance (per geom, R15) | < 0.005 m refuse; below 0.03 m a geom may never drop under its running maximum − 0.0005 m until it reaches 0.03 m; at or above 0.03 m it must stay ≥ 0.03 m |
+  | self-collision (per pair, R14) | every arm/hand–body and left–right pair ≥ 0.01 m, except the explicit `ALLOWED_BODY_PAIRS` (adjacent hulls overlapping at the known poses, each with its own floor) |
+  | request limits (R16) | validated first; real, finite, positive, 0 < start_min ≤ margin; only equal to or stricter than the server defaults |
   | speed / acceleration caps | 1.0 rad/s / 4.0 rad/s² |
   | maximum state age | 0.2 s (streamer's monotonic clock) |
   | maximum tilt | 3° |
