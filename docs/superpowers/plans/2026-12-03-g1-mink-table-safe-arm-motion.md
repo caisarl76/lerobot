@@ -45,7 +45,7 @@
   | blend into an arm path | 0.5 s |
   | hand path duration | ≥ 1.0 s |
   | dense check | 200 Hz and ≤ 5 mm hand/fingertip travel |
-  | RPC timeout | 3 s |
+  | RPC timeout | 6 s (ruling R13) |
   | sender gap | ≤ 30 ms, one sender at a time |
   | path rate | 30 Hz |
 
