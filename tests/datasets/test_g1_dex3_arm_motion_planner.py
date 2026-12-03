@@ -1,3 +1,4 @@
+import dataclasses
 import math
 import os
 import subprocess
@@ -18,7 +19,9 @@ from arm_motion_planner import (  # noqa: E402
     RobotState,
     TableBox,
     Takeover,
+    limits_problems,
     state_problems,
+    table_rule_violation,
     tilt_deg,
     yaw_deg,
 )
@@ -124,9 +127,32 @@ class StateProblemTests(unittest.TestCase):
         short = Takeover(legs=np.zeros(11), yaw=0.0)
         self.assertIn("shape", " ".join(self.problems(make_state(), short)))
 
-    def test_refuses_nonfinite_limits(self):
-        self.assertEqual(state_problems(make_state(), Limits(margin=np.nan), nominal_takeover()), ["finite"])
-        self.assertEqual(state_problems(make_state(), Limits(wall_s=np.inf), nominal_takeover()), ["finite"])
+    def test_limits_nan_refused_before_tilt(self):
+        bad = Limits(max_tilt_deg=np.nan)
+        self.assertTrue(limits_problems(bad))
+        text = " ".join(state_problems(make_state(quat=quat_pitch(40)), bad, nominal_takeover()))
+        self.assertIn("max_tilt_deg", text)  # refused for the limit, not passed with a 40 deg tilt
+        self.assertNotIn("tilt:", text)
+
+    def test_limits_types_and_fields(self):
+        base = dataclasses.asdict(Limits())
+        self.assertEqual(limits_problems(base), [])
+        for bad in (True, "0.03", [0.03], np.array([0.03])):
+            self.assertIn("not a real number", " ".join(limits_problems({**base, "margin": bad})), repr(bad))
+        self.assertIn("unknown field", " ".join(limits_problems({**base, "speed": 1.0})))
+        self.assertIn(
+            "missing field", " ".join(limits_problems({k: v for k, v in base.items() if k != "a_max"}))
+        )
+        self.assertIn("start_min <= margin", " ".join(limits_problems(Limits(margin=0.05, start_min=0.06))))
+        self.assertIn("must be > 0", " ".join(limits_problems(Limits(wall_s=0.0))))
+
+    def test_limits_only_stricter_than_defaults(self):
+        self.assertEqual(limits_problems(Limits(margin=0.05)), [])
+        self.assertIn("looser", " ".join(limits_problems(Limits(margin=0.02))))
+        self.assertIn("looser", " ".join(limits_problems(Limits(max_tilt_deg=40.0))))
+        self.assertIn("looser", " ".join(limits_problems(Limits(hold_s=0.5))))
+        self.assertIn("v_max", " ".join(limits_problems(Limits(v_max=2.0))))
+        self.assertEqual(limits_problems(Limits(v_max=2.0), allow_v_max=2.0), [])
 
     def test_from_msg(self):
         msg = {
@@ -158,6 +184,28 @@ class StateProblemTests(unittest.TestCase):
         out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(out.stdout.strip(), "[]")
+
+
+class TableRuleTests(unittest.TestCase):
+    def check(self, *columns):
+        return table_rule_violation(
+            np.array(columns).T / 100, margin=0.03, start_min=0.005, names=["elbow", "finger"]
+        )
+
+    def test_running_max(self):
+        self.assertIsNotNone(self.check([1.5, 2.5, 1.6]))  # rose to 2.5 cm: may not fall back to 1.6
+        self.assertIsNotNone(self.check([1.5, 1.45]))  # a drop of the full 0.5 mm tolerance
+        self.assertIsNone(self.check([1.5, 1.47]))
+        self.assertIsNone(self.check([1.5, 2.0, 3.5, 3.0]))
+        self.assertIsNotNone(self.check([1.5, 3.0, 2.99]))  # reached the margin: stays at it
+        self.assertIsNotNone(self.check([0.4, 0.6]))  # under start_min
+        self.assertIsNotNone(self.check([1.5, np.nan]))
+
+    def test_per_geom(self):
+        why = self.check(
+            [1.5, 1.5, 1.5], [6.0, 3.0, 1.4]
+        )  # an elbow at 1.5 cm lends nothing to a finger at 6 cm
+        self.assertIn("finger", why)
 
 
 @unittest.skipUnless(HAS_SCENE, "GEAR_ROOT has no scene_43dof.xml")
@@ -277,7 +325,7 @@ class SceneTests(unittest.TestCase):
         scene = self.amp.Scene(table)
         req = self.request(self.state(self.STANCE), self.STANCE, table)
         with (
-            mock.patch.object(scene, "clearances", return_value=(np.nan, np.nan, np.nan)),
+            mock.patch.object(scene, "table_distances", return_value=np.full(len(scene.table_geoms), np.nan)),
             self.assertRaises(Refused),
         ):
             self.amp.validate(req, scene)
@@ -325,31 +373,54 @@ class SceneTests(unittest.TestCase):
 
     def test_stance_goal_allowed_but_goal_in_torso_refused(self):
         table = TableBox.from_gap(0.15)
-        state = self.state(self.STANCE)  # stance sits at about -1 cm body clearance in the hull model
+        state = self.state(self.STANCE)  # the thumbs overlap the hip-roll hulls (allowed pairs, R14)
         self.validate(state, self.STANCE, table)
         goal = self.STANCE.copy()
         goal[1] = -0.2  # left shoulder roll into the torso: about -3.7 cm
-        with self.assertRaisesRegex(Refused, "goal body clearance"):
+        with self.assertRaisesRegex(Refused, "goal self-collision"):
             self.validate(state, goal, table)
-        with self.assertRaisesRegex(Refused, "start body clearance"):
+        with self.assertRaisesRegex(Refused, "start self-collision"):
             self.validate(self.state(goal), self.STANCE, table)
+
+    def test_unlisted_pair_under_body_min_refused(self):
+        table = TableBox.from_gap(0.15)
+        scene = self.amp.Scene(table)
+        q0 = scene.set_state(self.state(self.STANCE), nominal_takeover())
+        d0 = scene.pair_distances(q0)
+        listed = [i for i, n in enumerate(scene.pair_names) if n in self.amp.ALLOWED_BODY_PAIRS]
+        self.assertLess(d0[listed].min(), 0.0)  # a listed pair overlaps at the start
+        goal = self.STANCE.copy()
+        goal[1] -= 0.25  # left shoulder roll: the upper arm comes to about 0.6 cm from the torso (not listed)
+        dg = scene.pair_distances(scene.set_state(self.state(goal), nominal_takeover()))
+        floors = scene.pair_floors(Limits())
+        self.assertTrue((dg[listed] >= floors[listed]).all())  # every listed pair stays above its floor
+        i = int(np.argmin(np.where(np.isin(np.arange(len(dg)), listed), np.inf, dg)))
+        self.assertTrue(0 < dg[i] < 0.01, dg[i])  # the old -2 cm penetration rule would have passed it
+        with self.assertRaisesRegex(Refused, "goal self-collision: left_shoulder_yaw_link/0 to torso_link/0"):
+            self.validate(self.state(self.STANCE), goal, table)
+
+    def test_allowed_pairs_are_the_measured_ones(self):
+        scene = self.amp.Scene(TableBox.from_gap(0.3))
+        poses = [
+            (self.DEFAULT[15:29], None),
+            (self.STANCE, None),
+            (UNITREE_INIT_ARMS, None),
+            (self.ready_arms, self.ready_hands),
+        ]
+        d = np.stack(
+            [scene.pair_distances(scene.set_state(self.state(a, h), nominal_takeover())) for a, h in poses]
+        )
+        under = {
+            scene.pair_names[i]: d[:, i].min() - 0.002 for i in np.flatnonzero(d.min(0) < Limits().body_min)
+        }
+        self.assertEqual(set(under), set(self.amp.ALLOWED_BODY_PAIRS))
+        for name, floor in self.amp.ALLOWED_BODY_PAIRS.items():
+            self.assertAlmostEqual(floor, under[name], delta=1e-4, msg=name)
 
     def test_refuses_unknown_kind(self):
         table = TableBox.from_gap(0.15)
         with self.assertRaisesRegex(Refused, "kind"):
             self.validate(self.state(self.STANCE), self.STANCE, table, kind="dance")
-
-    def test_body_floor(self):
-        table = TableBox.from_gap(0.15)
-        scene = self.amp.Scene(table)
-        q = scene.set_state(self.state(self.STANCE), nominal_takeover())
-        stance_body = scene.clearances(q)[1]
-        self.assertLess(stance_body, 0.0)
-        self.assertAlmostEqual(self.amp.body_floor(scene, q, q, Limits()), stance_body - 0.001)
-        q2 = scene.set_state(self.state(self.ready_arms, self.ready_hands), nominal_takeover())
-        want = min(0.01, stance_body, scene.clearances(q2)[1]) - 0.001
-        self.assertAlmostEqual(self.amp.body_floor(scene, q, q2, Limits()), want)
-        self.assertAlmostEqual(self.amp.body_floor(scene, q, q2, Limits(body_min=-0.5)), -0.501)
 
     def test_start_clearance_three_cases(self):
         start = self.state(self.ready_arms, self.ready_hands)
@@ -374,31 +445,25 @@ class PathTests(unittest.TestCase):
         cls.stance = make_state(body)
         cls.scenes = {gap: amp.Scene(TableBox.from_gap(gap)) for gap in (0.05, 0.10)}
         cls.q0 = {gap: s.set_state(cls.stance, nominal_takeover()) for gap, s in cls.scenes.items()}
-        cls.goal_q = {}
-        for gap, q in cls.q0.items():
-            cls.goal_q[gap] = q.copy()
-            cls.goal_q[gap][cls.scenes[gap].arm_qadr] = UNITREE_INIT_ARMS
         cls.path = amp.solve_path(cls.scenes[0.10], cls.q0[0.10], UNITREE_INIT_ARMS, Limits())
 
-    def assert_clear(self, gap, path, limits=Limits(), table_tol=1e-3):
+    def assert_clear(self, gap, path, limits=Limits()):
+        """R15 per-geom table rule and R14 per-pair self-collision floors at every sample, with no tolerance."""
         scene = self.scenes[gap]
-        floor = self.amp.body_floor(scene, self.q0[gap], self.goal_q[gap], limits)
-        table_min = min(
-            limits.margin, scene.clearances(self.q0[gap])[0]
-        )  # a start inside the margin may not close in
+        d = np.array([scene.table_distances(q) for q in path])
+        self.assertIsNone(table_rule_violation(d, limits.margin, limits.start_min, names=scene.table_names))
         for k, q in enumerate(path):
-            table, body, arms = scene.clearances(q)
-            self.assertGreaterEqual(table, table_min - table_tol, f"table, sample {k}")
-            # R5: the stance sits at about -1 cm body clearance in the hull model, so the floor is body_floor, not 1 cm
-            self.assertGreaterEqual(body, floor - 1e-3, f"body, sample {k}")
-            self.assertGreaterEqual(arms, limits.body_min - 1e-3, f"arm to arm, sample {k}")
+            self.assertIsNone(scene.self_collision(q, limits), f"sample {k}")
+        return d
 
     def test_stance_to_raised_goal_clears_table(self):
         path = self.path
         self.assertGreater(len(path), 1)
         self.assertEqual(path.shape[1], self.scenes[0.10].m.nq)
         np.testing.assert_array_equal(path[0], self.q0[0.10])
-        self.assert_clear(0.10, path, table_tol=0.0)  # R12: SOLVER_PAD keeps the table at >= margin exactly
+        self.assertGreaterEqual(
+            self.assert_clear(0.10, path).min(), 0.03
+        )  # R12: SOLVER_PAD keeps it >= margin
         arm_qadr = self.scenes[0.10].arm_qadr
         self.assertLess(np.abs(path[-1, arm_qadr] - UNITREE_INIT_ARMS).max(), 0.02)
 

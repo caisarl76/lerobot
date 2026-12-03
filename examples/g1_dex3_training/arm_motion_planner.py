@@ -21,9 +21,19 @@ import numpy as np
 from sonic_targets import ACTION_NAMES, NOMINAL_BODY
 
 TORSO_FRONT_X = 0.08  # torso mesh max x, pelvis frame (same as sonic_table_startup.TORSO_FRONT_X)
-BODY_PENETRATION = 0.02  # a start or goal deeper than this into the body is refused
 LIMIT_TOL = 0.02  # a measured joint may sit this far past its limit (encoder noise at the stop)
 KINDS = ("startup", "return", "descent", "hands")
+# R14: self-collision pairs allowed under body_min, each with its own floor = min over the known poses - 0.002 m. Known
+# poses: DEFAULT arms, sonic_table_startup.STANCE_ARMS, UNITREE_INIT_ARMS (hands open) and ready_pose_261020_ep76
+# (its own hands); measured 2026-12-03 in the convex-hull scene_43dof model (cm: DEFAULT, STANCE, INIT, READY). Not
+# adjacent links: the thumbs and the left wrist hang against the hip-roll hulls when the arms are down.
+# Geom key = "<body>/<n>": the n-th collision geom of that body (the XML geoms have no names).
+ALLOWED_BODY_PAIRS = {
+    ("left_wrist_yaw_link/1", "left_hip_roll_link/0"): 0.0057,  # 7.69, 3.83, 27.82, 0.77
+    ("left_hand_thumb_1_link/0", "left_hip_roll_link/0"): -0.0065,  # 5.78, 0.97, 28.90, -0.45
+    ("left_hand_thumb_2_link/0", "left_hip_roll_link/0"): -0.0127,  # 4.90, -1.04, 29.08, -1.07
+    ("right_hand_thumb_2_link/0", "right_hip_roll_link/0"): -0.0083,  # 4.89, -0.63, 29.15, 40.26
+}
 
 
 @dataclass
@@ -141,7 +151,84 @@ def table_problems(table: TableBox) -> list[str]:
     return out
 
 
-def state_problems(state: RobotState, limits: Limits, takeover: Takeover) -> list[str]:
+_POSITIVE = ("v_max", "a_max", "wall_s", "hold_s", "hand_path_s", "max_age_s")
+_AT_LEAST_DEFAULT = ("margin", "start_min", "body_min", "hold_s", "hand_path_s")
+_AT_MOST_DEFAULT = (
+    "v_max",
+    "a_max",
+    "max_age_s",
+    "max_tilt_deg",
+    "waist_tol",
+    "leg_tol",
+    "takeover_leg_tol",
+    "takeover_yaw_deg",
+    "hands_settled",
+    "wall_s",
+)
+
+
+def limits_problems(raw: Limits | dict, allow_v_max: float = Limits.v_max) -> list[str]:
+    """R16: request limits come over the wire. Every field present, no unknown field, each a real finite number, positive
+    where it must be, 0 < start_min <= margin, and never looser than the server defaults. allow_v_max raises the speed
+    cap for the offline 2 rad/s descent candidate only (an explicit offline flag, never a request field)."""
+    vals = dataclasses.asdict(raw) if isinstance(raw, Limits) else raw
+    if not isinstance(vals, dict):
+        return ["limits: expected a mapping of limit values"]
+    names = [f.name for f in dataclasses.fields(Limits)]
+    out = [f"limits: unknown field {k!r}" for k in vals if k not in names]
+    out += [f"limits: missing field {k!r}" for k in names if k not in vals]
+    if out:
+        return out
+    for k in names:
+        v = vals[k]
+        if isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, float, np.integer, np.floating)):
+            out.append(f"limits: {k} is not a real number")
+        elif not math.isfinite(v):
+            out.append(f"limits: {k} is not finite")
+    if out:
+        return out
+    default = Limits()
+    out += [f"limits: {k} must be > 0" for k in _POSITIVE if not vals[k] > 0]
+    if not 0 < vals["start_min"] <= vals["margin"]:
+        out.append("limits: need 0 < start_min <= margin")
+    out += [
+        f"limits: {k} {vals[k]} is looser than the default {getattr(default, k)}"
+        for k in _AT_LEAST_DEFAULT
+        if not vals[k] >= getattr(default, k)
+    ]
+    for k in _AT_MOST_DEFAULT:
+        cap = allow_v_max if k == "v_max" else getattr(default, k)
+        if not vals[k] <= cap:
+            out.append(f"limits: {k} {vals[k]} is looser than the default {cap}")
+    return out
+
+
+def table_rule_violation(
+    d: np.ndarray, margin: float, start_min: float, tol: float = 0.0005, names=None
+) -> str | None:
+    """R15 table rule per geom over a time series d[t, g] of table distances (metres). A geom at or above margin so far
+    (running maximum) must stay >= margin; below that it may not drop by tol or more under its running maximum; always
+    >= start_min. Returns a message naming the first violating geom, or None. NaN violates."""
+    d = np.atleast_2d(np.asarray(d, float))
+    run = np.maximum.accumulate(d, axis=0)
+    ok = np.where(run >= margin, d >= margin, d > run - tol + 1e-9) & (
+        d >= start_min
+    )  # 1e-9: a drop of exactly tol fails
+    if ok.all():
+        return None
+    t, g = np.argwhere(~ok)[0]
+    name = names[g] if names is not None else f"geom {g}"
+    return (
+        f"table rule: {name} at {d[t, g] * 100:.2f} cm at sample {t} "
+        f"(running max {run[t, g] * 100:.2f} cm, margin {margin * 100:.1f} cm, min {start_min * 100:.1f} cm)"
+    )
+
+
+def state_problems(
+    state: RobotState, limits: Limits, takeover: Takeover, allow_v_max: float = Limits.v_max
+) -> list[str]:
+    if problems := limits_problems(limits, allow_v_max):
+        return problems
     shapes = (
         (state.body_q, (29,)),
         (state.hands_meas, (14,)),
@@ -151,11 +238,7 @@ def state_problems(state: RobotState, limits: Limits, takeover: Takeover) -> lis
     )
     if any(np.shape(a) != shape for a, shape in shapes):
         return ["shape: expected body_q 29, hands 14 and 14, base_quat 4, take-over legs 12"]
-    if not (
-        all(np.isfinite(a).all() for a, _ in shapes)
-        and np.isfinite(state.age_s + takeover.yaw)
-        and np.isfinite(dataclasses.astuple(limits)).all()
-    ):
+    if not (all(np.isfinite(a).all() for a, _ in shapes) and np.isfinite(state.age_s + takeover.yaw)):
         return ["finite"]
     if not abs(np.linalg.norm(state.base_quat) - 1) < 0.05:
         return ["quaternion: base_quat is not a unit quaternion"]
@@ -232,6 +315,19 @@ class Scene:
         sides = {s: collision_geoms(self.m, [f"{s}_{k}" for k in self.ARM_KEYS]) for s in ("left", "right")}
         self.arm_geoms = sides
         self.body_geoms = collision_geoms(self.m, self.BODY_KEYS)
+        left, right = sides["left"], sides["right"]
+        self.table_geoms = (
+            left + right
+        )  # per-geom table distances run over these (arm, hand and finger geoms)
+        self.table_names = [self.geom_key(g) for g in self.table_geoms]
+        # self-collision pairs: each arm geom vs each body geom, then left vs right
+        self.self_pairs = [(a, b) for a in left + right for b in self.body_geoms] + [
+            (a, b) for a in left for b in right
+        ]
+        self.pair_names = [(self.geom_key(a), self.geom_key(b)) for a, b in self.self_pairs]
+        self.left_right = np.arange(len(self.self_pairs)) >= len(left + right) * len(self.body_geoms)
+        if missing := set(ALLOWED_BODY_PAIRS) - set(self.pair_names):
+            raise ValueError(f"ALLOWED_BODY_PAIRS names pairs this scene does not have: {sorted(missing)}")
 
     def set_state(self, state: RobotState, takeover: Takeover) -> np.ndarray:
         """Full qpos: legs, waist, arms from body_q, hands from hands_cmd, pelvis x,y = 0, roll and pitch from base_quat,
@@ -249,37 +345,58 @@ class Scene:
         q[2] = -rob.sole_min_z()
         return q
 
-    def clearances(self, qpos: np.ndarray) -> tuple[float, float, float]:
-        """(table_min, body_min, arm_arm_min): smallest geom distances, metres (0.5 means 'farther')."""
+    def geom_key(self, g: int) -> str:
+        """'<body>/<n>': the n-th collision geom of its body (scene_43dof geoms have no names)."""
+        b = self.m.geom_bodyid[g]
+        own = [h for h in range(self.m.ngeom) if self.m.geom_bodyid[h] == b]
+        own = [h for h in own if self.m.geom_contype[h] or self.m.geom_conaffinity[h]]
+        return self.m.geom(g).name or f"{self.m.body(b).name}/{own.index(g)}"
+
+    def _distances(self, qpos: np.ndarray, pairs) -> np.ndarray:
         mj, k = self._mj, self.robot.kin
         k.qpos[:] = qpos
         mj.mj_kinematics(self.m, k)
         ft = np.zeros(6)
+        return np.array([mj.mj_geomDistance(self.m, k, a, b, 0.5, ft) for a, b in pairs])
 
-        def dist(a, b):
-            return min((mj.mj_geomDistance(self.m, k, g, h, 0.5, ft) for g in a for h in b), default=0.5)
+    def table_distances(self, qpos: np.ndarray) -> np.ndarray:
+        """Distance of each geom in table_geoms to the table, metres (0.5 means 'farther')."""
+        return self._distances(qpos, [(g, self.table_geom) for g in self.table_geoms])
 
-        arms = self.arm_geoms["left"] + self.arm_geoms["right"]
-        return (
-            dist(arms, [self.table_geom]),
-            dist(arms, self.body_geoms),
-            dist(self.arm_geoms["left"], self.arm_geoms["right"]),
-        )
+    def pair_distances(self, qpos: np.ndarray) -> np.ndarray:
+        """Distance of each self_pairs pair, metres (0.5 means 'farther')."""
+        return self._distances(qpos, self.self_pairs)
+
+    def pair_floors(self, limits: Limits) -> np.ndarray:
+        """R14: per-pair minimum distance: the ALLOWED_BODY_PAIRS floor, else limits.body_min."""
+        return np.array([ALLOWED_BODY_PAIRS.get(n, limits.body_min) for n in self.pair_names])
+
+    def self_collision(self, qpos: np.ndarray, limits: Limits) -> str | None:
+        """The pair deepest under its floor, as a message, or None. NaN counts as under."""
+        d = self.pair_distances(qpos)
+        floors = self.pair_floors(limits)
+        short = np.where(np.isnan(d), np.inf, floors - d)
+        i = int(np.argmax(short))
+        if not short[i] > 0:
+            return None
+        a, b = self.pair_names[i]
+        return f"{a} to {b} at {d[i] * 100:.2f} cm (floor {floors[i] * 100:.2f} cm)"
+
+    def clearances(self, qpos: np.ndarray) -> tuple[float, float, float]:
+        """(table_min, body_min, arm_arm_min): smallest geom distances, metres (0.5 means 'farther')."""
+        pairs = self.pair_distances(qpos)
+        return self.table_distances(qpos).min(), pairs[~self.left_right].min(), pairs[self.left_right].min()
 
 
-def body_floor(scene: Scene, q_start: np.ndarray, q_goal: np.ndarray, limits: Limits) -> float:
-    """Lowest body clearance a path may reach: limits.body_min, relaxed to the start or goal value if that is lower
-    (the stance sits at about -1 cm in the hull model), minus 1 mm."""
-    return min(limits.body_min, scene.clearances(q_start)[1], scene.clearances(q_goal)[1]) - 0.001
-
-
-def validate(req: PlanRequest, scene: Scene) -> None:
-    """state_problems, table bounds, joint limits, start rule, goal clearance, body penetration. Raises Refused.
-    Every comparison is written so that NaN refuses."""
+def validate(req: PlanRequest, scene: Scene, allow_v_max: float = Limits.v_max) -> None:
+    """Limits (R16), kind, state_problems, table bounds, joint limits, start rule, goal table clearance (R15 per geom for
+    a hand path), per-pair self-collision (R14). Raises Refused. Every comparison is written so that NaN refuses."""
     lim, state, table = req.limits, req.state, req.table
+    if problems := limits_problems(lim, allow_v_max):
+        raise Refused("; ".join(problems))
     if req.kind not in KINDS:
         raise Refused(f"kind: {req.kind!r} is not one of {KINDS}")
-    if problems := table_problems(table) + state_problems(state, lim, req.takeover):
+    if problems := table_problems(table) + state_problems(state, lim, req.takeover, allow_v_max):
         raise Refused("; ".join(problems))
     if scene.table != table:
         raise ValueError("scene was built for a different table than the request")
@@ -297,30 +414,37 @@ def validate(req: PlanRequest, scene: Scene) -> None:
         if not ((vals >= lo_ - LIMIT_TOL) & (vals <= hi_ + LIMIT_TOL)).all():
             raise Refused(f"joint limit: {name} outside the joint range")
     q_start = scene.set_state(state, req.takeover)
-    start = scene.clearances(q_start)[0]
+    d_start = scene.table_distances(q_start)
+    start = d_start.min()
     if not start >= lim.start_min:
         raise Refused(
             f"start clearance: {start * 100:.2f} cm to the table (min {lim.start_min * 100:.1f} cm)"
         )
     q_goal = q_start.copy()
     q_goal[scene.hand_qadr if hands_kind else scene.arm_qadr] = goal
-    table_min = scene.clearances(q_goal)[0]
-    # a hand path may start closer than the margin: its fingers must not get closer than the start (minus 1 mm)
-    need = max(min(lim.margin, start) - 0.001, lim.start_min) if hands_kind else lim.margin
-    if not table_min >= need:
-        raise Refused(f"goal clearance: {table_min * 100:.2f} cm to the table (need {need * 100:.1f} cm)")
+    d_goal = scene.table_distances(q_goal)
+    if (
+        hands_kind
+    ):  # R15: a hand path may start inside the margin; per geom, start -> goal under the running-max rule
+        if why := table_rule_violation(
+            np.stack([d_start, d_goal]), lim.margin, lim.start_min, names=scene.table_names
+        ):
+            raise Refused(f"goal clearance: {why}")
+    elif not d_goal.min() >= lim.margin:
+        raise Refused(
+            f"goal clearance: {d_goal.min() * 100:.2f} cm to the table (need {lim.margin * 100:.1f} cm)"
+        )
     for name, q in (("start", q_start), ("goal", q_goal)):
-        body = scene.clearances(q)[1]
-        if not body >= -BODY_PENETRATION:
-            raise Refused(
-                f"{name} body clearance: {body * 100:.2f} cm (deeper than {BODY_PENETRATION * 100:.0f} cm in)"
-            )
+        if why := scene.self_collision(q, lim):
+            raise Refused(f"{name} self-collision: {why}")
 
 
 IK_DT = 1 / 200  # s per IK step: each step moves an arm joint at most v_max * IK_DT
 GOAL_TOL = 0.01  # rad, every arm joint: goal reached
 VIA_TOL = 0.02  # m, palm to a via-point: reached
-SOLVER_PAD = 0.002  # m added to the table margin in mink: its linearised dip stays above the true margin
+SOLVER_PAD = (
+    0.002  # m added to every mink minimum distance (R12): the linearised dip stays above the true floor
+)
 VIA_POSTURE_COST = 0.02  # posture weight while a palm via-point leads (palm error in m, posture in rad)
 # stalled: the error (rad, or m for a via-point) has not beaten its best by STALL_PROGRESS in STALL_STEPS steps
 STALL_STEPS, STALL_PROGRESS = 100, 0.002
@@ -339,8 +463,8 @@ def solve_path(
 ) -> np.ndarray:
     """Geometric arm path from the full qpos q0 to goal_arms (14, clipped into the joint range), with mink differential
     IK: only the 14 arm dofs move, at most v_max * IK_DT per step; collision limits keep arm/hand geoms >= margin from the
-    table (a pair already closer may not get closer, to first order), >= body_floor from the body and >= body_min
-    between the arms. A candidate only: Task 3 re-times and verifies it densely. Returns (K, nq) samples, the first q0.
+    table (a pair already closer may not get closer, to first order) and every self-collision pair >= its R14 floor, all
+    with SOLVER_PAD added. A candidate only: Task 3 re-times and verifies it densely. Returns (K, nq) samples, the first q0.
     Raises Refused("solver" | "stalled" | "timeout")."""
     import mink
 
@@ -360,20 +484,24 @@ def solve_path(
     m.jnt_range[arm_jnt, 0] = np.minimum(m.jnt_range[arm_jnt, 0], q0[scene.arm_qadr])
     m.jnt_range[arm_jnt, 1] = np.maximum(m.jnt_range[arm_jnt, 1], q0[scene.arm_qadr])
 
-    left, right = scene.arm_geoms["left"], scene.arm_geoms["right"]
-
     def avoid(pairs, d_min):
         return mink.CollisionAvoidanceLimit(
             m, pairs, minimum_distance_from_collisions=d_min, collision_detection_distance=d_min + 0.05
         )
 
+    floors = scene.pair_floors(limits)
     mink_limits = [
         mink.ConfigurationLimit(m),
         mink.VelocityLimit(m, {m.joint(j).name: limits.v_max for j in arm_jnt}),
-        avoid([(left + right, [scene.table_geom])], limits.margin + SOLVER_PAD),  # R12
-        # R5: the stance sits at about -1 cm body clearance in the hull model, so the floor follows start and goal
-        avoid([(left, scene.body_geoms), (right, scene.body_geoms)], body_floor(scene, q0, q_goal, limits)),
-        avoid([(left, right)], limits.body_min),
+        avoid([(scene.table_geoms, [scene.table_geom])], limits.margin + SOLVER_PAD),  # R12
+        # R14: one limit per floor group (body_min for all but the ALLOWED_BODY_PAIRS)
+        *(
+            avoid(
+                [([a], [b]) for (a, b), f in zip(scene.self_pairs, floors, strict=True) if f == floor],
+                floor + SOLVER_PAD,
+            )
+            for floor in np.unique(floors)
+        ),
     ]
     freeze = [mink.DofFreezingTask(m, sorted(set(range(m.nv)) - set(arm_dof.tolist())))]
     posture = mink.PostureTask(m, cost=1.0)
