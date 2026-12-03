@@ -11,6 +11,7 @@ Protocol (msgpack): arrays are {"b": float32 bytes, "shape": [...]}.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import itertools
 import time
 
@@ -38,7 +39,7 @@ def pack_arrays(x):
 def unpack_arrays(x):
     if isinstance(x, dict):
         if set(x) == {"b", "shape"}:
-            return np.frombuffer(x["b"], np.float32).reshape(x["shape"])
+            return np.frombuffer(x["b"], np.float32).reshape(x["shape"]).copy()
         return {k: unpack_arrays(v) for k, v in x.items()}
     if isinstance(x, list):
         return [unpack_arrays(v) for v in x]
@@ -68,8 +69,11 @@ class PlanClient:
         self.sock.send(msgpack.packb(pack_arrays(req), use_bin_type=True))
         while (left := deadline - time.monotonic()) > 0:
             if self.sock.poll(int(left * 1000) + 1):
-                rep = unpack_arrays(msgpack.unpackb(self.sock.recv(), raw=False))
-                if rep.get("request_id") == req.get("request_id"):
+                try:
+                    rep = unpack_arrays(msgpack.unpackb(self.sock.recv(), raw=False))
+                except Exception:  # noqa: BLE001 - garbage reply: treat as dropped, wait out the deadline
+                    continue
+                if isinstance(rep, dict) and rep.get("request_id") == req.get("request_id"):
                     return rep
         self._close()
         return None
@@ -111,19 +115,8 @@ def _fail(request_id, reason):
     }
 
 
-def handle(req, encoder, allow_v_max: float) -> dict:
-    """One request -> one reply. Never raises."""
-    from arm_motion_planner import (
-        KINDS,
-        Limits,
-        PlanRequest,
-        RobotState,
-        TableBox,
-        Takeover,
-        limits_problems,
-        plan,
-    )
-
+def handle(req, planner, encoder, allow_v_max: float) -> dict:
+    """One request -> one reply. Never raises. planner: the imported arm_motion_planner module."""
     rid = req.get("request_id", -1) if isinstance(req, dict) else -1
     try:
         if not isinstance(req, dict):
@@ -135,30 +128,34 @@ def handle(req, encoder, allow_v_max: float) -> dict:
         if not isinstance(rid, int) or isinstance(rid, bool):
             raise ValueError("request_id is not an int")
         # R16: limits first, before anything else is built from the request
-        if problems := limits_problems(req.get("limits"), allow_v_max):
+        if problems := planner.limits_problems(req.get("limits"), allow_v_max):
             return _fail(rid, "; ".join(problems))
-        if req.get("kind") not in KINDS:
+        if req.get("kind") not in planner.KINDS:
             raise ValueError(f"unknown kind {req.get('kind')!r}")
         s, t, tk = req["state"], req["table"], req["takeover"]
-        state = RobotState(
+        state = planner.RobotState(
             _arr(s["body_q"], (29,), "body_q"),
             _arr(s["hands_meas"], (14,), "hands_meas"),
             _arr(s["hands_cmd"], (14,), "hands_cmd"),
             _arr(s["base_quat"], (4,), "base_quat"),
             _num(s["age_s"], "age_s"),
         )
-        table = TableBox(**{k: _num(v, f"table.{k}") for k, v in t.items()})
-        takeover = Takeover(_arr(tk["legs"], (12,), "legs"), _num(tk["yaw"], "yaw"))
-        preq = PlanRequest(
+        if set(t) != {f.name for f in dataclasses.fields(planner.TableBox)}:
+            raise ValueError(
+                f"table: need exactly the fields {[f.name for f in dataclasses.fields(planner.TableBox)]}"
+            )
+        table = planner.TableBox(**{k: _num(v, f"table.{k}") for k, v in t.items()})
+        takeover = planner.Takeover(_arr(tk["legs"], (12,), "legs"), _num(tk["yaw"], "yaw"))
+        preq = planner.PlanRequest(
             rid,
             req["kind"],
             state,
             _arr(req["goal"], (14,), "goal"),
             table,
             takeover,
-            Limits(**req["limits"]),
+            planner.Limits(**req["limits"]),
         )
-        res = plan(preq, encoder, allow_v_max)
+        res = planner.plan(preq, encoder, allow_v_max)
         return {
             "request_id": res.request_id,
             "ok": res.ok,
@@ -175,6 +172,7 @@ def handle(req, encoder, allow_v_max: float) -> dict:
 
 
 def serve(port: int = PORT, allow_v_max: float = 1.0, bind: str = "tcp://*"):
+    import arm_motion_planner as planner  # fail at startup, not on the first request
     from sonic_roundtrip_audit import MODEL
     from sonic_targets import SonicEncoder
 
@@ -189,7 +187,7 @@ def serve(port: int = PORT, allow_v_max: float = 1.0, bind: str = "tcp://*"):
             rep = _fail(-1, f"bad request: msgpack {type(e).__name__}: {e}")
         else:
             t0 = time.monotonic()
-            rep = handle(req, encoder, allow_v_max)
+            rep = handle(req, planner, encoder, allow_v_max)
             if isinstance(req, dict) and req.get("op") == "plan":
                 print(
                     f"plan {req.get('kind')} id={rep['request_id']} ok={rep['ok']} {rep.get('reason')} "
@@ -206,4 +204,6 @@ if __name__ == "__main__":
         "--allow-v-max", type=float, default=1.0, help="offline candidate only; never for the robot"
     )
     a = ap.parse_args()
+    if not 1.0 <= a.allow_v_max <= 2.0:
+        ap.error("--allow-v-max must be in [1.0, 2.0]")
     serve(a.port, a.allow_v_max)

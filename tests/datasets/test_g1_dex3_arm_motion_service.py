@@ -105,6 +105,31 @@ class ClientTests(unittest.TestCase):
         self.serve()
         self.assertTrue(client.plan(kind="startup")["ok"])
 
+    def test_garbage_reply_is_dropped_not_raised(self):
+        for bad in (
+            b"\xc1junk",
+            msgpack.packb([1, 2]),
+            msgpack.packb({"request_id": 1, "a": {"b": b"abc", "shape": [5]}}),
+        ):
+            port = free_port()
+
+            def run(port=port, bad=bad):
+                sock = zmq.Context.instance().socket(zmq.REP)
+                sock.setsockopt(zmq.LINGER, 0)
+                sock.bind(f"tcp://127.0.0.1:{port}")
+                sock.poll(2000) and (sock.recv(), sock.send(bad))
+                sock.close()
+
+            threading.Thread(target=run, daemon=True).start()
+            time.sleep(0.1)
+            client = PlanClient(f"tcp://127.0.0.1:{port}", timeout_s=0.3)
+            self.assertIsNone(client.plan(kind="startup"))
+            self.assertIsNone(client.sock)
+
+    def test_unpacked_arrays_writable(self):
+        a = unpack_arrays(pack_arrays(np.zeros(3)))
+        a[0] = 1.0
+
     def test_default_timeout(self):
         self.assertEqual(PlanClient(self.addr).timeout_s, 6.0)
 
@@ -174,6 +199,7 @@ class ServiceTests(unittest.TestCase):
             self.request(goal=np.zeros(3)),
             self.request(state={"body_q": 1}),
             self.request(table={"near_x": "far"}),
+            self.request(table={"near_x": 0.23, "top_z": 0.8}),
             self.request(takeover={}),
         ):
             rep = self.client.plan(**bad)
@@ -182,6 +208,7 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse(self.client._ask({"op": "nonsense", "request_id": 1})["ok"])
         sock = self.client.sock  # raw garbage: still answered
         sock.send(b"\xc1not msgpack")
+        self.assertTrue(sock.poll(5000), "server did not answer garbage bytes")
         self.assertFalse(msgpack.unpackb(sock.recv(), raw=False)["ok"])
         rep = self.client.plan(**self.request())
         self.assertTrue(rep["ok"], rep["reason"])
@@ -200,9 +227,15 @@ class ServiceTests(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 6.0)
 
     def test_allow_v_max_passed_to_planner(self):
-        from arm_motion_planner import Limits, limits_problems
+        import arm_motion_service as svc
 
-        fast = {**self.request()["limits"], "v_max": 2.0}
-        self.assertTrue(limits_problems(fast))
-        self.assertFalse(limits_problems(fast, allow_v_max=2.0))
-        self.assertIsInstance(Limits(**fast).v_max, float)
+        fast = self.request(limits={**self.request()["limits"], "v_max": 2.0})
+        self.assertIn("looser", self.client.plan(**fast)["reason"])  # default server: 1.0 cap
+        port = free_port()
+        threading.Thread(target=svc.serve, args=(port, 2.0), daemon=True).start()
+        client = PlanClient(f"tcp://127.0.0.1:{port}", timeout_s=30.0)
+        for _ in range(100):
+            if client.ping():
+                break
+            time.sleep(0.2)
+        self.assertNotIn("limits", client.plan(**fast)["reason"])
