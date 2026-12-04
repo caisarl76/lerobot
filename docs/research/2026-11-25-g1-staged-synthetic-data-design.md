@@ -441,16 +441,20 @@ replayed open loop in token mode in `g1_sonic_handover`, after a 250-tick planne
   from the bottle centre (`ok` tries: 5.7–6.0 cm). The distances are continuous, so 6 cm is a judgement line taken
   from the physical grid grasps (5.5–5.8 cm). With the weld, 86 of those 115 tries still lifted the bottle ≥ 5 cm.
   A looser line would raise the yield, but with grasps less like the physical ones.
-- Hand order: on the right hand, the `dataset` and `swap` index/middle orders correlate equally with the measured
-  hand (0.98–0.997), because teleop moves index and middle together. The left hand separates them (dataset up to
-  +0.98, swap down to −0.91), so `dataset` is kept.
+- Hand order: teleop hands are in dataset order, which `handover_trials.term_hands` maps unchanged with
+  `--dex3_right_order swap`; `dataset` would swap the right index and middle. The first run used `dataset`
+  (corrected after the final review). In this dataset the right index and middle commands are identical (max
+  difference 0.0), so the rerun with `swap` gave the same 24 demos.
+- The weld re-attaches a hand only after its touching has ended (final-review fix). Every demo's release is the
+  operator's open command (closure to 0 in one tick). In episode 19 the hand closes again 2 ticks later, so the weld
+  re-attaches inside the 25-tick tail.
 
 **Gate (PASS: ≥ 10 demos pass both).**
 
 - AutoData's own `DataGenInfoPool.from_hdf5` (the WS0 core, `g1_ik_abs.yaml` embodiment) loads 24/24 demos. The
   right arm has 2 subtasks each (grasp and lift ends at tick 177–404), the left arm 1.
-- Replay of the stored `obs/sonic78` with the bottle at the stored spot: 23/24 are `ok`, and 18/24 also stay
-  within 1 cm of the stored bottle path on every tick. Five drift 1.2–1.75 cm. One (episode 28) moves past the 6 cm
+- Replay of the stored `obs/sonic78` with the bottle at the stored spot: 23/24 are `ok`, and 19/24 also stay
+  within 1 cm of the stored bottle path on every tick. Four drift 1.4–1.75 cm. One (episode 28) moves past the 6 cm
   attach line and becomes `far_attach`.
 - Cause of the drift: run-to-run state carried across trials in one Isaac process (`env.reset` does not clear it).
   Every replay is bit-identical to its recording up to 13–16 ticks before the attach (first contact) whenever the
