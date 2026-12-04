@@ -1,4 +1,4 @@
-# G1 table-safe arm motion with mink (design, 2026-12-03, rev 3)
+# G1 table-safe arm motion with mink (design, 2026-12-03, rev 4)
 
 Rev 2 applies the 12-03 review: full robot state in the plan request, no completeness claim for local IK,
 an execution contract while waiting for a plan, token boundaries checked as part of the whole session, the
@@ -180,6 +180,32 @@ candidate and verifies it separately.
    - Any violation: refuse. Never send a partial path.
 5. **Encode.** Turn the timed 30 Hz joint path into tokens (`build_encoder_inputs`, no slew limit, +
    `SonicEncoder`). Reply with tokens, hands, the joint path and the verification numbers.
+
+## Closed-loop gate and correction (user, 2026-12-04)
+
+The decoder+physics check showed that a kinematically verified path is not enough. While the arms move, the
+pelvis turns about 4°, which carries a hand about 3 cm toward the table. At the init hold, SONIC leaves a
+constant arm offset (right shoulder yaw −0.25 rad, 2.9 cm lost). Fingers touched the table at 10 and 15 cm gaps.
+
+So the service checks the reached motion, not only the planned one:
+1. **Simulate.** Run the exact tokens and hands through the decoder+physics sim (the `check` harness), from the
+   request state. The sim starts at the measured pose, holds the request's **held token** for 2 s, then plays
+   the segment and a 2 s end hold. The table is placed in the take-over frame.
+2. **Correct.** For arm paths, at most 3 passes: commanded arms(t) += planned arms(t) − reached arms(t), clipped
+   to the joint limits and to the speed and acceleration caps; re-encode; simulate again. The commanded path may
+   come closer to the table on paper; the reached motion is what is judged.
+3. **Gate.** Send the segment only if the simulated reached motion passes, over the whole segment and both
+   holds:
+   - reached clearance at least 1.5 cm for every arm, hand and finger geom (no contact);
+   - the per-pair self-collision floors;
+   - 8 foot contacts, feet moved ≤ 1 cm, tilt < 5°;
+   - reached arm joint speed ≤ 1.5 rad/s.
+4. If every pass fails, try once more at half speed (stricter limits are allowed). If that fails too: refuse,
+   with the reached numbers in the reason. Gaps that are refused this way are outside the supported range.
+
+The kinematic checks above stay as they are, on the planned path. The plan request carries the held token (64).
+Planning may take 10–20 s while the robot holds, so the RPC timeout is 30 s. The sim is a model of the robot:
+the NVIDIA-deploy sim check (Task 8) and the robot trials judge how well it predicts.
 
 ## Execution contract (streamer side)
 

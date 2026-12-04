@@ -46,7 +46,7 @@
   | blend into an arm path | 0.5 s |
   | hand path duration | ≥ 1.0 s |
   | dense check | 200 Hz and ≤ 5 mm hand/fingertip travel |
-  | RPC timeout | 6 s (ruling R13) |
+  | RPC timeout | 30 s (closed-loop gate, user 12-04; was 6 s by R13) |
   | sender gap | ≤ 30 ms, one sender at a time |
   | path rate | 30 Hz |
 
@@ -236,6 +236,30 @@
 - [ ] **Step 3: Implement** both files.
 - [ ] **Step 4: Run** the tests. Expected: PASS. Then make `init_gap15.npz` (`--gap 0.15 --top-z 0.80 --left 0.30 0.20 0.88 --right 0.30 -0.20 0.88`), run `plan --init-pose` and the existing `check --gaps 0.10 0.15 0.20`. Expected: no table contacts, reached clearance ≥ 1.5 cm. Open the PNG: hands above the table.
 - [ ] **Step 5: Commit** `feat(g1-dex3): init poses made in MuJoCo; table startup planned with mink`
+
+### Task 5b: Closed-loop gate and correction (user decision 2026-12-04)
+
+**Files:**
+- Create: `examples/g1_dex3_training/closed_loop_gate.py` (decoder+physics simulation of one segment, correction passes, gate)
+- Modify: `examples/g1_dex3_training/arm_motion_planner.py` (`PlanRequest.held_token [64]`, `plan(..., gate=...)` hook), `arm_motion_service.py` (protocol field `held_token`, gate on by default, `--no-gate` for offline comparison only), `sonic_table_startup.py plan` (uses the gate)
+- Test: `tests/datasets/test_g1_dex3_closed_loop_gate.py`
+
+**Interfaces:**
+- Consumes: Tasks 1–5; `sonic_table_startup` `Robot`, `Decoder`, `with_table`, `Clearance` and the `check` code (reuse; do not write a second simulator).
+- Produces:
+  - `simulate(req, tokens, hands, hold_s=2.0) -> Reached` with per-tick reached arms, hands, per-geom table distances, self-pair distances, foot contacts, foot travel, tilt.
+  - `gate_problems(reached, limits) -> list[str]` (spec "Closed-loop gate", step 3; no tolerance beyond those numbers).
+  - `close_loop(req, result, passes=3) -> PlanResult`: correction passes (arm kinds only; `hands` segments are simulated and gated, not corrected), then one half-speed retry, then refusal with the reached numbers. `stats` gains `reached_min_table`, `reached_max_speed`, `passes`, `half_speed`.
+- [ ] **Step 1: Write failing tests**
+  - `test_simulate_matches_check`: the same tokens give the same reached clearances as `sonic_table_startup.check` (same harness, ≤ 1 mm).
+  - `test_gate_refuses_reached_contact`: the Task 5 MuJoCo init pose at gap 0.15 without correction → refused, reason names the geom and the reached cm.
+  - `test_correction_reduces_hold_offset`: after the passes, the end-hold arm error is smaller than before (max joint), for the gap 0.15 startup.
+  - `test_gated_startup_and_descent`: gaps 0.15 and 0.20 with an init pose that `make_init_pose` accepts → `ok` and every gate criterion holds, or a refusal whose reason lists the failing criterion. Report which.
+  - `test_service_gate_and_held_token`: the service refuses a request without `held_token`; with it, the reply's stats carry the reached numbers.
+- [ ] **Step 2: Run** `$UVT tests/datasets/test_g1_dex3_closed_loop_gate.py`. Expected: FAIL.
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** the tests and `sonic_table_startup.py check --gaps 0.10 0.15 0.20` on gated plans. Report per gap: pass/refused, reached min clearance, passes used, half speed used, plan time.
+- [ ] **Step 5: Commit** `feat(g1-dex3): closed-loop decoder gate and arm offset correction for planned paths`
 
 ### Task 6: Streamer integration
 
