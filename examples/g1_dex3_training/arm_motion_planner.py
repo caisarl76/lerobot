@@ -472,8 +472,21 @@ def _via_sets(table: TableBox, margin: float):
         yield [(table.near_x - 0.10, z), (table.near_x + 0.05, z)]
 
 
-def _ik_problem(scene: Scene, q0: np.ndarray, limits: Limits):
-    """The mink model, limits and constraints solve_path uses: (model, limits, [DofFreezingTask on every non-arm dof])."""
+TABLE_TOL = 0.0005  # m, the R15 drop tolerance (table_rule_violation's tol)
+
+
+def table_floors(scene: Scene, q_start: np.ndarray, limits: Limits) -> np.ndarray:
+    """R22: mink minimum table distance per table geom: margin + SOLVER_PAD, except a geom already under the margin at the
+    real path start, which gets min(margin + SOLVER_PAD, d_start - TABLE_TOL): it may stay or move away, never come
+    closer than its start minus the R15 tolerance. The same floors serve the forward and the backward solve."""
+    d = scene.table_distances(q_start)
+    pad = limits.margin + SOLVER_PAD
+    return np.where(d < pad, np.minimum(pad, d - TABLE_TOL), pad)
+
+
+def _ik_problem(scene: Scene, q0: np.ndarray, limits: Limits, table_floor: np.ndarray | None = None):
+    """The mink model, limits and constraints solve_path uses: (model, limits, [DofFreezingTask on every non-arm dof]).
+    table_floor: per table geom minimum distance (table_floors); None = margin + SOLVER_PAD for every geom."""
     import mink
 
     arm_dof = scene.robot.vadr[15:29]
@@ -491,10 +504,19 @@ def _ik_problem(scene: Scene, q0: np.ndarray, limits: Limits):
         )
 
     floors = scene.pair_floors(limits)
+    pad = limits.margin + SOLVER_PAD
+    tf = np.full(len(scene.table_geoms), pad) if table_floor is None else np.asarray(table_floor, float)
+    full = [g for g, f in zip(scene.table_geoms, tf, strict=True) if f == pad]
     mink_limits = [
         mink.ConfigurationLimit(m),
         mink.VelocityLimit(m, {m.joint(j).name: limits.v_max for j in arm_jnt}),
-        avoid([(scene.table_geoms, [scene.table_geom])], limits.margin + SOLVER_PAD),  # R12
+        *([avoid([(full, [scene.table_geom])], pad)] if full else []),  # R12
+        # R22: a geom under the margin at the real path start keeps its own floor (one limit each: there are few)
+        *(
+            avoid([([g], [scene.table_geom])], f)
+            for g, f in zip(scene.table_geoms, tf, strict=True)
+            if f != pad
+        ),
         # R14: one limit per floor group (body_min for all but the ALLOWED_BODY_PAIRS)
         *(
             avoid(
@@ -520,7 +542,8 @@ def solve_path(
     """Geometric arm path from the full qpos q0 to goal_arms (14, clipped into the joint range), with mink differential
     IK: only the 14 arm dofs move, at most v_max * IK_DT per step; collision limits keep arm/hand geoms >= margin from the
     table (a pair already closer may not get closer, to first order) and every self-collision pair >= its R14 floor, all
-    with SOLVER_PAD added. If every forward attempt stalls, the same search runs from the goal to the start and is
+    with SOLVER_PAD added (R22: a geom already under the margin at the real start keeps its start distance - 0.5 mm as
+    its floor instead, in both directions). If every forward attempt stalls, the same search runs from the goal to the start and is
     reversed (R17); a reversed path that breaks the R15 start rule counts as a stall. backward_first (R20, descents:
     their forward search always stalls) swaps the order. Then shortcut smoothing (R17). All of it shares limits.wall_s.
     A candidate only: plan() re-times and verifies it densely. Returns (K, nq) samples, the first q0; info (if given)
@@ -533,13 +556,17 @@ def solve_path(
     q_goal = q0.copy()
     q_goal[scene.arm_qadr] = goal
 
+    floors = table_floors(scene, q0, limits)  # R22: from the real start, for both directions
+
     def forward():
-        return _solve_one(scene, q0, goal, limits, vias, deadline)
+        return _solve_one(scene, q0, goal, limits, vias, deadline, table_floor=floors)
 
     def backward():
         start = np.clip(q0[scene.arm_qadr], *scene.arm_range.T)
         # reversed, it ends within GOAL_TOL of the start: begin at the exact start (verified like the rest later)
-        path = np.vstack([q0, _solve_one(scene, q_goal, start, limits, vias, deadline)[::-1]])
+        path = np.vstack(
+            [q0, _solve_one(scene, q_goal, start, limits, vias, deadline, table_floor=floors)[::-1]]
+        )
         d = np.array([scene.table_distances(q) for q in path])
         if why := table_rule_violation(d, limits.margin, limits.start_min, names=scene.table_names):
             raise Refused(f"stalled: the backward path breaks the start rule: {why}")
@@ -564,7 +591,13 @@ def solve_path(
 
 
 def _solve_one(
-    scene: Scene, q0: np.ndarray, goal: np.ndarray, limits: Limits, vias: bool, deadline: float
+    scene: Scene,
+    q0: np.ndarray,
+    goal: np.ndarray,
+    limits: Limits,
+    vias: bool,
+    deadline: float,
+    table_floor: np.ndarray | None = None,
 ) -> np.ndarray:
     """One mink search q0 -> goal (14 arm values, in range): plain, then each via set. Raises Refused("solver" |
     "stalled" | "timeout")."""
@@ -573,7 +606,7 @@ def _solve_one(
     q_goal = q0.copy()
     q_goal[scene.arm_qadr] = goal
     arm_dof = scene.robot.vadr[15:29]
-    m, mink_limits, freeze = _ik_problem(scene, q0, limits)
+    m, mink_limits, freeze = _ik_problem(scene, q0, limits, table_floor)
     posture = mink.PostureTask(m, cost=1.0)
     posture.set_target(q_goal)
     # keeps the redundant arm dofs near the goal while a palm via-point leads

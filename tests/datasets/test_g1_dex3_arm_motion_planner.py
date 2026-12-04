@@ -703,6 +703,40 @@ class SceneTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         np.testing.assert_array_equal(calls[1], q_goal)  # the backward solve starts at the goal
 
+    def test_r22_floors_follow_a_start_inside_the_margin(self):
+        """R22: a table geom under the margin at the real path start gets the mink floor d_start - 0.5 mm (never lower),
+        every other geom margin + SOLVER_PAD; a path where that geom comes closer than that is refused (R15, verify)."""
+        lim = Limits()
+        pad = lim.margin + self.amp.SOLVER_PAD
+        table = TableBox.from_gap(0.20)
+        scene = self.amp.Scene(table)
+        arms = INIT92_ARMS.copy()
+        arms[6] += 0.32  # left wrist yaw: the left thumb comes to ~7.1 cm, inside the 8 cm margin
+        q0 = scene.set_state(self.state(arms), nominal_takeover())
+        d0 = scene.table_distances(q0)
+        under = d0 < pad
+        self.assertTrue(((d0 < 0.072) & (d0 > 0.07)).any())
+        floors = self.amp.table_floors(scene, q0, lim)
+        np.testing.assert_allclose(floors[under], d0[under] - 0.0005, rtol=0, atol=1e-12)
+        np.testing.assert_array_equal(floors[~under], pad)
+        # never looser than min(margin + pad, start - the R15 tolerance)
+        self.assertTrue((floors >= np.minimum(pad, d0 - 0.0005) - 1e-12).all())
+        _, mink_limits, _ = self.amp._ik_problem(scene, q0, lim, floors)
+        _, plain, _ = self.amp._ik_problem(scene, q0, lim)
+        self.assertEqual(len(mink_limits) - len(plain), int(under.sum()))  # one extra limit per relaxed geom
+        g = int(np.argmin(d0))
+        closer = None
+        for j in range(14):  # an arm step that brings that geom 1 mm or more closer than its start
+            for step in (0.02, -0.02):
+                q = q0.copy()
+                q[scene.arm_qadr[j]] += step
+                if scene.table_distances(q)[g] < d0[g] - 0.001 and scene.self_collision(q, lim) is None:
+                    closer = q[scene.arm_qadr]
+        self.assertIsNotNone(closer)
+        path = retime(np.array([arms, closer]), lim.v_max, lim.a_max, lim.hold_s)
+        with self.assertRaisesRegex(Refused, "^verify: table rule"):
+            self.amp.verify(scene, q0, path, np.zeros((len(path), 14)), lim)
+
     def test_plan_refusal_is_result_not_exception(self):
         state = replace(self.state(self.STANCE), age_s=0.5)
         res = self.amp.plan(self.request(state, INIT92_ARMS, TableBox.from_gap(0.20), "startup"))
