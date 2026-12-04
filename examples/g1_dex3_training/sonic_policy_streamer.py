@@ -66,6 +66,7 @@ if TYPE_CHECKING or _zmq_available:
     import zmq
 
 try:
+    from .arm_motion_planner import table_problems
     from .eval_session import (
         HandoverDetector,
         ask_verdict,
@@ -92,6 +93,7 @@ try:
         max_arm_speed,
         measured_ref as measured_ref,  # re-exported for the tests
         observation_state,
+        parse_table,
         say,
         sonic46_state,
         ticks,
@@ -106,6 +108,7 @@ try:
         write_done,
     )
 except ImportError:
+    from arm_motion_planner import table_problems
     from eval_session import (
         HandoverDetector,
         ask_verdict,
@@ -132,6 +135,7 @@ except ImportError:
         max_arm_speed,
         measured_ref as measured_ref,  # re-exported for the tests
         observation_state,
+        parse_table,
         say,
         sonic46_state,
         ticks,
@@ -850,7 +854,57 @@ def main():
     )
     for name in ("encoder-model", "observation-config", "robot-xml"):
         p.add_argument(f"--{name}", type=Path, help="--action-space joint28: as for prepare_sonic_dataset.py")
+    p.add_argument(
+        "--plan-server",
+        metavar="tcp://WS:5591",
+        help="table-safe plan mode (with --init-pose and --table): after the POSE switch on the planner token, every "
+        "arm and hand move (to the init pose, between trials, the descent) is planned, verified and sim-gated by "
+        "arm_motion_service.py on this address; a refusal holds at an operator gate (Enter = retry)",
+    )
+    p.add_argument(
+        "--init-pose",
+        type=Path,
+        help="--plan-server: init pose .npz (make_init_pose.py), the pose between trials",
+    )
+    p.add_argument(
+        "--table",
+        metavar="NEAR_X,TOP_Z[,Y,WIDTH,DEPTH]",
+        help="--plan-server: the table box in metres in the take-over frame (measured with the robot standing at "
+        "take-over; supported gap >= 0.20 m)",
+    )
+    p.add_argument(
+        "--debug-cut",
+        metavar="PHASE:MODE",
+        help="sim only (needs --gate-dir): after 25 ticks of the backend phase PHASE, cut the stream; MODE exit = close "
+        "the sockets and exit, kill = SIGKILL this process, drop = close the PUB socket and stay alive",
+    )
     a = p.parse_args()
+    if a.debug_cut is not None:
+        phase, _, mode = a.debug_cut.rpartition(":")
+        if a.gate_dir is None or not phase or mode not in ("exit", "kill", "drop"):
+            p.error("--debug-cut PHASE:MODE (MODE exit, kill or drop) is for sims only and needs --gate-dir")
+    plan_mode = [a.plan_server, a.init_pose, a.table]
+    if any(plan_mode):
+        if not all(plan_mode):
+            p.error("--plan-server, --init-pose and --table go together")
+        if (
+            a.startup_tokens
+            or a.ready_pose
+            or a.start == "planner"
+            or a.backend != "sonic"
+            or a.handoff_blend_s <= 0
+            or a.max_token_step > 0
+        ):
+            p.error(
+                "--plan-server excludes --startup-tokens, --ready-pose, --start planner and --max-token-step (the "
+                "played tokens must be the gated ones) and needs --backend sonic and --handoff-blend-s > 0"
+            )
+        try:
+            a.table = parse_table(a.table)
+        except (TypeError, ValueError) as e:
+            p.error(f"--table: {e}")
+        if bad := table_problems(a.table):
+            p.error(f"--table: {'; '.join(bad)}")
     if a.trials is not None:
         if a.trials < 1 or a.session_dir is None or a.log:
             p.error("--trials needs --session-dir and a count >= 1 (it replaces --log)")
@@ -1077,13 +1131,13 @@ def main():
                 with backend.holding():
                     gate(f"ready.{trial}", a.gate_dir, f"trial {trial + 1}/{a.trials}: ", consume=True)
             else:
-                backend.take_over(trial, a.trials)
-                if (
-                    getattr(backend, "ready", None) is not None
-                ):  # session start: raise to the ready pose first
-                    backend.raise_to_ready(
-                        "[streamer] clear the space over the table, then press Enter to raise the arm to the ready pose"
-                    )
+                backend.take_over(trial, a.trials)  # --plan-server: ends at the init pose
+                if getattr(backend, "ready", None) is not None or getattr(backend, "init", None) is not None:
+                    if getattr(backend, "init", None) is None:  # session start: raise to the ready pose first
+                        backend.raise_to_ready(
+                            "[streamer] clear the space over the table, then press Enter to raise the arm to the ready "
+                            "pose"
+                        )
                     with backend.holding():
                         gate(f"ready.{trial}", a.gate_dir, f"trial {trial + 1}/{a.trials}: ", consume=True)
             start_trial_input(a.gate_dir, trial)
@@ -1184,7 +1238,10 @@ def main():
                 flush=True,
             )
         # --ready-pose: every trial ends at the ready pose (the session end lowers the arm once, after the last verdict)
-        backend.finish(to_ready=trial is not None and getattr(backend, "ready", None) is not None)
+        backend.finish(
+            to_ready=trial is not None
+            and (getattr(backend, "ready", None) is not None or getattr(backend, "init", None) is not None)
+        )
         return episode_end, frames
 
     def run_episode_or_hand_back(trial: int | None) -> tuple[str, list]:

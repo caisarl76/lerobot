@@ -1,0 +1,421 @@
+"""SonicBackend plan mode (--plan-server): one sender, verified motions only, plan-mode cleanup. No mink: fake publisher,
+robot state, plan client and Enter. Ticks are real (20 ms), so paths are kept short."""
+
+import _thread
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+HERE = Path(__file__).parents[2] / "examples" / "g1_dex3_training"
+sys.path.insert(0, str(HERE))
+import sonic_policy_streamer as sps  # noqa: E402
+import stream_backends as sb  # noqa: E402
+from arm_motion_planner import TableBox, Takeover  # noqa: E402
+from sonic_targets import NOMINAL_BODY  # noqa: E402
+
+HDR = len(b"pose") + sb.HEADER_SIZE
+TOKEN0 = np.zeros(64, np.float32)  # the held token at the start of every test
+PLANNER = np.full(64, -0.5, np.float32)
+CLOSED = np.full(14, 0.8, np.float32)
+INIT_ARMS = np.linspace(-0.3, 0.3, 14)
+INIT_HANDS = np.full(14, 0.3)
+FORBIDDEN = {"blend out", "to ready", "lower", "table shutdown", "hold rest"}
+
+
+def decode(msg: bytes):
+    if not msg.startswith(b"pose"):
+        return None, None
+    p = msg[HDR:]
+    token = np.frombuffer(p[:256], "<f4").copy()
+    hands = np.r_[np.frombuffer(p[264:292], "<f4"), np.frombuffer(p[292:320], "<f4")]
+    return token, hands
+
+
+class FakePub:
+    """Records every message; flags two senders inside send() at once."""
+
+    def __init__(self):
+        self.log, self.busy, self.overlap, self.closed = [], False, False, False
+
+    def send(self, msg):
+        if self.closed:
+            raise RuntimeError("send on a closed socket")
+        if self.busy:
+            self.overlap = True
+        self.busy = True
+        time.sleep(0.001)  # widens the window an overlapping sender would hit
+        token, hands = decode(msg)
+        self.log.append(
+            {
+                "t": time.monotonic(),
+                "thread": threading.get_ident(),
+                "phase": "holding" if token is not None else "command",  # main-thread sends: set by record()
+                "token": token,
+                "hands": hands,
+                "msg": msg,
+            }
+        )
+        self.busy = False
+
+    def close(self):
+        self.closed = True
+
+    def poses(self):
+        return [e for e in self.log if e["token"] is not None]
+
+
+def base_msg():
+    body = np.asarray(NOMINAL_BODY, float).copy()
+    body[15:29] = 0.1
+    return {
+        "body_q": body,
+        "left_hand_q": CLOSED[:7].tolist(),
+        "right_hand_q": CLOSED[7:].tolist(),
+        "base_quat": np.array([1.0, 0, 0, 0]),
+    }
+
+
+class FakeState:
+    """latest(): a fresh message unless frozen; the measured hands follow the backend's last hand command (R3)."""
+
+    def __init__(self):
+        self.msg, self.t, self.frozen, self.backend = base_msg(), None, False, None
+
+    def latest(self):
+        if not self.frozen:
+            self.t = time.monotonic()
+            if self.backend is not None and self.backend.last_hands is not None:
+                h = np.asarray(self.backend.last_hands, float)
+                self.msg = {**self.msg, "left_hand_q": h[:7].tolist(), "right_hand_q": h[7:].tolist()}
+        return self.msg
+
+    def age(self):
+        return float("inf") if self.t is None else time.monotonic() - self.t
+
+    def change(self, idx, delta):
+        body = self.msg["body_q"].copy()
+        body[idx] += delta
+        self.msg = {**self.msg, "body_q": body}
+
+
+def reply(req, n=6, gated=True):
+    """A gated reply for req: hands kind = straight hand rows, tokens (0, 64); arm kind = marker tokens 1.0..1.1."""
+    cmd = np.asarray(req["state"]["hands_cmd"], np.float32)
+    if req["kind"] == "hands":
+        hands = np.linspace(cmd, np.asarray(req["goal"], np.float32), n)
+        tokens = np.zeros((0, 64), np.float32)
+    else:
+        hands = np.tile(cmd, (n, 1))
+        tokens = np.linspace(1.0, 1.1, n)[:, None] * np.ones(64, np.float32)
+    stats = {"gated": True} if gated else {}
+    return {"request_id": 1, "ok": True, "reason": "ok", "arms": np.zeros((n, 14)), "hands": hands,
+            "tokens": tokens, "fps": 30.0, "stats": stats}  # fmt: skip
+
+
+REFUSED = {"request_id": 1, "ok": False, "reason": "gate: too close", "stats": {}}
+
+
+class FakeClient:
+    """script items (delay_s, reply | callable(req) | None, hook | None); an empty script answers with reply()."""
+
+    def __init__(self, *script):
+        self.script, self.calls = list(script), []
+
+    def plan(self, **req):
+        self.calls.append({**req, "t": time.monotonic()})
+        delay, rep, hook = self.script.pop(0) if self.script else (0.05, reply, None)
+        if hook:
+            hook()
+        time.sleep(delay)
+        return rep(req) if callable(rep) else rep
+
+    def _close(self):
+        pass
+
+
+def operator(*actions):
+    """enter_pressed stand-in: ("enter" | "ctrl-c", after_s) per operator gate, in order."""
+    queue, t0 = list(actions), [None]
+
+    def pressed(pending):
+        what, after = queue[0]
+        t0[0] = t0[0] or time.monotonic()
+        if time.monotonic() - t0[0] < after:
+            return False
+        queue.pop(0)
+        t0[0] = None
+        if what == "ctrl-c":
+            raise KeyboardInterrupt
+        return True
+
+    return pressed
+
+
+@pytest.fixture
+def rig(tmp_path, monkeypatch):
+    def make(client, *actions, init_hands=INIT_HANDS, gate_dir=None, cut=None):
+        np.savez(tmp_path / "init.npz", arms=INIT_ARMS, hands=init_hands)
+        a = SimpleNamespace(
+            action_space="sonic78", max_token_step=0.0, ready_pose=None, gate_dir=gate_dir, handoff_blend_s=0.1,
+            end="planner", start="standing", plan_server="tcp://ws:5591", init_pose=tmp_path / "init.npz",
+            table=TableBox(0.30, 0.80), debug_cut=cut,
+        )  # fmt: skip
+        pub, state = FakePub(), FakeState()
+
+        def record(token, hands, phase, *_):
+            pub.log[-1]["phase"] = phase
+
+        be = sb.SonicBackend(a, pub, state, record, 30.0, None)
+        state.backend = be
+        be.make_client = lambda: client
+        be.takeover = Takeover.from_msg(state.msg)
+        be.stance_arms = state.msg["body_q"][15:29].copy()
+        be.last_sent, be.last_hands, be.pose, be.planner = TOKEN0.copy(), CLOSED.copy(), True, PLANNER
+        be.rest_token, be.rest_hands = TOKEN0.copy(), CLOSED.copy()
+        monkeypatch.setattr(sb, "enter_pressed", operator(*actions))
+        return be, pub, state
+
+    return make
+
+
+def max_gap(entries):
+    t = [e["t"] for e in entries]
+    return max(np.diff(t)) if len(t) > 1 else 0.0
+
+
+def only_held(pub):
+    return all(np.array_equal(e["token"], TOKEN0) for e in pub.poses())
+
+
+def test_single_sender_and_no_gaps(rig):
+    client = FakeClient(*[(0.3, reply, None)] * 3)
+    be, pub, _ = rig(client, ("enter", 0.1))
+    be.finish(to_ready=True)
+    assert not pub.overlap
+    poses = pub.poses()
+    first_gate = next(i for i, e in enumerate(poses) if e["phase"] == "hold for operator")
+    assert max_gap(poses[first_gate:]) <= 0.030
+    assert {e["thread"] for e in poses if e["phase"] == "holding"} - {
+        threading.get_ident()
+    }  # RPC holds: own thread
+    assert [c["kind"] for c in client.calls] == ["hands", "return", "hands"]
+    assert be.at_ready and np.allclose(be.rest_hands, INIT_HANDS)
+
+
+def test_refusal_goes_back_to_gate_and_keeps_sending(rig):
+    client = FakeClient((0.1, REFUSED, None), (0.1, reply, None))
+    be, pub, _ = rig(client, ("enter", 0.5))
+    be.plan_motion("startup", INIT_ARMS)
+    assert len(client.calls) == 2
+    poses = pub.poses()
+    gate = [e for e in poses if e["phase"] == "hold for operator"]
+    assert gate[-1]["t"] - gate[0]["t"] >= 0.4 and all(np.array_equal(e["token"], TOKEN0) for e in gate)
+    assert gate[0]["t"] > client.calls[0]["t"] and gate[-1]["t"] < client.calls[1]["t"]
+    assert [e for e in poses if e["phase"] == "startup"]
+    assert max_gap(poses) <= 0.030 and not pub.overlap
+    assert np.allclose(be.rest_token, 1.1)
+
+
+@pytest.mark.parametrize("rep", [None, reply({"kind": "hands", "state": {"hands_cmd": CLOSED}, "goal": np.zeros(14)},
+                                             gated=False)])  # fmt: skip
+def test_timeout_not_played(rig, rep, capsys):
+    """A timeout (None) or a reply without stats["gated"] is not played: operator gate on the held token."""
+    be, pub, _ = rig(FakeClient((0.05, rep, None)), ("ctrl-c", 0.2))
+    with pytest.raises(KeyboardInterrupt):
+        be.plan_motion("hands", np.zeros(14))
+    assert only_held(pub) and [e for e in pub.poses() if e["phase"] == "hold for operator"]
+    assert ("no reply" if rep is None else "not gated") in capsys.readouterr().out
+
+
+def test_stale_on_arrival_refused(rig, capsys):
+    be, pub, state = rig(None, ("ctrl-c", 0.1))
+    client = FakeClient((0.3, reply, lambda: setattr(state, "frozen", True)))
+    be.make_client = lambda: client
+    with pytest.raises(KeyboardInterrupt):
+        be.plan_motion("hands", np.zeros(14))
+    assert len(client.calls) == 1 and only_held(pub)
+    assert "stale" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("n_drift, n_calls", [(4, 2), (2, 1)])
+def test_replans_when_arm_moved_vs_request_state(rig, n_drift, n_calls):
+    """Slow sag: 0.02 rad per message; judged against the request's state (0.08 > 0.05), not the previous message."""
+    be, pub, state = rig(None)
+
+    def drift():
+        for _ in range(n_drift):
+            state.change(16, 0.02)
+            time.sleep(0.02)
+
+    client = FakeClient((0.1, reply, drift))
+    be.make_client = lambda: client
+    be.plan_motion("startup", INIT_ARMS)
+    assert len(client.calls) == n_calls
+    assert [e for e in pub.poses() if e["phase"] == "startup"]
+
+
+@pytest.mark.parametrize("what", ["leg", "tilt"])
+def test_replans_when_body_changed(rig, what):
+    be, _, state = rig(None)
+
+    def change():
+        if what == "leg":
+            state.change(0, 0.08)
+        else:
+            h = np.radians(2.0) / 2
+            state.msg = {**state.msg, "base_quat": np.array([np.cos(h), 0, np.sin(h), 0])}
+
+    client = FakeClient((0.1, reply, change))
+    be.make_client = lambda: client
+    be.plan_motion("startup", INIT_ARMS)
+    assert len(client.calls) == 2
+
+
+def test_moved_since_takeover_refused_locally(rig, capsys):
+    client = FakeClient()
+    be, pub, state = rig(client, ("ctrl-c", 0.1))
+    state.change(0, 0.12)
+    with pytest.raises(KeyboardInterrupt):
+        be.plan_motion("return", INIT_ARMS)
+    assert client.calls == [] and only_held(pub)
+    assert "re-measure" in capsys.readouterr().out
+
+
+def test_trial_end_order(rig):
+    client = FakeClient()
+    be, pub, _ = rig(client, ("enter", 0.2))
+    be.finish(to_ready=True)
+    hands1, ret, hands2 = client.calls
+    gate = [e for e in pub.poses() if e["phase"] == "hold for operator"]
+    assert gate and gate[-1]["t"] - gate[0]["t"] >= 0.15 and gate[-1]["t"] < hands1["t"]
+    # hand path: goal open, from the held (closed) hands, arm token held
+    assert (
+        hands1["kind"] == "hands"
+        and np.allclose(hands1["goal"], 0)
+        and np.allclose(hands1["state"]["hands_cmd"], CLOSED)
+    )
+    hand_rows = [e for e in pub.poses() if e["phase"] == "hands" and e["t"] < ret["t"]]
+    assert hand_rows and all(np.array_equal(e["token"], TOKEN0) for e in hand_rows)
+    # measured hands open, then the arm path with the hands held open
+    assert ret["kind"] == "return" and np.allclose(ret["goal"], INIT_ARMS)
+    assert np.allclose(ret["state"]["hands_cmd"], 0) and np.allclose(ret["state"]["hands_meas"], 0, atol=0.1)
+    assert np.array_equal(ret["held_token"], TOKEN0)
+    blend = [e for e in pub.poses() if e["phase"] == "return blend"]
+    assert len(blend) == 25 and all(np.allclose(e["hands"], 0) for e in blend)
+    assert np.allclose(blend[0]["token"], 1.0 / 25) and np.allclose(blend[-1]["token"], 1.0)
+    path = [e for e in pub.poses() if e["phase"] == "return"]
+    assert path and np.allclose(path[-1]["token"], 1.1)
+    # then the hands to the init hands, arm token = the last path row
+    assert hands2["kind"] == "hands" and np.allclose(hands2["goal"], INIT_HANDS)
+    assert np.allclose(hands2["held_token"], 1.1) and hands2["t"] > path[-1]["t"]
+
+
+def test_init_hands_open_skips_the_last_hand_path(rig):
+    client = FakeClient()
+    be, _, _ = rig(client, ("enter", 0.0), init_hands=np.zeros(14))
+    be.finish(to_ready=True)
+    assert [c["kind"] for c in client.calls] == ["hands", "return"]
+
+
+def test_ctrl_c_during_rpc(rig):
+    client = FakeClient((0.5, reply, _thread.interrupt_main))
+    be, pub, _ = rig(client)
+    with pytest.raises(KeyboardInterrupt):
+        be.plan_motion("hands", np.zeros(14))
+    n = len(pub.log)
+    time.sleep(0.1)
+    assert len(pub.log) == n  # the holding thread was joined
+    assert only_held(pub) and not [e for e in pub.poses() if e["phase"] == "hands"]
+
+
+def test_cleanup_never_uses_unverified_moves(rig):
+    client = FakeClient((0.05, REFUSED, None))
+    be, pub, _ = rig(client, ("enter", 0.0), ("ctrl-c", 0.1), ("enter", 0.1))
+    with pytest.raises(KeyboardInterrupt):
+        be.finish(to_ready=True)
+    n_before, calls_before = len(pub.log), len(client.calls)
+    be.finish()
+    assert not FORBIDDEN & {e["phase"] for e in pub.log}
+    cleanup = pub.log[n_before:]
+    assert cleanup[0]["phase"] == "hold for operator"
+    assert [c["kind"] for c in client.calls[calls_before:]] == ["hands", "descent"]
+    assert np.allclose(client.calls[-1]["goal"], be.stance_arms)
+    poses = [e for e in cleanup if e["token"] is not None]
+    assert poses[-1]["phase"] == "handback blend" and np.allclose(poses[-1]["token"], PLANNER)
+    assert cleanup[-1]["msg"] == sb.command_message(start=True, planner=True) and not be.pose
+
+
+def test_second_ctrl_c_in_cleanup_stops_sending(rig, capsys):
+    client = FakeClient()
+    be, pub, _ = rig(client, ("ctrl-c", 0.1))
+    with pytest.raises(KeyboardInterrupt):
+        be.finish()
+    n = len(pub.log)
+    time.sleep(0.1)
+    assert len(pub.log) == n and not be.pose and client.calls == []
+    assert not [e for e in pub.log if e["token"] is None]  # no stop and no PLANNER command
+    out = capsys.readouterr().out
+    assert "stopped sending" in out and "PLANNER" not in out
+
+
+def test_gate_dir_refusals_raise_after_three_gates(rig):
+    """R2: sims have no operator: three gate retries, then RuntimeError; inside descend() it is a forced exit."""
+    client = FakeClient(*[(0.0, REFUSED, None)] * 8)
+    be, pub, _ = rig(client, gate_dir=Path("/nonexistent"))
+    with pytest.raises(RuntimeError, match="plan refused: .*too close"):
+        be.descend()
+    assert len(client.calls) == 4 and not be.pose
+    assert not [e for e in pub.log if e["token"] is None]
+
+
+@pytest.mark.parametrize("mode", ["drop", "exit", "kill"])
+def test_debug_cut_modes(rig, monkeypatch, mode):
+    killed = []
+    monkeypatch.setattr(sb.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    be, pub, _ = rig(None, gate_dir=Path("/nonexistent"), cut=f"hands:{mode}")
+    for _ in range(3):
+        be.send(TOKEN0, CLOSED, "hold for operator")
+    if mode == "kill":
+        for _ in range(25):
+            be.send(TOKEN0, CLOSED, "hands")
+        assert killed == [(sb.os.getpid(), signal.SIGKILL)]
+    elif mode == "exit":
+        with pytest.raises(SystemExit) as e:
+            for _ in range(30):
+                be.send(TOKEN0, CLOSED, "hands")
+        assert pub.closed and e.value.code in (0, None) and len(pub.log) == 28 and not be.pose
+    else:
+        t = threading.Thread(
+            target=lambda: [be.send(TOKEN0, CLOSED, "hands") for _ in range(30)], daemon=True
+        )
+        t.start()
+        time.sleep(0.3)
+        assert pub.closed and t.is_alive() and len(pub.log) == 28
+
+
+def cli_error(monkeypatch, capsys, *args) -> str:
+    """The parser's error message (exit 2) for these arguments; never an unknown-flag error."""
+    monkeypatch.setattr(sys, "argv", ["sonic_policy_streamer.py", *args])
+    with pytest.raises(SystemExit) as e:
+        sps.main()
+    err = capsys.readouterr().err
+    assert e.value.code == 2 and "unrecognized" not in err
+    return err
+
+
+def test_debug_cut_needs_gate_dir(monkeypatch, capsys):
+    assert "--gate-dir" in cli_error(monkeypatch, capsys, "--debug-cut", "hands:exit")
+
+
+def test_cli_exclusions(monkeypatch, capsys, tmp_path):
+    plan = ["--plan-server", "tcp://ws:5591", "--init-pose", str(tmp_path / "i.npz")]
+    assert "excludes" in cli_error(monkeypatch, capsys, *plan, "--table", "0.3,0.8", "--ready-pose", "r.npz")
+    assert "go together" in cli_error(monkeypatch, capsys, *plan)
+    assert "not metres" in cli_error(monkeypatch, capsys, *plan, "--table", "30,80")  # cm by mistake
+    assert "excludes" in cli_error(monkeypatch, capsys, *plan, "--table", "0.3,0.8", "--start", "planner")

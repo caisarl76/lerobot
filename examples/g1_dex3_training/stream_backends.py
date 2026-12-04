@@ -19,9 +19,11 @@ record(token, hands, phase, t_ep, k, chunk_t0, joint_ref) is the streamer's per-
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import os
 import select
+import signal
 import struct
 import sys
 import threading
@@ -32,10 +34,14 @@ from pathlib import Path
 import numpy as np
 
 try:
+    from .arm_motion_planner import Limits, RobotState, TableBox, Takeover, state_problems
+    from .make_init_pose import load_init_pose
     from .sonic_targets import NOMINAL_BODY
     from .sonic_token_stream import ChunkResampler
     from .wbc_common import WAIST, pack_joint_message
 except ImportError:
+    from arm_motion_planner import Limits, RobotState, TableBox, Takeover, state_problems
+    from make_init_pose import load_init_pose
     from sonic_targets import NOMINAL_BODY
     from sonic_token_stream import ChunkResampler
     from wbc_common import WAIST, pack_joint_message
@@ -58,6 +64,19 @@ RIGHT_SWAP = np.array(
     [0, 1, 2, 5, 6, 3, 4]
 )  # an involution: the same permutation converts in both directions
 RIGHT_ORDER = np.arange(7)
+
+# --plan-server (plan mode): spec 2026-12-03-g1-mink-table-safe-arm-motion-design.md, "Execution contract"
+PLAN_BLEND_TICKS = 25  # 0.5 s linear token blend into a path, hands held: closed_loop_gate.start (BLEND_S)
+PLAN_CHANGE_RAD = 0.05  # on arrival: a body or hand joint moved this much since the request -> plan again
+PLAN_CHANGE_TILT_DEG = 1.0
+PLAN_TRIES = 3  # plans per operator gate while the robot keeps moving
+PLAN_GATE_DIR_GATES = 3  # R2: --gate-dir runs (no operator) pass this many refusal gates, then RuntimeError
+HANDS_SETTLE_TICKS = 100  # <= 2 s for the measured hands to reach the end of a hand path
+HANDS_SETTLED = 0.1  # rad
+DEBUG_CUT_TICKS = 25
+FORCED_EXIT = (
+    "[streamer] forced exit: streamer stopped sending; what the deploy does next needs a separate check"
+)
 
 
 # ---------------------------------------------------------------- deploy wire format
@@ -111,7 +130,9 @@ def sonic46_state(msg: dict) -> np.ndarray:
     right leg 6+6, waist 3, left and right arm 7+7, left and right hand 7+7, projected gravity 3 (world [0, 0, -1] in the
     pelvis frame from the IMU base_quat w, x, y, z, as gear_sonic compute_projected_gravity)."""
     body = np.asarray(msg["body_q"], np.float64)
-    left, right = (np.asarray(msg[k], np.float64)[OFFICIAL_HAND_ORDER] for k in ("left_hand_q", "right_hand_q"))
+    left, right = (
+        np.asarray(msg[k], np.float64)[OFFICIAL_HAND_ORDER] for k in ("left_hand_q", "right_hand_q")
+    )
     quat = np.asarray(msg["base_quat"], np.float64)
     w, x, y, z = quat / np.linalg.norm(quat)
     gravity = [2 * (w * y - x * z), -2 * (y * z + w * x), 2 * (x * x + y * y) - 1]
@@ -219,6 +240,28 @@ def flush_stdin() -> None:
             termios.tcflush(sys.stdin, termios.TCIFLUSH)
 
 
+def parse_table(text: str) -> TableBox:
+    """--table NEAR_X,TOP_Z[,Y,WIDTH,DEPTH]: the table box in metres in the take-over frame."""
+    vals = [float(v) for v in text.split(",")]
+    if not 2 <= len(vals) <= 5:
+        raise ValueError("--table needs NEAR_X,TOP_Z[,Y,WIDTH,DEPTH] (metres)")
+    return TableBox(*vals)
+
+
+def _up(quat) -> np.ndarray:
+    """World up in the pelvis frame, from base_quat w, x, y, z."""
+    w, x, y, z = np.asarray(quat, float) / np.linalg.norm(quat)
+    return np.array([2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)])
+
+
+def plan_state_changed(s0: RobotState, s1: RobotState) -> bool:
+    """Arrival re-check against the request's state (not the previous message: a slow sag adds up): any body joint
+    (legs, waist, arms) or measured hand joint by more than 0.05 rad, or the gravity direction by more than 1 deg."""
+    joints = max(np.abs(s1.body_q - s0.body_q).max(), np.abs(s1.hands_meas - s0.hands_meas).max())
+    tilt = np.degrees(np.arccos(np.clip(_up(s0.base_quat) @ _up(s1.base_quat), -1.0, 1.0)))
+    return bool(joints > PLAN_CHANGE_RAD or tilt > PLAN_CHANGE_TILT_DEG)
+
+
 def load_ready(path: Path) -> tuple[np.ndarray, np.ndarray]:
     """--ready-pose .npz from make_ready_pose.py: the recorded SONIC token (64) and Dex3 hand targets (14) of a ready
     pose, hand over the table (the 10-19 handover recordings return there between attempts)."""
@@ -281,6 +324,15 @@ class SonicBackend:
         self.stance: tuple[np.ndarray, np.ndarray] | None = (
             None  # the take-over rest pose, for the session end
         )
+        # --plan-server: every arm and hand move after the POSE switch is planned, verified and sim-gated by
+        # arm_motion_service; init = (arms, hands) of --init-pose, the pose between trials
+        init_pose = getattr(a, "init_pose", None)
+        self.init = load_init_pose(init_pose) if init_pose else None
+        self.takeover: Takeover | None = None  # legs and yaw measured at the POSE switch (the table frame)
+        self.stance_arms: np.ndarray | None = None  # arms measured at the POSE switch: the descent goal
+        cut = getattr(a, "debug_cut", None)
+        self.cut = cut.rsplit(":", 1) if cut else None  # --debug-cut PHASE:MODE (sims)
+        self.cut_phase, self.cut_n = None, 0
 
     def send(self, token, hands, phase, t_ep=-1.0, k=-1, chunk_t0=np.nan, joint_ref=None):
         token = np.asarray(token, np.float32)
@@ -295,6 +347,26 @@ class SonicBackend:
         self.pub.send(pose_message(token, hands, self.frame))
         self.frame += 1
         self.record(token, hands, phase, t_ep, k, chunk_t0, joint_ref)
+        if self.cut is not None:
+            self.cut_n = self.cut_n + 1 if phase == self.cut_phase else 1
+            self.cut_phase = phase
+            if phase == self.cut[0] and self.cut_n == DEBUG_CUT_TICKS:
+                self._debug_cut(self.cut[1])
+
+    def _debug_cut(self, mode: str):
+        """--debug-cut (sims only): cut the stream like a crash (kill), a clean exit (exit) or a dead link (drop)."""
+        say(f"[streamer] debug cut: {mode} after {DEBUG_CUT_TICKS} ticks of {self.cut[0]!r}")
+        if mode == "kill":
+            os.kill(os.getpid(), signal.SIGKILL)
+            return  # only reached with a patched os.kill (tests)
+        self.pose = False  # nothing more is sent: no cleanup either
+        self.pub.close()
+        if mode == "exit":
+            with contextlib.suppress(AttributeError):
+                self.state.sock.close()
+            raise SystemExit(0)
+        while True:  # drop: the process stays alive and sends nothing
+            time.sleep(3600)
 
     def _play(self, toks, hands, phase):
         """A 30 Hz table path (startup or its reverse), look-ahead interpolated to 50 Hz."""
@@ -332,15 +404,24 @@ class SonicBackend:
             if planner.shape != (64,):
                 raise RuntimeError("no 64D token_state from the deploy for the gradual handoff")
             self.planner = planner
+            hands0 = self.zero_h
+            if self.init is not None:  # plan mode: hold the hands where they are; a hand path opens them
+                hands0 = self.rest_hands = observation_state(self.state.latest())[14:].copy()
             for _ in ticks(50):
-                self.send(planner, self.zero_h, "planner token")
+                self.send(planner, hands0, "planner token")
+            if self.init is not None:  # the take-over frame, measured at the POSE switch (never nominal)
+                msg = self.state.latest()
+                if self.state.age() > Limits.max_age_s:
+                    raise RuntimeError(f"robot state {self.state.age():.2f} s old at the take-over")
+                self.takeover = Takeover.from_msg(msg)
+                self.stance_arms = np.array(msg["body_q"], float)[15:29]
             self.pub.send(command_message(start=True, planner=False))
             self.pose = True
             n = int(a.handoff_blend_s * 50)
             # table startup: switch into the table-safe arm path instead of NVIDIA's standing token, whose hands rise
             # to ~0.8 m, 0.3 m forward (into an 80 cm table)
             target = LATENT_INITIAL_MOTION_TOKEN if startup is None else startup["tokens"][0]
-            if a.start == "planner":  # rest on the planner stance itself: no standing token, no table path
+            if a.start == "planner" or self.init is not None:  # rest on the planner stance itself (no jump)
                 self.rest_token, n = planner.copy(), 0
             for i in ticks(n):
                 w = (i + 1) / n
@@ -354,6 +435,8 @@ class SonicBackend:
             self.pose = True
         self.stance = (self.rest_token.copy(), self.rest_hands.copy())
         print("[streamer] command: POSE mode (streamed tokens)", flush=True)
+        if self.init is not None:
+            self.to_init("startup")
 
     def wait_tick(self):
         self.send(self.rest_token, self.rest_hands, "wait first chunk")
@@ -479,8 +562,19 @@ class SonicBackend:
     def finish(self, to_ready: bool = False):
         """End of an episode. to_ready (--ready-pose, all but the last trial): hold, then go to the ready pose and stay
         in POSE mode. Otherwise (and at the session end): hold, back to the take-over rest pose, hand back."""
-        a, startup = self.a, self.startup
+        startup = self.startup
         say(f"[streamer] token slew limit active on {self.slewed} ticks so far")
+        if self.init is not None:  # plan mode: planned, verified motions only (never the moves below)
+            if not to_ready:
+                self.descend()
+            elif self.hold_for_operator(
+                "[streamer] holding the current pose: clear the space, then press Enter to open the hands and "
+                "return to the initial pose (Ctrl-C = stop)"
+            ):
+                self.to_init("return")
+            else:
+                raise KeyboardInterrupt  # the session cleanup (descend) starts at its own operator gate
+            return
         if to_ready and self.ready is not None:
             if not self.hold_for_operator(
                 "[streamer] holding the current pose: press Enter to move to the ready pose (hand over the table)"
@@ -521,6 +615,10 @@ class SonicBackend:
         else:
             for _ in ticks(100):
                 self.send(rest_token, rest_hands, "hold rest")
+        self._hand_back()
+
+    def _hand_back(self):
+        a = self.a
         if a.end == "planner" and self.planner is not None:
             # hand back to the planner the way we took over: blend to the planner token recorded at the start, then
             # switch to planner mode and leave the deploy running (the operator stops it)
@@ -535,6 +633,181 @@ class SonicBackend:
             self.pub.send(command_message(start=False, planner=False))
             say("[streamer] command: stop")
         self.pose = False
+
+    # ---------------------------------------------------------------- --plan-server: verified motions only
+    # Sender rule: the main thread sends tick by tick, except inside holding() (entered only around a plan RPC), where
+    # only its thread sends the command last sent at entry.
+    def make_client(self):
+        """A fresh PlanClient (40 s timeout) per request, used only by that request's worker thread (not thread-safe).
+        Imported here: zmq + msgpack, plan mode only."""
+        try:
+            from .arm_motion_service import PlanClient
+        except ImportError:
+            from arm_motion_service import PlanClient
+        return PlanClient(self.a.plan_server)
+
+    def _measured(self) -> tuple[RobotState | None, list[str]]:
+        """The newest g1_debug state (age on our monotonic clock, measured hands in command order, the held hand
+        command) and its problems (state_problems: age, tilt, waist, legs, moved since take-over, hands settled)."""
+        msg = self.state.latest()
+        if msg is None:
+            return None, ["no robot state"]
+        st = RobotState(
+            np.array(msg["body_q"], float),
+            observation_state(msg)[14:],
+            np.array(self.last_hands, float),
+            np.array(msg["base_quat"], float),
+            self.state.age(),
+        )
+        return st, state_problems(st, Limits(), self.takeover)
+
+    def _rpc(self, req: dict):
+        """The plan RPC on a worker thread with its own client, while holding() streams the held command. Returns the
+        reply, None (timeout) or the worker's exception. Ctrl-C while waiting propagates after holding() has ended;
+        the abandoned worker times out on its own socket."""
+        box = {}
+
+        def work():
+            client = self.make_client()
+            try:
+                box["rep"] = client.plan(**req)
+            except Exception as e:  # noqa: BLE001 - reported at the operator gate
+                box["rep"] = e
+            finally:
+                client._close()
+
+        worker = threading.Thread(target=work, daemon=True)
+        with self.holding():
+            worker.start()
+            while worker.is_alive():
+                worker.join(0.05)
+        return box.get("rep")
+
+    def _try_plan(self, kind: str, goal: np.ndarray) -> str | None:
+        """Steps 1-5 of plan_motion. None once a verified motion has played, else the reason for the operator gate."""
+        for _ in range(PLAN_TRIES):
+            snap, problems = self._measured()
+            if problems:
+                return "; ".join(problems)
+            rep = self._rpc(
+                {
+                    "kind": kind,
+                    "state": {
+                        k: getattr(snap, k)
+                        for k in ("body_q", "hands_meas", "hands_cmd", "base_quat", "age_s")
+                    },
+                    "goal": goal,
+                    "table": dataclasses.asdict(self.a.table),
+                    "takeover": {"legs": self.takeover.legs, "yaw": self.takeover.yaw},
+                    "limits": dataclasses.asdict(Limits()),
+                    "held_token": self.last_sent,
+                }
+            )
+            if rep is None:
+                return "no reply from the plan service within the timeout"
+            if not isinstance(rep, dict):
+                return f"plan RPC failed: {rep!r}"
+            if not rep.get("ok"):
+                return f"plan refused: {rep.get('reason')}"
+            stats = rep.get("stats")
+            if not (
+                isinstance(stats, dict) and stats.get("gated") is True
+            ):  # R25: only closed-loop gated replies
+                return "reply not gated by the closed-loop simulation"
+            now, problems = self._measured()
+            if problems:
+                return "on arrival: " + "; ".join(problems)
+            if plan_state_changed(snap, now):
+                say(f"[streamer] {kind}: the robot moved while the plan was made: planning again")
+                continue
+            return self._play_reply(kind, rep)
+        return f"the robot kept moving while planning ({PLAN_TRIES} plans)"
+
+    def _play_reply(self, kind: str, rep: dict) -> str | None:
+        """Play a gated reply as closed_loop_gate simulated it: a 0.5 s linear blend from the held token to the first
+        row with the hands held, then the 30 Hz rows at 50 Hz (its look-ahead loop) ending on the last row. A hand path
+        plays the held token with the hand rows, then waits <= 2 s for the measured hands."""
+        try:
+            hands, fps = np.asarray(rep["hands"], np.float32), float(rep["fps"])
+            tokens = (
+                np.repeat(self.last_sent[None], len(hands), 0)
+                if kind == "hands"
+                else np.asarray(rep["tokens"], np.float32)
+            )
+            if not (
+                hands.ndim == 2
+                and hands.shape[1] == 14
+                and len(hands) >= 2
+                and tokens.shape == (len(hands), 64)
+            ) or not (np.isfinite(hands).all() and np.isfinite(tokens).all() and fps > 0):
+                raise ValueError(f"tokens {tokens.shape}, hands {hands.shape}, fps {fps}")
+        except (KeyError, TypeError, ValueError) as e:
+            return f"bad reply: {e}"
+        self._blend_to(tokens[0], self.last_hands, f"{kind} blend", n=PLAN_BLEND_TICKS)
+        n = len(tokens)
+        xs = np.r_[np.arange(0, n - 1, fps / 50), n - 1]
+        for i in ticks(len(xs)):
+            j = min(int(xs[i]), n - 2)
+            f = xs[i] - j
+            self.send(
+                tokens[j] + f * (tokens[j + 1] - tokens[j]), hands[j] + f * (hands[j + 1] - hands[j]), kind
+            )
+        self.rest_token, self.rest_hands = tokens[-1].copy(), hands[-1].copy()
+        if kind != "hands":
+            return None
+        for _ in ticks(HANDS_SETTLE_TICKS):
+            self.send(tokens[-1], hands[-1], "hands settle")
+            msg = self.state.latest()
+            if msg is not None and np.abs(observation_state(msg)[14:] - hands[-1]).max() <= HANDS_SETTLED:
+                return None
+        return "hands did not settle"
+
+    def plan_motion(self, kind: str, goal) -> None:
+        """One planned step (spec "Execution contract"): check the newest state, plan on a worker while holding,
+        re-check on arrival (stale, invalid, moved -> plan again, <= 3), play. Any failure holds at the operator gate
+        (Enter = try again). Returns only after a verified motion has played; raises KeyboardInterrupt on Ctrl-C and,
+        with --gate-dir (no operator), RuntimeError after PLAN_GATE_DIR_GATES gates (R2)."""
+        goal = np.broadcast_to(np.asarray(goal, np.float32), (14,)).copy()
+        gates = 0
+        while (reason := self._try_plan(kind, goal)) is not None:
+            say(f"[streamer] {kind}: {reason}")
+            if self.a.gate_dir is not None:
+                if gates == PLAN_GATE_DIR_GATES:
+                    raise RuntimeError(f"plan refused: {reason}")
+                gates += 1
+            if not self.hold_for_operator(
+                f"[streamer] {kind} not played ({reason}): holding. Enter = retry, Ctrl-C = stop"
+            ):
+                raise KeyboardInterrupt
+
+    def to_init(self, kind: str) -> None:
+        """Hands open, the arm path ("startup" or "return") to the init pose with the hands open, then the init hands."""
+        arms, hands = self.init
+        self.plan_motion("hands", self.zero_h)
+        self.plan_motion(kind, arms)
+        if np.any(hands != 0):
+            self.plan_motion("hands", hands)
+        self.at_ready = True
+
+    def descend(self) -> None:
+        """Plan-mode session end and error cleanup: Enter, hands open, the planned descent to the stance measured at
+        the take-over, then the planner blend and PLANNER mode. Any exception inside (a second Ctrl-C, R2's
+        RuntimeError) is a forced exit: stop sending, no stop and no PLANNER command (the real-robot exit policy is
+        open until the send-cut results)."""
+        self.at_ready = False
+        try:
+            if not self.hold_for_operator(
+                "[streamer] holding: press Enter to plan the descent (hands open, arms down to the stance); Ctrl-C = "
+                "forced exit"
+            ):
+                raise KeyboardInterrupt
+            self.plan_motion("hands", self.zero_h)
+            self.plan_motion("descent", self.stance_arms)
+            self._hand_back()
+        except BaseException:
+            say(FORCED_EXIT)
+            self.pose = False
+            raise
 
 
 class DecoupledBackend:
