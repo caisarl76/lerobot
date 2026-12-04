@@ -46,7 +46,7 @@
   | blend into an arm path | 0.5 s |
   | hand path duration | ≥ 1.0 s |
   | dense check | 200 Hz and ≤ 5 mm hand/fingertip travel |
-  | RPC timeout | 30 s (closed-loop gate, user 12-04; was 6 s by R13) |
+  | RPC timeout | 40 s (gate budget 24 s, ruling R27; was 30 s, 6 s) |
   | sender gap | ≤ 30 ms, one sender at a time |
   | path rate | 30 Hz |
 

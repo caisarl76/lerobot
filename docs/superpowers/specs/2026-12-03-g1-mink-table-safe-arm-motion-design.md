@@ -214,7 +214,7 @@ margin a 20 cm gap passed both startup (reached 2.56 cm) and descent (4.19 cm); 
   the hard limit back at 3 cm, to bring back 10–15 cm gaps and lower init poses.
 
 The kinematic checks above stay as they are, on the planned path. The plan request carries the held token (64).
-Planning may take 10–20 s while the robot holds, so the RPC timeout is 30 s. Replies say whether the gate ran (`gated`); the streamer plays only gated replies. The sim is a model of the robot:
+Planning may take 10–20 s while the robot holds, so the RPC timeout is 40 s (gate budget 24 s). Replies say whether the gate ran (`gated`); the streamer plays only gated replies. The sim is a model of the robot:
 the NVIDIA-deploy sim check (Task 8) and the robot trials judge how well it predicts.
 
 ## Execution contract (streamer side)
@@ -225,7 +225,7 @@ the NVIDIA-deploy sim check (Task 8) and the robot trials judge how well it pred
   | Phase | Sender |
   |---|---|
   | operator gate (Enter) | main thread (`hold_for_operator`) |
-  | plan RPC (hand path or arm path) | `holding()` thread; the RPC runs on a worker with a 30 s timeout |
+  | plan RPC (hand path or arm path) | `holding()` thread; the RPC runs on a worker with a 40 s timeout |
   | playing a hand path (held token, hands moving) | main thread |
   | waiting for the measured hands to settle | main thread (held command) |
   | playing an arm path (blend, path, end hold) | main thread |
