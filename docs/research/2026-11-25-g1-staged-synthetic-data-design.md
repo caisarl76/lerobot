@@ -117,7 +117,8 @@ What Stage 2 must provide for `g1_ik_abs.yaml` (env `IsaacContrib-PickPlace-Loco
 contrib `locomanip_pick_place`):
 
 - Observations `left_eef_pos` / `right_eef_pos`: `{side}_wrist_yaw_link` position, world minus env origin;
-  `left_eef_quat` / `right_eef_quat`: that link's world quaternion, (x, y, z, w), no origin term.
+  `left_eef_quat` / `right_eef_quat`: that link's world quaternion, (w, x, y, z), no origin term (corrected
+  2026-12-04 from the sample file: the observations and `states/*/root_pose` use wxyz; the action poses use xyzw).
 - Action, 32-D: `[0:7]` left wrist pose (position, quaternion xyzw), `[7:14]` right, `[14:28]` 14 hand joints in the
   interleaved order of the env's `hand_joint_names` (l_index_0, l_middle_0, l_thumb_0, r_index_0, r_middle_0,
   r_thumb_0, l_index_1, l_middle_1, l_thumb_1, r_index_1, r_middle_1, r_thumb_1, l_thumb_2, r_thumb_2; our
@@ -385,6 +386,85 @@ the deadline and then sagged by 0.5–1.8 cm. This is the tracking error of #62.
   `--dex3_right_order swap` applies only where `Sim.step()` maps the comm-slot order; do not add it to a direct replay.
 - For WS3, streams: keep grasp → lift → carry in one stream and call `finish()` only at the episode end. Resetting the
   env between subtasks would drop the held bottle.
+
+## WS2 result: source demos from the teleop episodes, assisted grasp (2026-12-04)
+
+Plan: `docs/superpowers/plans/2026-12-04-g1-ws2-source-demos.md`. **Grasp mode: assisted** (user decision,
+2026-12-04), as MoMaGen's `"grasping_mode": "assisted"`. The physical grasp is deferred to caisarl76/lerobot#66.
+Code: `arena_sonic/assisted_grasp.py`, `teleop_ref.py`, `ws2_sources.py`, `source_demo.py`,
+`autodata_tasks/g1_sonic_bottle_right.yaml`. Data: `eval/ws2_*` on the workstation, demo file
+`eval/ws2_record/bottle_right.hdf5`.
+
+**Assisted grasp.** The weld attaches when the hand's `HoldDetector` reports `touching` (a thumb link and an
+index/middle link each push above 0.5 N for 10 ticks): two-finger contact, never proximity alone. It releases when
+the sent index/middle closure falls 3 % below its peak since the attach (the handover release). The weld is
+kinematic: after every control step the bottle's pose is written as the wrist pose times the wrist-to-bottle
+transform at the attach.
+
+- Isaac Sim's SurfaceGripper was not used. On attach it moves the object along its ray by the hit distance (here
+  about 2.3 cm, from the palm point to the bottle surface), and its ray can latch onto a finger link.
+- Cost: the weld is written once per control step, so the bottle loads the arm only through finger contact in the 4
+  physics substeps between writes. A 5 kg bottle attaches but lifts only 3.1 cm: the arm sags under 49 N.
+- On the grid replays, all 6 lifted spots attach before the lift and stay attached until the release. The bottle
+  does not move in the palm frame (0.0 cm). The 10 cm miss never attaches. Physical mode (the default) is
+  bit-identical to the commit before the change.
+
+**Pipeline.** The 43 episodes of `handover_bottle_sonic78_50hz_261002` (teleop, sent `sonic78` at 50 Hz) are
+replayed open loop in token mode in `g1_sonic_handover`, after a 250-tick planner-token prefix.
+
+1. `locate`: replay with the bottle parked. The grasping hand is the one whose sent index/middle closure rises most.
+   The close tick is at 50 % of that rise. The bottle is estimated as the palm point at the close tick minus a fixed
+   palm-to-bottle offset in the pelvis-yaw frame.
+   - The offset is the median over the 6 lifted grid spots, using the bottle at placement: by the close tick the
+     fingers have already pushed it.
+   - The grid replays play the same commands with the bottle moved, so their offsets (spread about 4 cm) span the
+     window in which one motion lifts the bottle. The median sits in its middle.
+2. `record`: replay with the assisted grasp and the bottle at the estimate. If that fails, try the 8 neighbours at
+   ±1.5 cm. A try is `ok` when:
+   - the bottle is attached and its lowest point is ≥ 5 cm above the case top before the release;
+   - the palm point is ≤ 6 cm from the bottle centre at the attach;
+   - the bottle tilt is ≤ 15° at the attach.
+3. The successful replays are written in the layout of AutoData's `dataset_g1_annotated.hdf5`:
+   - 32-D actions with xyzw poses, `obs/datagen_info` with `target_eef_pose = eef_pose` (a token replay has no
+     commanded wrist pose), and the signal `grasp_right`, true from the lift;
+   - our additions: `obs/sonic78` (the label as sent) and `obs/attached`.
+
+| Step     | Episodes | Result                                                                                      |
+| -------- | -------- | ------------------------------------------------------------------------------------------- |
+| `locate` | 43       | 37 kept; 5 off the case (estimated centre < 1 cm inside its edge), 1 no grasp; walking 0    |
+| `record` | 37       | **24 `ok`** (19 on the first spot, 1 / 1 / 3 on the 2nd / 3rd / 4th); 13 never `ok`         |
+| Writer   | 24       | `bottle_right.hdf5`: 24 demos, 263-575 ticks, all right-handed (no left-hand grasp in data) |
+
+- Pelvis drift during an episode: 2.0–5.9 cm, so no episode walks. The kept bottle spots span x 0.297–0.395 m and
+  y −0.113 to +0.133 m (reference world). Peak lift 12.1–21.5 cm, tilt at the attach ≤ 10.2°.
+- The 13 failures are almost all `far_attach`: the first two-finger contact happens with the palm point 6.0–10.9 cm
+  from the bottle centre (`ok` tries: 5.7–6.0 cm). The distances are continuous, so 6 cm is a judgement line taken
+  from the physical grid grasps (5.5–5.8 cm). With the weld, 86 of those 115 tries still lifted the bottle ≥ 5 cm.
+  A looser line would raise the yield, but with grasps less like the physical ones.
+- Hand order: on the right hand, the `dataset` and `swap` index/middle orders correlate equally with the measured
+  hand (0.98–0.997), because teleop moves index and middle together. The left hand separates them (dataset up to
+  +0.98, swap down to −0.91), so `dataset` is kept.
+
+**Gate (PASS: ≥ 10 demos pass both).**
+
+- AutoData's own `DataGenInfoPool.from_hdf5` (the WS0 core, `g1_ik_abs.yaml` embodiment) loads 24/24 demos. The
+  right arm has 2 subtasks each (grasp and lift ends at tick 177–404), the left arm 1.
+- Replay of the stored `obs/sonic78` with the bottle at the stored spot: 23/24 are `ok`, and 18/24 also stay
+  within 1 cm of the stored bottle path on every tick. Five drift 1.2–1.75 cm. One (episode 28) moves past the 6 cm
+  attach line and becomes `far_attach`.
+- Cause of the drift: run-to-run state carried across trials in one Isaac process (`env.reset` does not clear it).
+  Every replay is bit-identical to its recording up to 13–16 ticks before the attach (first contact) whenever the
+  trial history matches; demos 0 and 1 ran first in both processes and match on every tick. A fresh-process replay of
+  demo 6 differs from the second tick (≤ 1.1 cm at the end). The stored labels are exact; the spread is the
+  simulator's.
+
+**For WS3.**
+
+- Assisted-mode yield is not a physical grasp rate (#66).
+- The source demos are right-handed only, and the carry subtask is robot-relative (object_ref null).
+- `target_eef_pose` is the measured wrist pose, so AutoData's transformed targets inherit SONIC's tracking error
+  from the source.
+- Expect about 1 cm of run-to-run spread at contact when comparing runs.
 
 ## Survey (2026-11-25, four parallel searches; claims spot-checked where marked)
 

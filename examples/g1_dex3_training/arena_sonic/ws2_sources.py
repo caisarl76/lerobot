@@ -232,9 +232,10 @@ def arena(mode: str) -> None:
     ht.add_args(parser)
     parser.add_argument("--refs", help="locate/record: teleop_ref.py output root")
     parser.add_argument("--h5", help="replay: the source-demo file")
+    parser.add_argument("--demos", help="replay: comma-separated demo names (default: all)")
     parser.add_argument("--episodes", default="0-42")
     parser.add_argument("--locate", help="record: the locate OUT dir")
-    argv = [a for a in sys.argv[1:] if a != mode]
+    argv = sys.argv[2:]  # sys.argv[1] is the mode word (replay mode also passes --mode replay)
     args, _ = parser.parse_known_args(argv)
     with SimulationAppContext(args):
         import isaac_scene as isc
@@ -304,7 +305,8 @@ def replay_gate(sim, args, ht, isc) -> None:
     tok = np.asarray(p["token"][p["phase"] == "planner token"][0], np.float32)
     out_root, res = Path(args.out), {}
     with h5py.File(args.h5) as f:
-        for name in sorted(f["data"], key=lambda n: int(n.split("_")[1])):
+        names = args.demos.split(",") if args.demos else sorted(f["data"], key=lambda n: int(n.split("_")[1]))
+        for name in names:
             g = f["data"][name]
             s78 = g["obs/sonic78"][()]
             ref_dir = out_root / name

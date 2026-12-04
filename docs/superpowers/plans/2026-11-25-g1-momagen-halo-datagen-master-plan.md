@@ -141,7 +141,7 @@ object-frame replay).
      move, hold 2 s. Gate: hold in >= 9/10 placements, object slip <= 1 cm during the hold, no interpenetration or
      jitter (finger-object penetration <= 2 mm). Grasps that only hold with unreal friction (> 1.5) do not pass.
 
-- [ ] **WS2. G1 source demos in sim.** Convert real teleop episodes (bottle pick / handover) into sim demos: replay
+- [x] **WS2. G1 source demos in sim.** (2026-12-04: PASS, 24 assisted-grasp demos; design doc "WS2 result") Convert real teleop episodes (bottle pick / handover) into sim demos: replay
       through `g1_sonic` with the object at the position that makes the replay succeed; record eef poses, object poses,
       Dex3 joints, joint state; annotate phases (`MP_end_step` = pre-grasp, `subtask_term_step` = lifted). Gate: the
       stored demo replays to success; annotations load in the WS0 core.
