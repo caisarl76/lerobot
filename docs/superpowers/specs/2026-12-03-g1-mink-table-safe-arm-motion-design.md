@@ -120,6 +120,15 @@ initial values, tuned by the checks:
 - the measured hands differ by more than 0.1 rad from the held hand command (not settled);
 - any value is not finite.
 
+**Session check update (user, 2026-12-04).** The whole-session check showed that SONIC stands 0.12 rad off
+nominal and bends the ankles 0.17–0.22 rad to balance forward arms, and that the robot turns slowly in place
+(0.3°/s holding, 2–4° per reach; maybe a sim artifact). So:
+- the leg tolerances (0.15 rad from nominal, 0.1 rad from take-over) are replaced by a **feet-planted check**:
+  the relative pose of the two feet from leg kinematics stays within 2 cm and 3° of its take-over value
+  (service side). Legs may bend; a sanity bound of 0.5 rad from nominal stays on the streamer side;
+- the yaw-since-take-over limit is 15° (the planner turns its model by the measured yaw); Task 8 measures
+  whether the turning is real.
+
 **Known limit.** The robot has no position estimate. A step that ends with the same leg joints and yaw is not
 detected. The operator restarts the session if the robot steps. In the sim checks, the feet must not move.
 
@@ -200,7 +209,10 @@ So the service checks the reached motion, not only the planned one:
    - the per-pair self-collision floors;
    - 8 foot contacts, feet moved ≤ 1 cm, tilt < 5°;
    - reached arm joint speed ≤ 1.5 rad/s.
-4. If the passes fail, try once more at half speed (stricter limits are allowed); the budget is reserved for this retry before further correction passes. If that fails too: refuse,
+   The 2 s warm-up hold is not judged: the gate judges from the start of the blend into the segment. If, at the
+   end of the warm-up, any arm or hand geom of the sim is more than 2 cm from where it is in the measured pose,
+   the gate refuses ("sim mismatch").
+4. If the passes fail, try once more at half speed (stricter limits are allowed); the number of passes is fixed (full speed: 2; half speed: 2), not a time budget, so the result does not depend on CPU load; a 35 s wall-time backstop refuses. If that fails too: refuse,
    with the reached numbers in the reason. Gaps that are refused this way are outside the supported range.
 
 **Margin (user, 2026-12-04).** With a 3 cm planning margin nothing passed the gate: mink paths stay near the

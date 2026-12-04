@@ -36,8 +36,8 @@
   | speed / acceleration caps | 1.0 rad/s / 4.0 rad/s² |
   | maximum state age | 0.2 s (streamer's monotonic clock) |
   | maximum tilt | 3° |
-  | waist / leg tolerance vs nominal | 0.1 rad / 0.15 rad |
-  | drift since take-over | legs 0.1 rad, yaw 5° |
+  | waist tolerance vs nominal | 0.1 rad; legs: sanity 0.5 rad (streamer) + feet-planted check ≤ 2 cm / 3° vs take-over (service), user 12-04 |
+  | yaw since take-over | 15° (user 12-04; was 5°) |
   | hands settled (measured vs command) | 0.1 rad |
   | change on arrival → re-plan | any arm, hand, waist or leg joint 0.05 rad; tilt 1° |
   | re-plan tries | 3 |
@@ -331,6 +331,21 @@
 - [ ] **Step 2: Run** in `$UVT`'s environment: `session --gaps 0.20 0.25 0.30 0.15 --trials 3`. Expected: every criterion passes at 20, 25 and 30 cm. Report 15 cm as measured. If it fails only in the hand-back blend, say so.
 - [ ] **Step 3:** If the descent fails at some gap, run `--descent-speed 2.0` for that gap and report both. Do not change the default.
 - [ ] **Step 4: Commit** `feat(g1-dex3): whole-session table-safety check on the real streamer backend`, with the JSON results under `docs/research/`.
+
+### Task 7b: Session fixes (user decision 2026-12-04), then rerun Task 7
+
+**Files:** `arm_motion_planner.py` (`Limits`, `state_problems`, `validate`), `closed_loop_gate.py`, tests; then `sonic_table_startup.py session` rerun.
+
+- [ ] **Step 1: Write failing tests**
+  - `test_legs_bend_but_feet_planted_accepted`: legs 0.2 rad from nominal (ankle/knee bend, both feet keep their relative pose) → no refusal.
+  - `test_step_refused`: one foot moved 3 cm (or turned 4°) relative to the other vs take-over → reason `"feet moved since take-over"`.
+  - `test_leg_sanity_bound`: a leg joint 0.6 rad from nominal → `"leg"` (streamer-side, numpy).
+  - `test_yaw_limit_15`: 10° since take-over accepted, 16° refused.
+  - `test_gate_warmup_not_judged`: a warm-up dip below 1.5 cm that recovers before the segment → not refused; a warm-up end more than 2 cm from the measured pose → `"sim mismatch"`.
+  - `test_gate_fixed_passes`: the gate's decisions do not change when the CPU is slowed (patch the clock / add sleeps): same passes, same verdict.
+- [ ] **Step 2: Implement** per the spec "Session check update" and "Closed-loop gate" step 3–4. `Limits`: `leg_tol` 0.5, `takeover_yaw_deg` 15, new `feet_tol_m` 0.02, `feet_tol_deg` 3; drop `takeover_leg_tol`. R16 direction rules updated (stricter = smaller).
+- [ ] **Step 3: Rerun Task 7** (`session --gaps 0.20 0.25 0.30 0.15 --trials 3`) and its videos. Expected: every criterion passes at 0.20, 0.25 and 0.30.
+- [ ] **Step 4: Commit** `fix(g1-dex3): feet-planted check, 15 deg yaw, gate judges from the segment with fixed passes`
 
 ### Task 8: NVIDIA deploy check in MuJoCo (3 trials per gap) and video
 
