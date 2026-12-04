@@ -29,8 +29,8 @@
 
   | Setting | Value |
   |---|---|
-  | margin | 0.03 m |
-  | start clearance (per geom, R15) | < 0.005 m refuse; below 0.03 m a geom may never drop under its running maximum − 0.0005 m until it reaches 0.03 m; at or above 0.03 m it must stay ≥ 0.03 m |
+  | margin | 0.08 m (user 12-04; was 0.03 m); supported gap ≥ 0.20 m; init palms ≥ 0.92 m for an 0.80 m top |
+  | start clearance (per geom, R15) | < 0.005 m refuse; below the margin a geom may never drop under its running maximum − 0.0005 m until it reaches the margin; at or above it, it must stay ≥ the margin |
   | self-collision (per pair, R14) | every arm/hand–body and left–right pair ≥ 0.01 m, except the explicit `ALLOWED_BODY_PAIRS` (adjacent hulls overlapping at the known poses, each with its own floor) |
   | request limits (R16) | validated first; real, finite, positive, 0 < start_min ≤ margin; only equal to or stricter than the server defaults |
   | speed / acceleration caps | 1.0 rad/s / 4.0 rad/s² |
@@ -328,7 +328,7 @@
   - Timeline: `startup_hang` → planner stance → `with_table(gap)` → `take_over` → per trial: `wait_tick` × 0.5 s → `begin(chunk)` → `episode_tick` over a scripted 2 s chunk (encoded move to an end pose from `--end-poses`, default a grid of 6 mink-IK poses 2–8 cm above the top) → `finish(to_ready=True)` → after the last trial: `finish()`.
   - Every request uses the reached sim state, because the backend reads it from `SimState`.
   - Boundaries: the start of each `blend` before an arm path, the end of each path, the policy `blend in`, and the `handback blend`.
-- [ ] **Step 2: Run** in `$UVT`'s environment: `session --gaps 0.10 0.15 0.20 0.05 --trials 3`. Expected: every criterion passes at 10, 15 and 20 cm. Report 5 cm as measured. If it fails only in the hand-back blend, say so.
+- [ ] **Step 2: Run** in `$UVT`'s environment: `session --gaps 0.20 0.25 0.30 0.15 --trials 3`. Expected: every criterion passes at 20, 25 and 30 cm. Report 15 cm as measured. If it fails only in the hand-back blend, say so.
 - [ ] **Step 3:** If the descent fails at some gap, run `--descent-speed 2.0` for that gap and report both. Do not change the default.
 - [ ] **Step 4: Commit** `feat(g1-dex3): whole-session table-safety check on the real streamer backend`, with the JSON results under `docs/research/`.
 
@@ -352,12 +352,12 @@
   Run the service in its own CPU container on the host network:
   `docker run -d --name jihun-mink-plan-174 --network host -u $(id -u):$(id -g) -v <lerobot code>:/code:ro -v ~/jihun/sonic-initpose-sim/GR00T-WholeBodyControl:/gear:ro -v ~/jihun/sonic-initpose-sim/pylib_plan312:/pylib:ro -e PYTHONPATH=/pylib -e GEAR_ROOT=/gear python:3.12-slim python /code/examples/g1_dex3_training/arm_motion_service.py --port 5591`. Check: one `ping` and one `startup` plan → `ok`.
 - [ ] **Step 3: Add `NO_OBJECTS` multi-trial** to the sim host. Check: a dry 2-trial run reaches `done` with both trials' gates in `events.txt`.
-- [ ] **Step 4: Run one 3-trial session per gap (10, 15, 20, then 5 cm)** in a new container `jihun-mink-sim-174-gpu4` (image `jihun/sonic-vla-sim:startupfix-20260907`, GPU 4, `--network host`, mount `~/jihun/sonic-initpose-sim/GR00T-WholeBodyControl:/workspace/GR00T-WholeBodyControl`; the deploy binary is already built in `gear_sonic_deploy/target/release`). Streamer: `--plan-server tcp://localhost:5591 --init-pose ... --table ...` plus the scripted server. Collect the host's state log and video.
+- [ ] **Step 4: Run one 3-trial session per gap (20, 25, 30, then 15 cm)** in a new container `jihun-mink-sim-174-gpu4` (image `jihun/sonic-vla-sim:startupfix-20260907`, GPU 4, `--network host`, mount `~/jihun/sonic-initpose-sim/GR00T-WholeBodyControl:/workspace/GR00T-WholeBodyControl`; the deploy binary is already built in `gear_sonic_deploy/target/release`). Streamer: `--plan-server tcp://localhost:5591 --init-pose ... --table ...` plus the scripted server. Collect the host's state log and video.
   - Expected: the Task 7 pass criteria over the whole session.
   - List every refusal the streamer printed.
 - [ ] **Step 5: Send-cut experiments** (this harness only: the deploy sim runs physics on its own clock; the Task 7 lockstep harness would freeze physics with the stream).
   - Record in the results: the GR00T-WBC source revision (`git -C ~/jihun/sonic-initpose-sim/GR00T-WholeBodyControl rev-parse HEAD` and `git status --short`), `sha256sum` of `g1_deploy_onnx_ref`, and its full command line.
-  - At gap 0.15, one run per cell, phase × mode = 4 × 3:
+  - At gap 0.20, one run per cell, phase × mode = 4 × 3:
     - phases: the still hold at an operator gate (`hold for operator`), a hand opening (the `hands` path phase), the descent path, the `handback blend`;
     - modes from `--debug-cut`: `exit`, `kill`, `drop`.
   - The sim host keeps stepping for 10 s after the cut and logs at 50 Hz: deploy mode (POSE/PLANNER, from `g1_debug`), `token_state`, reached arm and hand joints, table clearance, contacts, foot travel, tilt.

@@ -203,6 +203,16 @@ So the service checks the reached motion, not only the planned one:
 4. If every pass fails, try once more at half speed (stricter limits are allowed). If that fails too: refuse,
    with the reached numbers in the reason. Gaps that are refused this way are outside the supported range.
 
+**Margin (user, 2026-12-04).** With a 3 cm planning margin nothing passed the gate: mink paths stay near the
+table for 9–10 s (the old grid planner: 1.4–2 s), and the pelvis turn plus the arm offset add up. With an 8 cm
+margin a 20 cm gap passed both startup (reached 2.56 cm) and descent (4.19 cm); 15 cm did not. So:
+- the planning margin is 8 cm (the default, and the loosest a request may ask for);
+- the supported table gap is 20 cm or more for now; 15 cm and below are run and reported only;
+- init poses need the palms at 0.92 m or higher for an 80 cm top (make_init_pose refuses lower);
+- the take-over legs and yaw always come from the measured state at the POSE switch (also offline);
+- follow-up (not this plan): path shaping that crosses the edge high and fast with a soft 8–10 cm clearance,
+  the hard limit back at 3 cm, to bring back 10–15 cm gaps and lower init poses.
+
 The kinematic checks above stay as they are, on the planned path. The plan request carries the held token (64).
 Planning may take 10–20 s while the robot holds, so the RPC timeout is 30 s. The sim is a model of the robot:
 the NVIDIA-deploy sim check (Task 8) and the robot trials judge how well it predicts.
@@ -290,7 +300,7 @@ token boundary. Each arm-path boundary is handled and checked on its own:
   - at each token boundary, the reached-arm change over the 0.2 s after the switch differs from the commanded
     change by at most 0.05 rad (no jump);
   - at the end of each hold, the reached arms are within 0.10 rad of the goal (max joint).
-- **Table gaps:** 10, 15 and 20 cm. 5 cm is run and reported; the result decides whether it is supported.
+- **Table gaps:** 20, 25 and 30 cm must pass. 10 and 15 cm are run and reported (outside the supported range for now).
 - **Harnesses:**
   - The offline decoder harness runs every case. It drives the real `SonicBackend` (same take-over, hand
     paths, blends, holds, policy ease-in, trial end and descent code). Its publisher steps the decoder and
