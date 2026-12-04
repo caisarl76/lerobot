@@ -75,6 +75,8 @@ class Reached:
     table_names: list
     pair_names: list
     floors: np.ndarray  # [P] R14 floors
+    end_state: dict  # the reached state after the end hold: body_q [29], base_quat [4], hands [14] (measured)
+    path_start: dict  # legs [12] and yaw (deg) when the path starts (after the start hold and the blend)
 
 
 class Sim:
@@ -125,6 +127,14 @@ class Sim:
         r["feet"].append(float(np.linalg.norm(d.geom_xpos[rob.foot_geoms] - self.foot0, axis=1).max()))
         r["tilt"].append(tilt_deg(q[3:7]))
 
+    def state(self) -> dict:
+        rob, d = self.scene.robot, self.scene.robot.d
+        return {
+            "body_q": d.qpos[rob.qadr].copy(),
+            "base_quat": d.qpos[3:7].copy(),
+            "hands": d.qpos[self.scene.hand_qadr].copy(),
+        }
+
     def reached(self) -> Reached:
         r, s = self.rec, self.scene
         return Reached(
@@ -141,6 +151,8 @@ class Sim:
             list(s.table_names),
             list(s.pair_names),
             self.floors,
+            self.state(),
+            getattr(self, "path_start", {}),
         )
 
 
@@ -210,6 +222,10 @@ def simulate(req, tokens, hands, hold_s: float = HOLD_S, finger_pd: bool = True)
 
     tokens, hands = np.asarray(tokens, np.float32), np.asarray(hands, float)
     sim = start(req, tokens[0], hold_s, finger_pd)
+    from arm_motion_planner import yaw_deg
+
+    st = sim.state()
+    sim.path_start = {"legs": st["body_q"][:12], "yaw": yaw_deg(st["base_quat"])}
     for x in np.arange(0, len(tokens) - 1, FPS / TICK_HZ):  # the loop of sonic_table_startup.play
         i = int(x)
         f = x - i
@@ -222,6 +238,23 @@ def simulate(req, tokens, hands, hold_s: float = HOLD_S, finger_pd: bool = True)
     for _ in range(round(hold_s * TICK_HZ)):
         sim.step(tokens[-1], hands[-1], "end", len(tokens) - 1)
     return sim.reached()
+
+
+def request_from_reached(reached: Reached, prev, kind: str, goal, held_token, takeover=None, limits=None):
+    """The next segment's request as the streamer would send it after `prev` (the simulated request): the measured state
+    is the reached state at the end of the end hold, with prev's held hand command. The take-over is the one fixed at
+    the POSE switch, from the measured sim state: by default the state when prev's path started (pass `takeover` to
+    keep an earlier one along a longer chain)."""
+    from arm_motion_planner import PlanRequest, RobotState, Takeover
+
+    end = reached.end_state
+    if takeover is None:
+        takeover = Takeover(reached.path_start["legs"].copy(), reached.path_start["yaw"])
+    state = RobotState(end["body_q"], end["hands"], prev.state.hands_cmd, end["base_quat"], 0.0)
+    return PlanRequest(
+        prev.request_id + 1, kind, state, np.asarray(goal, float), prev.table, takeover, limits or prev.limits,
+        held_token=np.asarray(held_token, np.float32),
+    )  # fmt: skip
 
 
 def _when(r: Reached, k: int) -> str:

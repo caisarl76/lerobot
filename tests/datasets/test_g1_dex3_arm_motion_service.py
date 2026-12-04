@@ -180,7 +180,7 @@ class ServiceTests(unittest.TestCase):
                 "age_s": 0.05,
             },
             "goal": np.load(EXAMPLES / "ready_pose_261020_ep76.npz")["state"][14:],  # a valid hand pose
-            "table": dataclasses.asdict(TableBox.from_gap(0.15)),
+            "table": dataclasses.asdict(TableBox.from_gap(0.20)),
             "takeover": {"legs": body[:12], "yaw": 0.0},
             "limits": dataclasses.asdict(Limits()),
             "held_token": np.zeros(64),

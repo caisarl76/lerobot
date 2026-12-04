@@ -69,15 +69,15 @@ class InitPoseTests(unittest.TestCase):
         return scene, scene.set_state(state, Takeover(self.DEFAULT[:12].copy(), 0.0))
 
     def test_init_pose_reaches_targets(self):
-        table = TableBox.from_gap(0.15)
-        # 8 cm above the top: with open hands the palm point (finger base links) cannot come lower than ~7.6 cm while
-        # the thumb, middle finger and wrist hulls keep margin + SOLVER_PAD (3.2 cm); 5 cm is refused (next test)
-        left, right = np.array([0.30, 0.20, 0.88]), np.array([0.30, -0.20, 0.88])
+        table = TableBox.from_gap(0.20)
+        # 12 cm above the top: with open hands and the 8 cm margin (+ SOLVER_PAD), 0.92 m is the lowest palm height
+        # that is reached (0.88 m is refused, next test)
+        left, right = np.array([0.30, 0.20, 0.92]), np.array([0.30, -0.20, 0.92])
         hands = np.zeros(14)
         arms, err = self.mip.solve_init_pose(table, left, right, hands, Limits())
         self.assertLessEqual(err, 0.01)
         scene, q = self.scene_q(table, arms, hands)
-        self.assertGreaterEqual(scene.clearances(q)[0], 0.03)
+        self.assertGreaterEqual(scene.clearances(q)[0], Limits().margin)
         self.assertIsNone(scene.self_collision(q, Limits()))
         scene.robot.kin.qpos[:] = q
         scene._mj.mj_kinematics(scene.m, scene.robot.kin)
@@ -85,10 +85,10 @@ class InitPoseTests(unittest.TestCase):
         self.assertLessEqual(np.linalg.norm(palms - [left, right], axis=1).max(), 0.01)
 
     def test_init_pose_refuses_target_in_table(self):
-        table = TableBox.from_gap(0.15)
-        with self.assertRaisesRegex(Refused, "not reached"):
-            self.mip.solve_init_pose(table, [0.30, 0.20, 0.85], [0.30, -0.20, 0.85], np.zeros(14), Limits())
-        with self.assertRaisesRegex(Refused, "not reached"):
+        table = TableBox.from_gap(0.20)
+        with self.assertRaisesRegex(Refused, "not reached"):  # 8 cm above the top: inside the 8 cm margin
+            self.mip.solve_init_pose(table, [0.30, 0.20, 0.88], [0.30, -0.20, 0.88], np.zeros(14), Limits())
+        with self.assertRaisesRegex(Refused, "not reached"):  # 2 cm under the top
             self.mip.solve_init_pose(table, [0.35, 0.20, 0.78], [0.35, -0.20, 0.78], np.zeros(14), Limits())
 
     def test_from_ready_clips_hands(self):

@@ -27,22 +27,25 @@ GATE_CRITERIA = (
 
 
 def nominal_request(kind, arms, hands, goal, table, held_token, limits=None):
-    """R1 nominal state (legs and waist DEFAULT, upright, take-over = same state, hands measured = command)."""
+    """R1 nominal state (legs and waist DEFAULT, upright, hands measured = command); the take-over is taken from this
+    same state (the measured state at the POSE switch)."""
+    from arm_motion_planner import yaw_deg
     from sonic_roundtrip_audit import DEFAULT
 
     body = DEFAULT.copy()
     body[15:29] = arms
     state = RobotState(body, hands, hands, np.array([1.0, 0, 0, 0]), 0.0)
+    takeover = Takeover(state.body_q[:12].copy(), yaw_deg(state.base_quat))
     return PlanRequest(
-        1,
-        kind,
-        state,
-        np.asarray(goal, float),
-        table,
-        Takeover(DEFAULT[:12].copy(), 0.0),
-        limits or Limits(),
-        held_token=held_token,
+        1, kind, state, np.asarray(goal, float), table, takeover, limits or Limits(), held_token=held_token
     )
+
+
+def assert_gate_ok(case, res, label):
+    case.assertTrue(res.ok, f"{label}: {res.reason}")
+    case.assertGreaterEqual(res.stats["reached_min_table"], 0.015, label)
+    case.assertLessEqual(res.stats["reached_max_speed"], 1.5, label)
+    case.assertEqual(res.stats["gate_log"][-1]["problems"], [], label)
 
 
 @unittest.skipUnless(HAS_SCENE, "needs $GEAR_ROOT with scene_43dof.xml")
@@ -58,10 +61,9 @@ class GateTests(unittest.TestCase):
         cls.amp, cls.cg, cls.sts = amp, cg, sts
         cls.encoder = cg.load_encoder()
         cls.stance_token = cg.pose_token(sts.STANCE_ARMS, cls.encoder)
-        cls.table = TableBox.from_gap(0.15)
-        # the Task 5 MuJoCo init pose (gap 0.15, palms 8 cm above the top)
+        cls.table = TableBox.from_gap(0.15)  # outside the supported range (>= 0.20): the gate refuses it
         cls.init_arms, _ = mip.solve_init_pose(
-            cls.table, [0.30, 0.20, 0.88], [0.30, -0.20, 0.88], np.zeros(14), Limits()
+            cls.table, [0.30, 0.20, 0.92], [0.30, -0.20, 0.92], np.zeros(14), Limits()
         )
         cls.req = nominal_request(
             "startup", sts.STANCE_ARMS, np.zeros(14), cls.init_arms, cls.table, cls.stance_token
@@ -102,40 +104,79 @@ class GateTests(unittest.TestCase):
         self.assertRegex(text, r"(hand|wrist|elbow|shoulder)\w*_link/\d+ at -?\d+\.\d+ cm")
 
     def test_correction_reduces_hold_offset(self):
-        out = self.cg.close_loop(self.req, self.res, passes=3, encoder=self.encoder, half_speed=False)
-        log = out.stats["gate_log"]
-        self.assertGreater(len(log), 1, "pass 0 passed the gate: nothing to correct")
-        self.assertLess(log[-1]["hold_err_rad"], log[0]["hold_err_rad"])
-        print("hold error per pass (rad):", [round(x["hold_err_rad"], 3) for x in log])
-
-    def test_gated_startup_and_descent(self):
+        """One correction pass (commanded += planned - reached) lowers the end-hold arm error, for a startup at 0.25."""
         import make_init_pose as mip
 
-        for gap in (0.15, 0.20):
-            table = TableBox.from_gap(gap)
-            init, _ = mip.solve_init_pose(
-                table, [0.30, 0.20, 0.88], [0.30, -0.20, 0.88], np.zeros(14), Limits()
-            )
-            up = nominal_request(
-                "startup", self.sts.STANCE_ARMS, np.zeros(14), init, table, self.stance_token
+        cg, amp = self.cg, self.amp
+        table = TableBox.from_gap(0.25)
+        init, _ = mip.solve_init_pose(table, [0.30, 0.20, 0.92], [0.30, -0.20, 0.92], np.zeros(14), Limits())
+        req = nominal_request("startup", self.sts.STANCE_ARMS, np.zeros(14), init, table, self.stance_token)
+        res = amp.plan(req, self.encoder)
+        self.assertTrue(res.ok, res.reason)
+        r0 = cg.simulate(req, res.tokens, res.hands)
+        rows0 = cg._reached_rows(r0, len(res.arms))
+        err0 = np.abs(rows0[-1] - res.arms[-1]).max()
+        cmd, planned = cg.corrected(
+            res.arms, res.arms, rows0, amp.Scene(table).arm_range, req.limits, res.fps
+        )
+        np.testing.assert_array_equal(planned[[0, -1]], res.arms[[0, -1]])  # same path ends
+        self.assertLessEqual(np.abs(np.diff(cmd, axis=0)).max() * res.fps, req.limits.v_max)  # caps kept
+        hands = np.zeros((len(cmd), 14))
+        tokens, _ = amp.encode_path(cmd, hands, self.encoder)
+        r1 = cg.simulate(req, tokens, hands)
+        err1 = np.abs(cg._reached_rows(r1, len(planned))[-1] - planned[-1]).max()
+        print(f"end-hold arm error: {err0:.3f} -> {err1:.3f} rad")
+        self.assertLess(err1, err0)
+
+    def startup_then_descent(self, gap):
+        """Gated startup to an init pose with the palms at (0.30, +-0.20, 0.92) m, then the gated descent requested from
+        the reached sim state after the accepted startup (D2; take-over from the measured state at the path start)."""
+        import make_init_pose as mip
+
+        cg, amp = self.cg, self.amp
+        table = TableBox.from_gap(gap)
+        init, _ = mip.solve_init_pose(table, [0.30, 0.20, 0.92], [0.30, -0.20, 0.92], np.zeros(14), Limits())
+        up_req = nominal_request(
+            "startup", self.sts.STANCE_ARMS, np.zeros(14), init, table, self.stance_token
+        )
+        t0 = time.monotonic()
+        up = amp.plan(up_req, self.encoder, gate=cg.close_loop)
+        outcome = [(gap, "startup", up.ok, up.reason[:160], round(time.monotonic() - t0, 1))]
+        down = None
+        if up.ok:
+            reached = cg.simulate(up_req, up.tokens, up.hands)
+            down_req = cg.request_from_reached(
+                reached, up_req, "descent", self.sts.STANCE_ARMS, up.tokens[-1]
             )
             t0 = time.monotonic()
-            res = self.amp.plan(up, self.encoder, gate=self.cg.close_loop)
-            outcome = [(gap, "startup", res.ok, res.reason, round(time.monotonic() - t0, 1))]
-            held = res.tokens[-1] if res.ok else self.cg.pose_token(init, self.encoder)
-            down = nominal_request("descent", init, np.zeros(14), self.sts.STANCE_ARMS, table, held)
-            t0 = time.monotonic()
-            res_d = self.amp.plan(down, self.encoder, gate=self.cg.close_loop)
-            outcome.append((gap, "descent", res_d.ok, res_d.reason, round(time.monotonic() - t0, 1)))
-            print(outcome)
-            for r in (res, res_d):
-                if r.ok:
-                    self.assertGreaterEqual(r.stats["reached_min_table"], 0.015)
-                    self.assertLessEqual(r.stats["reached_max_speed"], 1.5)
-                    self.assertEqual(r.stats["gate_log"][-1]["problems"], [])
-                else:
-                    self.assertTrue(r.reason.startswith("gate:"), r.reason)
-                    self.assertTrue(any(c in r.reason for c in GATE_CRITERIA), r.reason)
+            down = amp.plan(down_req, self.encoder, gate=cg.close_loop)
+            outcome.append((gap, "descent", down.ok, down.reason[:160], round(time.monotonic() - t0, 1)))
+        print(outcome)
+        return up, down
+
+    def test_gated_startup_and_descent_gap20(self):
+        up, down = self.startup_then_descent(0.20)
+        assert_gate_ok(self, up, "startup gap 0.20")
+        assert_gate_ok(self, down, "descent gap 0.20")
+
+    @unittest.expectedFailure
+    def test_gated_startup_and_descent_gap25(self):
+        """Known failure (12-04, reported, needs a planner decision): the startup passes the gate, but the descent from
+        the reached state is refused "stalled". SONIC leaves a hand geom at ~7.1 cm, inside the 8 cm margin, and
+        from there mink finds no descent (from the planned init pose it does). Palms at 0.94/0.96 m instead give
+        "goal self-collision" (thumb vs hip roll at the reached legs) or "moved since take-over"."""
+        up, down = self.startup_then_descent(0.25)
+        assert_gate_ok(self, up, "startup gap 0.25")
+        assert_gate_ok(self, down, "descent gap 0.25")
+
+    def test_gated_gap15_reported(self):
+        """Outside the supported range: reported only (ok, or a refusal naming a criterion)."""
+        up, down = self.startup_then_descent(0.15)
+        for r in [x for x in (up, down) if x is not None]:
+            if not r.ok and r.reason.startswith("gate:"):  # a gate refusal names the failing criterion
+                self.assertTrue(any(c in r.reason for c in GATE_CRITERIA), r.reason)
+            elif not r.ok:  # a planner refusal (validate / solve) says why
+                self.assertTrue(r.reason, "empty refusal reason")
 
 
 @unittest.skipUnless(HAS_SCENE, "needs $GEAR_ROOT with scene_43dof.xml")
@@ -170,7 +211,7 @@ class ServiceGateTests(unittest.TestCase):
                 "age_s": 0.05,
             },  # fmt: skip
             "goal": np.load(EXAMPLES / "ready_pose_261020_ep76.npz")["state"][14:],
-            "table": dataclasses.asdict(TableBox.from_gap(0.15)),
+            "table": dataclasses.asdict(TableBox.from_gap(0.20)),
             "takeover": {"legs": body[:12], "yaw": 0.0},
             "limits": dataclasses.asdict(Limits()),
         }

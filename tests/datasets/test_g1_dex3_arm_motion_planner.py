@@ -34,6 +34,13 @@ UNITREE_INIT_ARMS = np.array(
     + [-0.198478, -0.106022, -0.07918, 0.203915, 0.063689, -0.102715, 0.088909]
 )
 
+# Init pose for the 8 cm margin (user 12-04): make_init_pose.solve_init_pose at gap 0.20 with the palms at (0.30, +-0.20,
+# 0.92) m, hands 0 (palm error 3.5 mm, table clearance 8.19 cm at gaps 0.20 and 0.25), recorded 2026-12-04.
+INIT92_ARMS = np.array(
+    [-0.029714, 1.089616, -0.34005, -0.182175, -0.316382, -0.153485, -0.034257]
+    + [-0.009846, -1.031164, 0.275435, -0.192508, 1.624695, 0.010959, 0.204924]
+)
+
 HAS_SCENE = Path(
     f"{os.environ.get('GEAR_ROOT', '/nonexistent')}/gear_sonic/data/robot_model/model_data/g1/scene_43dof.xml"
 ).exists()
@@ -148,8 +155,8 @@ class StateProblemTests(unittest.TestCase):
         self.assertIn("must be > 0", " ".join(limits_problems(Limits(wall_s=0.0))))
 
     def test_limits_only_stricter_than_defaults(self):
-        self.assertEqual(limits_problems(Limits(margin=0.05)), [])
-        self.assertIn("looser", " ".join(limits_problems(Limits(margin=0.02))))
+        self.assertEqual(limits_problems(Limits(margin=0.10)), [])
+        self.assertIn("looser", " ".join(limits_problems(Limits(margin=0.05))))
         self.assertIn("looser", " ".join(limits_problems(Limits(max_tilt_deg=40.0))))
         self.assertIn("looser", " ".join(limits_problems(Limits(hold_s=0.5))))
         self.assertIn("v_max", " ".join(limits_problems(Limits(v_max=2.0))))
@@ -443,8 +450,12 @@ class SceneTests(unittest.TestCase):
         start = self.state(self.ready_arms, self.ready_hands)
         with self.assertRaisesRegex(Refused, "start clearance"):
             self.validate(start, self.STANCE, self.table_at_clearance(start, 0.003))
-        for c in (0.015, 0.04):
-            self.validate(start, self.DEFAULT[15:29], self.table_at_clearance(start, c))
+        goal = self.DEFAULT[15:29].copy()
+        goal[[3, 10]] = (
+            1.5  # elbows bent, hands up: >= 11.9 cm from each of these tables (>= the 8 cm margin)
+        )
+        for c in (0.015, 0.04, 0.09):  # 0.5 cm .. margin: allowed (the start rule); >= margin: normal
+            self.validate(start, goal, self.table_at_clearance(start, c))
 
     def test_distance_prefilter_is_exact(self):
         mj, scene = self.mujoco, self.scene
@@ -517,30 +528,30 @@ class SceneTests(unittest.TestCase):
             self.amp.verify(scene, q0, arms, hands, Limits())
 
     def test_plan_arm_ok_end_to_end(self):
-        table = TableBox.from_gap(0.15)
-        res = self.amp.plan(self.request(self.state(self.STANCE), UNITREE_INIT_ARMS, table, "startup"))
+        table = TableBox.from_gap(0.20)
+        res = self.amp.plan(self.request(self.state(self.STANCE), INIT92_ARMS, table, "startup"))
         self.assertTrue(res.ok, res.reason)
         n = len(res.arms)
         self.assertEqual(res.arms.shape, (n, 14))
         self.assertEqual(res.tokens.shape, (n, 64))
         np.testing.assert_array_equal(res.hands, np.zeros((n, 14)))
-        self.assertGreaterEqual(res.stats["min_table"], 0.03 - 1e-3)
+        self.assertGreaterEqual(res.stats["min_table"], Limits().margin - 1e-3)
         self.assertLessEqual(res.stats["max_speed"], 1.0 + 1e-6)
         np.testing.assert_array_equal(res.arms[:30], np.broadcast_to(self.STANCE, (30, 14)))
-        np.testing.assert_array_equal(res.arms[-30:], np.broadcast_to(UNITREE_INIT_ARMS, (30, 14)))
+        np.testing.assert_array_equal(res.arms[-30:], np.broadcast_to(INIT92_ARMS, (30, 14)))
         self.assertEqual(res.fps, 30)
 
     def test_plan_hands_path(self):
-        table = TableBox.from_gap(0.15)
+        table = TableBox.from_gap(0.20)
         lo, hi = self.amp.Scene(table).hand_range.T
         closed = np.where(
             hi >= -lo, np.minimum(0.5, hi), np.maximum(-0.5, lo)
         )  # 0.5 rad toward each joint's wide side
-        state = self.state(UNITREE_INIT_ARMS, closed)
+        state = self.state(INIT92_ARMS, closed)
         res = self.amp.plan(self.request(state, np.zeros(14), table, "hands"))
         self.assertTrue(res.ok, res.reason)
         self.assertEqual(res.tokens.shape, (0, 64))
-        np.testing.assert_array_equal(res.arms, np.broadcast_to(UNITREE_INIT_ARMS, res.arms.shape))
+        np.testing.assert_array_equal(res.arms, np.broadcast_to(INIT92_ARMS, res.arms.shape))
         np.testing.assert_array_equal(res.hands[0], closed)
         np.testing.assert_array_equal(res.hands[-1], np.zeros(14))
         moving = np.flatnonzero(np.abs(np.diff(res.hands, axis=0)).max(1) > 0)
@@ -551,7 +562,7 @@ class SceneTests(unittest.TestCase):
         # both rows clear the table board by > margin; the straight motion between them passes through it
         mj = self.mujoco
         arms = {}
-        for name, delta in (("up", -0.5), ("mid", 0.0), ("down", 0.5)):
+        for name, delta in (("up", -0.9), ("mid", 0.0), ("down", 0.9)):  # far enough to clear the 8 cm margin
             a = UNITREE_INIT_ARMS.copy()
             a[[3, 10]] += delta  # both elbows: the hands swing up or down
             arms[name] = a
@@ -571,20 +582,22 @@ class SceneTests(unittest.TestCase):
         d = np.array(
             [scene.table_distances(scene.set_state(self.state(a), nominal_takeover())) for a in rows]
         )
-        self.assertGreater(d.min(), 0.03)
-        self.assertIsNone(table_rule_violation(d, 0.03, 0.005))  # every row passes on its own
+        self.assertGreater(d.min(), Limits().margin)
+        self.assertIsNone(table_rule_violation(d, Limits().margin, 0.005))  # every row passes on its own
         q_mid = scene.set_state(self.state(arms["mid"]), nominal_takeover())
         self.assertLess(scene.table_distances(q_mid).min(), 0)
-        with self.assertRaisesRegex(Refused, "^verify.*table"):  # fps 0.5: 1 rad per row is within the caps
+        with self.assertRaisesRegex(
+            Refused, "^verify.*table"
+        ):  # fps 0.5: 1.8 rad per row = 0.9 rad/s, within the caps
             self.amp.verify(scene, q0, rows, np.zeros((6, 14)), Limits(), fps=0.5)
 
     def test_descent_init_to_stance_plans(self):
         limits = Limits(wall_s=1.0)  # R20: a slower or loaded machine; stricter than the default (R16)
-        for gap in (0.10, 0.15):
+        for gap in (0.20, 0.25):
             req = PlanRequest(
                 1,
                 "descent",
-                self.state(UNITREE_INIT_ARMS),
+                self.state(INIT92_ARMS),
                 self.STANCE,
                 TableBox.from_gap(gap),
                 nominal_takeover(),
@@ -595,20 +608,22 @@ class SceneTests(unittest.TestCase):
             n = len(res.arms)
             self.assertEqual(res.tokens.shape, (n, 64))
             np.testing.assert_array_equal(res.hands, np.zeros((n, 14)))
-            np.testing.assert_array_equal(res.arms[:30], np.broadcast_to(UNITREE_INIT_ARMS, (30, 14)))
+            np.testing.assert_array_equal(res.arms[:30], np.broadcast_to(INIT92_ARMS, (30, 14)))
             np.testing.assert_array_equal(res.arms[-30:], np.broadcast_to(self.STANCE, (30, 14)))
-            self.assertGreaterEqual(res.stats["min_table"], 0.03)  # start and goal are both over the margin
+            self.assertGreaterEqual(
+                res.stats["min_table"], Limits().margin
+            )  # start and goal both over the margin
             self.assertLessEqual(res.stats["max_speed"], 1.0)
             self.assertLessEqual(res.stats["max_acc"], 4.0)
             self.assertEqual(res.stats["direction"], "backward")  # a descent tries backward first
 
     def test_arm_paths_not_wiggly(self):
-        straight = np.abs(UNITREE_INIT_ARMS - self.STANCE).max()
+        straight = np.abs(INIT92_ARMS - self.STANCE).max()
         for kind, start, goal in (
-            ("startup", self.STANCE, UNITREE_INIT_ARMS),
-            ("descent", UNITREE_INIT_ARMS, self.STANCE),
+            ("startup", self.STANCE, INIT92_ARMS),
+            ("descent", INIT92_ARMS, self.STANCE),
         ):
-            for gap in (0.10, 0.15):
+            for gap in (0.20, 0.25):
                 res = self.amp.plan(self.request(self.state(start), goal, TableBox.from_gap(gap), kind))
                 self.assertTrue(res.ok, f"{kind} gap {gap}: {res.reason}")
                 self.assertLessEqual(res.stats["path_rad"], 3.0 * straight, f"{kind} gap {gap}")  # R19
@@ -618,16 +633,16 @@ class SceneTests(unittest.TestCase):
         from unittest import mock
 
         def bad_shortcut(scene, path, limits, deadline):
-            return path[[0, -1]]  # straight start -> goal: through the table edge at gap 0.10
+            return path[[0, -1]]  # straight start -> goal: through the margin at the table edge at gap 0.20
 
-        req = self.request(self.state(self.STANCE), UNITREE_INIT_ARMS, TableBox.from_gap(0.10), "startup")
+        req = self.request(self.state(self.STANCE), INIT92_ARMS, TableBox.from_gap(0.20), "startup")
         with mock.patch.object(self.amp, "_shortcut", side_effect=bad_shortcut) as patched:
             res = self.amp.plan(req)
         self.assertTrue(patched.called)
         self.assertTrue(res.ok, res.reason)
         self.assertFalse(res.stats["smoothed"])
         self.assertIn("verify", res.stats["smoothed_refused"])
-        self.assertGreater(res.stats["path_rad"], 1.5 * np.abs(UNITREE_INIT_ARMS - self.STANCE).max())
+        self.assertGreater(res.stats["path_rad"], 1.5 * np.abs(INIT92_ARMS - self.STANCE).max())
 
     def test_verify_rotation_bound_subdivides(self):
         scene = self.amp.Scene(TableBox(near_x=0.6, top_z=0.8))  # far from the hands
@@ -659,15 +674,15 @@ class SceneTests(unittest.TestCase):
         scene = self.scene  # gap 0.05: the stance wrists start under the margin
         q0 = scene.set_state(self.state(self.STANCE), nominal_takeover())
         d0 = scene.table_distances(q0)
-        self.assertLess(d0.min(), 0.03)
+        self.assertLess(d0.min(), Limits().margin)
         dip = None
         for j in range(14):  # an arm joint step that brings a geom closer to the table than at the start
             for step in (0.05, -0.05):
                 q = q0.copy()
                 q[scene.arm_qadr[j]] += step
-                if table_rule_violation(np.stack([d0, scene.table_distances(q)]), 0.03, 0.005) and (
-                    scene.self_collision(q, Limits()) is None
-                ):
+                if table_rule_violation(
+                    np.stack([d0, scene.table_distances(q)]), Limits().margin, 0.005
+                ) and (scene.self_collision(q, Limits()) is None):
                     dip = q
         self.assertIsNotNone(dip)
         q_goal = q0.copy()
@@ -690,7 +705,7 @@ class SceneTests(unittest.TestCase):
 
     def test_plan_refusal_is_result_not_exception(self):
         state = replace(self.state(self.STANCE), age_s=0.5)
-        res = self.amp.plan(self.request(state, UNITREE_INIT_ARMS, TableBox.from_gap(0.15), "startup"))
+        res = self.amp.plan(self.request(state, INIT92_ARMS, TableBox.from_gap(0.20), "startup"))
         self.assertFalse(res.ok)
         self.assertIn("stale", res.reason)
         self.assertEqual(res.arms.shape, (0, 14))
@@ -700,7 +715,7 @@ class SceneTests(unittest.TestCase):
     def test_plan_unexpected_error_is_result(self):
         from unittest import mock
 
-        req = self.request(self.state(self.STANCE), UNITREE_INIT_ARMS, TableBox.from_gap(0.15), "startup")
+        req = self.request(self.state(self.STANCE), INIT92_ARMS, TableBox.from_gap(0.20), "startup")
         with mock.patch.object(self.amp, "solve_path", side_effect=RuntimeError("boom")):
             res = self.amp.plan(req)
         self.assertFalse(res.ok)
@@ -721,9 +736,9 @@ class PathTests(unittest.TestCase):
         body = DEFAULT.copy()
         body[15:29] = STANCE_ARMS
         cls.stance = make_state(body)
-        cls.scenes = {gap: amp.Scene(TableBox.from_gap(gap)) for gap in (0.05, 0.10)}
+        cls.scenes = {gap: amp.Scene(TableBox.from_gap(gap)) for gap in (0.05, 0.20)}
         cls.q0 = {gap: s.set_state(cls.stance, nominal_takeover()) for gap, s in cls.scenes.items()}
-        cls.path = amp.solve_path(cls.scenes[0.10], cls.q0[0.10], UNITREE_INIT_ARMS, Limits())
+        cls.path = amp.solve_path(cls.scenes[0.20], cls.q0[0.20], INIT92_ARMS, Limits())
 
     def assert_clear(self, gap, path, limits=Limits()):
         """R15 per-geom table rule and R14 per-pair self-collision floors at every sample, with no tolerance."""
@@ -737,20 +752,20 @@ class PathTests(unittest.TestCase):
     def test_stance_to_raised_goal_clears_table(self):
         path = self.path
         self.assertGreater(len(path), 1)
-        self.assertEqual(path.shape[1], self.scenes[0.10].m.nq)
-        np.testing.assert_array_equal(path[0], self.q0[0.10])
+        self.assertEqual(path.shape[1], self.scenes[0.20].m.nq)
+        np.testing.assert_array_equal(path[0], self.q0[0.20])
         self.assertGreaterEqual(
-            self.assert_clear(0.10, path).min(), 0.03
+            self.assert_clear(0.20, path).min(), Limits().margin
         )  # R12: SOLVER_PAD keeps it >= margin
-        arm_qadr = self.scenes[0.10].arm_qadr
-        self.assertLess(np.abs(path[-1, arm_qadr] - UNITREE_INIT_ARMS).max(), 0.02)
+        arm_qadr = self.scenes[0.20].arm_qadr
+        self.assertLess(np.abs(path[-1, arm_qadr] - INIT92_ARMS).max(), 0.02)
 
     def test_non_arm_dofs_exactly_frozen(self):
-        keep = np.ones(self.scenes[0.10].m.nq, bool)
-        keep[self.scenes[0.10].arm_qadr] = False
+        keep = np.ones(self.scenes[0.20].m.nq, bool)
+        keep[self.scenes[0.20].arm_qadr] = False
         np.testing.assert_allclose(
             self.path[:, keep],
-            np.broadcast_to(self.q0[0.10][keep], self.path[:, keep].shape),
+            np.broadcast_to(self.q0[0.20][keep], self.path[:, keep].shape),
             rtol=0,
             atol=1e-9,
         )
@@ -758,7 +773,7 @@ class PathTests(unittest.TestCase):
     def test_freeze_task_holds_non_arm_dofs(self):
         import mink
 
-        scene, q0 = self.scenes[0.10], self.q0[0.10]
+        scene, q0 = self.scenes[0.20], self.q0[0.20]
         m, mink_limits, freeze = self.amp._ik_problem(scene, q0, Limits())
         posture = mink.PostureTask(m, cost=1.0)
         target = q0.copy()
@@ -785,24 +800,22 @@ class PathTests(unittest.TestCase):
             mock.patch.object(mink, "solve_ik", side_effect=mink.NoSolutionFound("daqp")),
             self.assertRaises(Refused) as ctx,
         ):
-            self.amp.solve_path(self.scenes[0.10], self.q0[0.10], UNITREE_INIT_ARMS, Limits())
+            self.amp.solve_path(self.scenes[0.20], self.q0[0.20], INIT92_ARMS, Limits())
         self.assertEqual(ctx.exception.reason, "solver")
 
     def test_nan_goal_refused(self):
-        goal = UNITREE_INIT_ARMS.copy()
+        goal = INIT92_ARMS.copy()
         goal[3] = np.nan
         with self.assertRaises(Refused):  # never a success: NaN errors must not end the search as "reached"
-            self.amp.solve_path(self.scenes[0.10], self.q0[0.10], goal, Limits())
+            self.amp.solve_path(self.scenes[0.20], self.q0[0.20], goal, Limits())
 
     def test_steps_respect_speed_cap(self):
-        arm = self.path[:, self.scenes[0.10].arm_qadr]
+        arm = self.path[:, self.scenes[0.20].arm_qadr]
         self.assertLessEqual(np.abs(np.diff(arm, axis=0)).max(), Limits().v_max / 200 + 1e-6)  # QP tolerance
 
     def test_stall_without_vias_refuses(self):
         try:
-            path = self.amp.solve_path(
-                self.scenes[0.05], self.q0[0.05], UNITREE_INIT_ARMS, Limits(), vias=False
-            )
+            path = self.amp.solve_path(self.scenes[0.05], self.q0[0.05], INIT92_ARMS, Limits(), vias=False)
         except Refused as e:
             self.assertEqual(e.reason, "stalled")
         else:
@@ -810,7 +823,7 @@ class PathTests(unittest.TestCase):
 
     def test_timeout(self):
         with self.assertRaisesRegex(Refused, "timeout"):
-            self.amp.solve_path(self.scenes[0.10], self.q0[0.10], UNITREE_INIT_ARMS, Limits(wall_s=1e-4))
+            self.amp.solve_path(self.scenes[0.20], self.q0[0.20], INIT92_ARMS, Limits(wall_s=1e-4))
 
 
 if __name__ == "__main__":

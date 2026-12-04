@@ -13,8 +13,12 @@ Writes OUT.npz (arms, hands, meta json: source, table, IK error, clearances) and
 OSMesa; a warning if neither works). sonic_table_startup.py plan --init-pose and the streamer read it with
 load_init_pose (numpy only).
 
+Planning margin 8 cm (user 2026-12-04): the supported table gap is 0.20 m or more, and the palms need to be at 0.92 m
+or higher for an 0.80 m top (lower targets are refused: the hand hulls cannot keep the margin).
+
 Usage: make_init_pose.py OUT.npz --gap G [--top-z Z] --left X Y Z --right X Y Z [--hands-from READY.npz]
        make_init_pose.py OUT.npz --gap G [--top-z Z] --from-ready READY.npz
+  e.g. make_init_pose.py init_gap20.npz --gap 0.20 --left 0.30 0.20 0.92 --right 0.30 -0.20 0.92
 """
 
 from __future__ import annotations
@@ -211,10 +215,19 @@ def main() -> None:
 
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("out", type=Path)
-    p.add_argument("--gap", type=float, required=True, help="table near edge in front of the torso, m")
+    p.add_argument(
+        "--gap",
+        type=float,
+        required=True,
+        help="table near edge in front of the torso, m (supported: >= 0.20)",
+    )
     p.add_argument("--top-z", type=float, default=0.80)
     p.add_argument(
-        "--left", type=float, nargs=3, metavar=("X", "Y", "Z"), help="left palm target, take-over frame"
+        "--left",
+        type=float,
+        nargs=3,
+        metavar=("X", "Y", "Z"),
+        help="left palm target, take-over frame (z >= top + 0.12 m, e.g. 0.30 0.20 0.92)",
     )
     p.add_argument("--right", type=float, nargs=3, metavar=("X", "Y", "Z"), help="right palm target")
     p.add_argument(

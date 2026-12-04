@@ -14,9 +14,9 @@ plays this precomputed path instead (legs stay at SONIC's nominal standing):
 
 Stance = the arm pose the official deploy reaches in planner mode (measured in sim, streamer logs 2026-09-24).
 Usage (GEAR_ROOT=<GR00T-WholeBodyControl checkout>, or the audit container with /gear_sonic mounted):
-  python make_init_pose.py init.npz --gap 0.15 --left 0.30 0.20 0.88 --right 0.30 -0.20 0.88
-  python sonic_table_startup.py plan --init-pose init.npz --gap 0.15 --out startup.npz
-  python sonic_table_startup.py check --startup startup.npz --gaps 0.10 0.15 0.20
+  python make_init_pose.py init.npz --gap 0.20 --left 0.30 0.20 0.92 --right 0.30 -0.20 0.92
+  python sonic_table_startup.py plan --init-pose init.npz --gap 0.20 --out startup.npz
+  python sonic_table_startup.py check --startup startup.npz --gaps 0.20 0.25 0.30
 """
 
 from __future__ import annotations
@@ -149,9 +149,9 @@ def plan(a):
         body = DEFAULT.copy()
         body[15:29] = arms
         state = amp.RobotState(body, hands, hands, np.array([1.0, 0, 0, 0]), 0.0)
-        req = amp.PlanRequest(
-            0, kind, state, goal, table, amp.Takeover(DEFAULT[:12].copy(), 0.0), amp.Limits(), held_token=held
-        )
+        # take-over from the state the request uses (here the R1 nominal state), never a separate nominal pose
+        takeover = amp.Takeover(state.body_q[:12].copy(), amp.yaw_deg(state.base_quat))
+        req = amp.PlanRequest(0, kind, state, goal, table, takeover, amp.Limits(), held_token=held)
         t0 = time.monotonic()
         res = amp.plan(req, enc, gate=gate)
         res.stats["plan_and_gate_s"] = time.monotonic() - t0

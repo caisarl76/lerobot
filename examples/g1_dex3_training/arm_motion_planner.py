@@ -65,7 +65,7 @@ class Takeover:
 
 @dataclass
 class Limits:
-    margin: float = 0.03
+    margin: float = 0.08  # user 12-04: 8 cm planning margin (supported table gap >= 0.20 m)
     start_min: float = 0.005
     body_min: float = 0.01
     v_max: float = 1.0
