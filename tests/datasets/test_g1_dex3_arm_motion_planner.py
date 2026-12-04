@@ -41,6 +41,19 @@ INIT92_ARMS = np.array(
     + [-0.009846, -1.031164, 0.275435, -0.192508, 1.624695, 0.010959, 0.204924]
 )
 
+# R14 bent-leg poses (user 12-04): legs + waist (body_q[:15]) reached in the Task 7/7b session recordings (decoder +
+# physics harness, 2026-12-04): the session stance (gap 0.20, tick 1004, before the startup) and two init holds (gap 0.15
+# tick 1485; gap 0.30 stay-at-init run tick 1338). Of every stance / init-hold tick of those recordings (known arm poses
+# put on their legs, and the reached poses themselves), these give the minimum of each ALLOWED_BODY_PAIRS pair.
+BENT_LEGS_WAIST = {
+    "stance gap20": [-0.194557, -0.014221, -0.016096, 0.590262, -0.410137, 0.002388, -0.372907, 0.044424, 0.000234,
+                     0.608971, -0.250876, -0.04121, -0.032999, -0.008804, -0.029224],
+    "init hold gap15": [-0.197276, -0.003648, 0.046726, 0.554569, -0.333005, 0.014909, -0.320446, 0.02836, 0.037587,
+                        0.545784, -0.200298, -0.01009, -0.00398, -0.006856, 0.003679],
+    "init hold gap30": [-0.177894, -0.012517, 0.052493, 0.544473, -0.337251, 0.022102, -0.333875, 0.044138, 0.044959,
+                        0.520732, -0.155352, -0.021575, -0.007376, -0.005872, 0.002453],
+}  # fmt: skip
+
 HAS_SCENE = Path(
     f"{os.environ.get('GEAR_ROOT', '/nonexistent')}/gear_sonic/data/robot_model/model_data/g1/scene_43dof.xml"
 ).exists()
@@ -315,20 +328,65 @@ class SceneTests(unittest.TestCase):
         self.assertLess(moved_deg, 1e-3)
         self.amp.validate(req, scene)  # no refusal
 
-    def test_step_refused(self):
-        """One foot moved relative to the other since the take-over: 3 cm (left hip pitch) or 4 deg (left hip yaw)."""
-        for j, delta, what in ((0, -0.06, "cm"), (2, np.radians(4.0), "deg")):
-            legs = self.DEFAULT[:12].copy()
-            legs[j] += delta
+    def right_foot_legs(self, shift, turn_deg):
+        """Legs (from DEFAULT) whose right ankle sits `shift` (m, pelvis frame) from DEFAULT's and turned turn_deg about
+        its own vertical axis; left leg unchanged. Gauss-Newton on the right leg joints."""
+        legs = self.DEFAULT[:12].copy()
+        scene = self.scene
+        _, _, p0, r0 = scene.feet(legs)
+        c, s = math.cos(math.radians(turn_deg)), math.sin(math.radians(turn_deg))
+        p_goal, r_goal = p0 + shift, np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]]) @ r0
+
+        def err(x):
+            _, _, p, r = scene.feet(x)
+            e = r @ r_goal.T
+            return np.r_[
+                p - p_goal, 0.5 * np.array([e[2, 1] - e[1, 2], e[0, 2] - e[2, 0], e[1, 0] - e[0, 1]])
+            ]
+
+        for _ in range(20):
+            e = err(legs)
+            jac = np.stack([(err(legs + 1e-6 * np.eye(12)[j]) - e) / 1e-6 for j in range(6, 12)], axis=1)
+            legs[6:12] -= np.linalg.lstsq(jac, e, rcond=None)[0]
+        self.assertLess(np.abs(err(legs)).max(), 1e-6)
+        return legs
+
+    def test_one_foot_turning_reads_as_yaw_not_translation(self):
+        """A foot turning 6 deg about its own ankle, no translation: < 0.5 cm of translation, 6 deg of relative yaw;
+        refused on the yaw only."""
+        legs = self.right_foot_legs(np.zeros(3), 6.0)
+        req, table = self.feet_request(legs)
+        scene = self.amp.Scene(table)
+        moved_m, moved_deg = scene.feet_moved(legs, self.DEFAULT[:12])
+        self.assertLess(moved_m, 0.005)
+        self.assertAlmostEqual(moved_deg, 6.0, places=2)
+        with self.assertRaisesRegex(Refused, r"feet moved since take-over: relative yaw 6\.0 deg") as e:
+            self.amp.validate(req, scene)
+        self.assertNotIn("translation", e.exception.reason)
+
+    def test_step_refused_on_translation(self):
+        """One foot moved 3 cm (forward, then sideways) relative to the other, no turn: refused on the translation."""
+        for shift in ((0.03, 0, 0), (0, -0.03, 0)):
+            legs = self.right_foot_legs(np.array(shift), 0.0)
             req, table = self.feet_request(legs)
             scene = self.amp.Scene(table)
             moved_m, moved_deg = scene.feet_moved(legs, self.DEFAULT[:12])
-            if what == "cm":
-                self.assertGreater(moved_m, 0.02)
-            else:
-                self.assertAlmostEqual(moved_deg, 4.0, places=1)
-            with self.assertRaisesRegex(Refused, "feet moved since take-over"):
+            self.assertAlmostEqual(moved_m, 0.03, places=4)
+            self.assertLess(moved_deg, 0.01)
+            with self.assertRaisesRegex(Refused, r"feet moved since take-over: translation 3\.0 cm") as e:
                 self.amp.validate(req, scene)
+            self.assertNotIn("yaw", e.exception.reason)
+
+    def test_body_turn_with_feet_planted_accepted(self):
+        """The pelvis turns 4 deg on planted feet and the base yaw reports it: the feet did not move."""
+        legs = self.DEFAULT[:12].copy()
+        f0 = self.scene.feet(legs)
+        c, s = math.cos(math.radians(-4.0)), math.sin(math.radians(-4.0))
+        rz = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])  # the feet seen from a pelvis turned +4 deg
+        f1 = tuple(rz @ v for v in f0)
+        self.assertLess(self.amp.feet_change(f0, f1, 4.0)[0], 1e-6)
+        self.assertGreater(self.amp.feet_change(f0, f1, 0.0)[0], 0.015)  # without the base yaw: ~1.7 cm
+        self.assertLess(self.amp.feet_change(f0, f1, 4.0)[1], 1e-6)
 
     def test_nominal_state_frame(self):
         q = self.scene.set_state(make_state(), nominal_takeover())
@@ -491,9 +549,13 @@ class SceneTests(unittest.TestCase):
             (UNITREE_INIT_ARMS, None),
             (self.ready_arms, self.ready_hands),
         ]
-        d = np.stack(
-            [scene.pair_distances(scene.set_state(self.state(a, h), nominal_takeover())) for a, h in poses]
-        )
+        states = [self.state(a, h) for a, h in poses]
+        for legs in BENT_LEGS_WAIST.values():  # the same arm poses on the reached bent legs (user 12-04)
+            for st in states[: len(poses)]:
+                body = st.body_q.copy()
+                body[:15] = legs
+                states.append(replace(st, body_q=body))
+        d = np.stack([scene.pair_distances(scene.set_state(st, nominal_takeover())) for st in states])
         under = {
             scene.pair_names[i]: d[:, i].min() - 0.002 for i in np.flatnonzero(d.min(0) < Limits().body_min)
         }

@@ -10,7 +10,8 @@ every arm and hand geom must be within MISMATCH_M of where it is in the measured
 Fixed passes, not a time budget (the result must not depend on CPU load): full speed pass 0 and one correction pass
 (commanded arms += planned - reached, clipped to the joint range and the speed and acceleration caps; the kinematic
 verify stays on the planned path), then the same at half speed, stopping at the first pass that passes; then a
-refusal with the reached numbers. A wall-time backstop (BACKSTOP_S) refuses ("time") inside the client's 40 s timeout.
+refusal with the reached numbers. A wall-time backstop (BACKSTOP_S) refuses ("time") inside the client's 40 s
+timeout: it counts plan()'s own time (stats plan_s) and the predicted length of the next step.
 
 Addition to the check harness: the Dex3 fingers are position-controlled here (a PD on their torque motors to the
 commanded hands, as the real hands are). check leaves them unactuated; simulate(finger_pd=False) matches check exactly.
@@ -38,7 +39,11 @@ TABLE_CAP = 0.05  # m: reached table distances are computed up to this (larger r
 FINGER_KP, FINGER_KD = 2.0, 0.1  # Nm/rad, Nm s/rad: finger PD on the scene's hand torque motors
 SMOOTH_ROWS = 9  # correction: moving average over 0.3 s
 CORRECTIONS = 1  # correction passes per speed: pass 0 + pass 1 at full speed, then at half speed (user 12-04)
-BACKSTOP_S = 35.0  # s of gate wall time, then "time" (plan() takes ~3 s before it; the client waits 40 s)
+# s from the plan() start to the predicted end of the next gate step, else "time" (the client waits 40 s). Measured 12-04,
+# gap 0.20, every pass run: plan 2.9 s, passes 6.6 / 7.1 / 8.1 / 9.3 s (0.4 s wall per simulated s), re-time 1.7 s:
+# the 4th pass ends at 37.2 s (predicted 36.0 s)
+BACKSTOP_S = 37.0
+HALF_RETIME_S = 2.0  # s, predicted half_speed_result time (measured 1.5-1.7 s)
 MISMATCH_M = 0.02  # m: an arm/hand geom this far from the measured pose at the warm-up end -> "sim mismatch"
 DECODER_THREADS = 4
 
@@ -270,6 +275,17 @@ def simulate(req, tokens, hands, hold_s: float = HOLD_S, finger_pd: bool = True)
     return sim.reached()
 
 
+def settle_request(req):
+    """R33: req measured the way a robot state is: the harness holds req.held_token for HOLD_S from req's pose, and the
+    request takes that reached state (measured hands = reached, the hand command kept) and the take-over from it."""
+    from arm_motion_planner import RobotState, Takeover, yaw_deg
+
+    st = start(req, np.asarray(req.held_token, np.float32)).state()
+    state = RobotState(st["body_q"], st["hands"], req.state.hands_cmd, st["base_quat"], 0.0)
+    takeover = Takeover(st["body_q"][:12].copy(), yaw_deg(st["base_quat"]))
+    return dataclasses.replace(req, state=state, takeover=takeover)
+
+
 def request_from_reached(reached: Reached, prev, kind: str, goal, held_token, takeover=None, limits=None):
     """The next segment's request as the streamer would send it after `prev` (the simulated request): the measured state
     is the reached state at the end of the end hold, with prev's held hand command. The take-over is the one fixed at
@@ -469,8 +485,10 @@ def close_loop(
     """Gate a planned PlanResult with fixed passes (user 12-04): full speed pass 0 and `passes` correction passes (arm
     kinds), then, if none passed, the half-speed retry (the planned geometry re-timed with v_max / 2, a_max / 2: stricter
     limits, R16; re-verified) with the same passes; it stops at the first pass that passes. A sim mismatch at the
-    warm-up end refuses at once. Before each step the wall time is checked against backstop_s ("time"); otherwise the
-    clock plays no part. Returns a PlanResult: ok with the gate-passed tokens and stats["gated"] = True (arms = the
+    warm-up end refuses at once. Before each step (each simulation and the half-speed re-time) the time since the
+    plan() start (result.stats plan_s + gate time) plus the step's predicted length (the slowest wall time per simulated
+    second so far; the re-time also needs the first half-speed pass to fit) must stay within backstop_s, else "time": a
+    refusal comes before the client's 40 s. Otherwise the clock plays no part. Returns a PlanResult: ok with the gate-passed tokens and stats["gated"] = True (arms = the
     planned path, re-timed with the commanded one and re-verified when corrected; duration_s, max_speed, min_table
     describe that returned path), or ok=False with "gate: ..." and the reached numbers of the last simulation. stats gains
     reached_min_table, reached_max_speed, passes, half_speed, half_speed_ran, gated, gate_s and gate_log (one entry per
@@ -484,26 +502,44 @@ def close_loop(
     try:
         encoder = encoder or load_encoder()
 
+        # plan() ran before the gate: the client's timeout covers both
+        spent0 = float(result.stats.get("plan_s", 0.0))
+        rate = [0.0]  # wall s per simulated s, the slowest so far
+
+        def sim_seconds(n_rows: int) -> float:
+            return n_rows / result.fps + 2 * HOLD_S + BLEND_S
+
+        def late(next_s: float, half: bool, p: int) -> bool:
+            """Log a "time" refusal if the next step (next_s predicted) would end past backstop_s."""
+            if spent0 + time.monotonic() - t0 + next_s <= backstop_s:
+                return False
+            log.append({"half_speed": half, "pass": p, "problems": [f"time: {backstop_s:.0f} s backstop"]})
+            return True
+
         def play(att) -> bool:
             """Run att's passes; False if the backstop stopped them."""
             while not att.done:
-                if time.monotonic() - t0 > backstop_s:
-                    log.append(
-                        {
-                            "half_speed": att.half,
-                            "pass": att.p,
-                            "problems": [f"time: {backstop_s:.0f} s backstop"],
-                        }
-                    )
+                n = sim_seconds(len(att.tokens))
+                if late(rate[0] * n, att.half, att.p):
                     return False
+                ts = time.monotonic()
                 att.run()
+                rate[0] = max(rate[0], (time.monotonic() - ts) / n)
             return True
 
         full = _Attempt(req, result, req.limits, False, passes, encoder, log)
         in_time = play(full)
         win = full if full.ok else None
         slow = None
-        if win is None and half_speed and in_time and not full.mismatch and full.reached is not None:
+        # the half-speed path is at most ~2x as long: no re-time when its first pass cannot end in time
+        if (
+            win is None
+            and half_speed
+            and in_time
+            and not full.mismatch
+            and full.reached is not None
+            and not late(HALF_RETIME_S + rate[0] * sim_seconds(2 * len(result.hands)), True, 0)
+        ):
             lim = dataclasses.replace(req.limits, v_max=req.limits.v_max / 2, a_max=req.limits.a_max / 2)
             planned_slow = half_speed_result(req, result, lim, encoder)
             if not planned_slow.ok:

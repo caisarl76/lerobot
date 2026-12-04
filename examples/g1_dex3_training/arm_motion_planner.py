@@ -24,16 +24,20 @@ from sonic_targets import ACTION_NAMES, NOMINAL_BODY
 TORSO_FRONT_X = 0.08  # torso mesh max x, pelvis frame (same as sonic_table_startup.TORSO_FRONT_X)
 LIMIT_TOL = 0.02  # a measured joint may sit this far past its limit (encoder noise at the stop)
 KINDS = ("startup", "return", "descent", "hands")
-# R14: self-collision pairs allowed under body_min, each with its own floor = min over the known poses - 0.002 m. Known
-# poses: DEFAULT arms, sonic_table_startup.STANCE_ARMS, UNITREE_INIT_ARMS (hands open) and ready_pose_261020_ep76
-# (its own hands); measured 2026-12-03 in the convex-hull scene_43dof model (cm: DEFAULT, STANCE, INIT, READY). Not
-# adjacent links: the thumbs and the left wrist hang against the hip-roll hulls when the arms are down.
+# R14: self-collision pairs allowed under body_min, each with its own floor = min over the measured poses - 0.002 m.
+# Straight-leg known poses: DEFAULT arms, sonic_table_startup.STANCE_ARMS, UNITREE_INIT_ARMS (hands open) and
+# ready_pose_261020_ep76 (its own hands); measured 2026-12-03 in the convex-hull scene_43dof model (cm: DEFAULT, STANCE,
+# INIT, READY). Bent-leg poses (user 12-04): the same arm poses on the legs and waist reached at the session stance and
+# init holds of the Task 7/7b session recordings (test BENT_LEGS_WAIST; min cm in the last column); only the right thumb
+# went lower there (STANCE arms on init-hold legs, -0.93 cm; was -0.0083). No other pair went under body_min.
+# Not adjacent links: the thumbs and the left wrist hang against the hip-roll hulls when the arms are down.
+# These floors are fixed: a stricter request body_min does not tighten them (pair_floors uses body_min for the rest).
 # Geom key = "<body>/<n>": the n-th collision geom of that body (the XML geoms have no names).
 ALLOWED_BODY_PAIRS = {
-    ("left_wrist_yaw_link/1", "left_hip_roll_link/0"): 0.0057,  # 7.69, 3.83, 27.82, 0.77
-    ("left_hand_thumb_1_link/0", "left_hip_roll_link/0"): -0.0065,  # 5.78, 0.97, 28.90, -0.45
-    ("left_hand_thumb_2_link/0", "left_hip_roll_link/0"): -0.0127,  # 4.90, -1.04, 29.08, -1.07
-    ("right_hand_thumb_2_link/0", "right_hip_roll_link/0"): -0.0083,  # 4.89, -0.63, 29.15, 40.26
+    ("left_wrist_yaw_link/1", "left_hip_roll_link/0"): 0.0057,  # 7.69, 3.83, 27.82, 0.77; bent 0.92
+    ("left_hand_thumb_1_link/0", "left_hip_roll_link/0"): -0.0065,  # 5.78, 0.97, 28.90, -0.45; bent 0.22
+    ("left_hand_thumb_2_link/0", "left_hip_roll_link/0"): -0.0127,  # 4.90, -1.04, 29.08, -1.07; bent -0.43
+    ("right_hand_thumb_2_link/0", "right_hip_roll_link/0"): -0.0113,  # 4.89, -0.63, 29.15, 40.26; bent -0.93
 }
 
 
@@ -75,8 +79,8 @@ class Limits:
     waist_tol: float = 0.1
     leg_tol: float = 0.5  # rad from nominal: a sanity bound only (user 12-04: SONIC bends legs 0.12-0.22)
     takeover_yaw_deg: float = 15.0  # user 12-04 (was 5): the planner turns its model by the measured yaw
-    feet_tol_m: float = 0.02  # feet planted (service): the right sole in the left sole frame vs at take-over
-    feet_tol_deg: float = 3.0
+    feet_tol_m: float = 0.02  # feet planted (service, feet_change): inter-ankle translation vs at take-over
+    feet_tol_deg: float = 3.0  # and the relative yaw between the feet
     hands_settled: float = 0.1
     wall_s: float = 2.0
     hold_s: float = 1.0
@@ -282,6 +286,31 @@ def _qz(deg: float):
     return np.array([math.cos(math.radians(deg) / 2), 0.0, 0.0, math.sin(math.radians(deg) / 2)])
 
 
+def _floor_frame(feet) -> tuple[np.ndarray, np.ndarray, float]:
+    """(right ankle - left ankle, in the floor frame; right foot heading - left foot heading, deg). Floor frame: z = the
+    mean sole normal, x = the pelvis heading projected onto the floor. Neither foot's own yaw turns it."""
+    pl, rl, pr, rr = (np.asarray(v, float) for v in feet)
+    up = rl[:, 2] + rr[:, 2]
+    up /= np.linalg.norm(up)
+    x = np.array([1.0, 0.0, 0.0]) - up[0] * up
+    x /= np.linalg.norm(x)
+    f = np.stack([x, np.cross(up, x), up], axis=1)
+    heading = [math.degrees(math.atan2(*(f.T @ r[:, 0])[1::-1])) for r in (rl, rr)]
+    return f.T @ (pr - pl), _wrap_deg(heading[1] - heading[0])
+
+
+def feet_change(feet0, feet1, turn_deg: float = 0.0) -> tuple[float, float]:
+    """Feet planted check (user 12-04): (m, deg) between two leg poses (Scene.feet tuples), each foot's own yaw kept
+    apart from translation. m: change of the inter-ankle vector in the floor frame (_floor_frame), the later one turned
+    back by turn_deg (base yaw change between them), i.e. in a world-fixed heading. deg: change of the relative yaw
+    between the feet. One foot turning about its own ankle reads as 0 m and its turn in deg."""
+    v0, yaw0 = _floor_frame(feet0)
+    v1, yaw1 = _floor_frame(feet1)
+    c, s = math.cos(math.radians(turn_deg)), math.sin(math.radians(turn_deg))
+    v1 = np.array([c * v1[0] - s * v1[1], s * v1[0] + c * v1[1], v1[2]])
+    return float(np.linalg.norm(v1 - v0)), abs(_wrap_deg(yaw1 - yaw0))
+
+
 class Scene:
     """scene_43dof.xml plus the table box `table_top`, in the take-over frame (the robot turns, the table is fixed)."""
 
@@ -348,8 +377,9 @@ class Scene:
         q[2] = -rob.sole_min_z()
         return q
 
-    def feet(self, legs) -> tuple[np.ndarray, np.ndarray]:
-        """Leg kinematics: the right sole frame (right_ankle_roll_link) in the left one: (position [3], rotation [3, 3])."""
+    def feet(self, legs) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Leg kinematics, pelvis frame: (left ankle position [3], left rotation [3, 3], right position, right rotation)
+        of the {left,right}_ankle_roll_link frames."""
         mj, k, rob = self._mj, self.robot.kin, self.robot
         k.qpos[:] = 0
         k.qpos[3] = 1
@@ -358,15 +388,17 @@ class Scene:
         left, right = (
             mj.mj_name2id(self.m, mj.mjtObj.mjOBJ_BODY, f"{s}_ankle_roll_link") for s in ("left", "right")
         )
-        rl = k.xmat[left].reshape(3, 3)
-        return rl.T @ (k.xpos[right] - k.xpos[left]), rl.T @ k.xmat[right].reshape(3, 3)
+        return (
+            k.xpos[left].copy(),
+            k.xmat[left].reshape(3, 3).copy(),
+            k.xpos[right].copy(),
+            k.xmat[right].reshape(3, 3).copy(),
+        )
 
-    def feet_moved(self, legs, takeover_legs) -> tuple[float, float]:
-        """(m, deg): how far the feet moved relative to each other since the take-over (feet-planted check, user 12-04).
-        Legs may bend; a step or a slipping foot changes this."""
-        (p1, r1), (p0, r0) = self.feet(legs), self.feet(takeover_legs)
-        cos = np.clip((np.trace(r0.T @ r1) - 1) / 2, -1.0, 1.0)
-        return float(np.linalg.norm(p1 - p0)), math.degrees(math.acos(cos))
+    def feet_moved(self, legs, takeover_legs, turn_deg: float = 0.0) -> tuple[float, float]:
+        """(m, deg) since the take-over (feet-planted check, user 12-04): feet_change of the two leg poses; turn_deg =
+        base yaw now - base yaw at the take-over."""
+        return feet_change(self.feet(takeover_legs), self.feet(legs), turn_deg)
 
     def geom_key(self, g: int) -> str:
         """'<body>/<n>': the n-th collision geom of its body (scene_43dof geoms have no names)."""
@@ -402,7 +434,8 @@ class Scene:
         return self._distances(qpos, self.self_pairs, distmax)
 
     def pair_floors(self, limits: Limits) -> np.ndarray:
-        """R14: per-pair minimum distance: the ALLOWED_BODY_PAIRS floor, else limits.body_min."""
+        """R14: per-pair minimum distance: the ALLOWED_BODY_PAIRS floor (fixed: a stricter limits.body_min does not
+        tighten it), else limits.body_min."""
         return np.array([ALLOWED_BODY_PAIRS.get(n, limits.body_min) for n in self.pair_names])
 
     def self_collision(self, qpos: np.ndarray, limits: Limits, d: np.ndarray | None = None) -> str | None:
@@ -436,12 +469,16 @@ def validate(req: PlanRequest, scene: Scene, allow_v_max: float = Limits.v_max) 
         raise Refused("; ".join(problems))
     if scene.table != table:
         raise ValueError("scene was built for a different table than the request")
-    moved_m, moved_deg = scene.feet_moved(state.body_q[:12], req.takeover.legs)
-    if not (moved_m <= lim.feet_tol_m and moved_deg <= lim.feet_tol_deg):
-        raise Refused(
-            f"feet moved since take-over: {moved_m * 100:.1f} cm, {moved_deg:.1f} deg (max {lim.feet_tol_m * 100:.0f} "
-            f"cm, {lim.feet_tol_deg:.0f} deg): re-measure the table and restart"
-        )
+    moved_m, moved_deg = scene.feet_moved(
+        state.body_q[:12], req.takeover.legs, _wrap_deg(yaw_deg(state.base_quat) - req.takeover.yaw)
+    )
+    feet = []
+    if not moved_m <= lim.feet_tol_m:
+        feet.append(f"translation {moved_m * 100:.1f} cm (max {lim.feet_tol_m * 100:.0f} cm)")
+    if not moved_deg <= lim.feet_tol_deg:
+        feet.append(f"relative yaw {moved_deg:.1f} deg (max {lim.feet_tol_deg:.0f} deg)")
+    if feet:
+        raise Refused(f"feet moved since take-over: {', '.join(feet)}: re-measure the table and restart")
     goal = np.asarray(req.goal, float)
     hands_kind = req.kind == "hands"
     lo, hi = scene.hand_range.T if hands_kind else scene.arm_range.T
@@ -515,7 +552,8 @@ def table_floors(scene: Scene, q_start: np.ndarray, limits: Limits) -> np.ndarra
 
 def _ik_problem(scene: Scene, q0: np.ndarray, limits: Limits, table_floor: np.ndarray | None = None):
     """The mink model, limits and constraints solve_path uses: (model, limits, [DofFreezingTask on every non-arm dof]).
-    table_floor: per table geom minimum distance (table_floors); None = margin + SOLVER_PAD for every geom."""
+    table_floor: per table geom minimum distance (table_floors, the R23 retreat only); None = margin + SOLVER_PAD for
+    every geom (the search)."""
     import mink
 
     arm_dof = scene.robot.vadr[15:29]
@@ -592,17 +630,14 @@ def solve_path(
     q_goal = q0.copy()
     q_goal[scene.arm_qadr] = goal
 
-    floors = table_floors(scene, q0, limits)  # R22: from the (retreated) start, for both directions
-
+    # the search starts at or above margin + SOLVER_PAD on every geom: plain floors (R22 floors act in the retreat only)
     def forward():
-        return _solve_one(scene, q0, goal, limits, vias, deadline, table_floor=floors)
+        return _solve_one(scene, q0, goal, limits, vias, deadline)
 
     def backward():
         start = np.clip(q0[scene.arm_qadr], *scene.arm_range.T)
         # reversed, it ends within GOAL_TOL of the start: begin at the exact start (verified like the rest later)
-        path = np.vstack(
-            [q0, _solve_one(scene, q_goal, start, limits, vias, deadline, table_floor=floors)[::-1]]
-        )
+        path = np.vstack([q0, _solve_one(scene, q_goal, start, limits, vias, deadline)[::-1]])
         d = np.array([scene.table_distances(q) for q in path])
         if why := table_rule_violation(d, limits.margin, limits.start_min, names=scene.table_names):
             raise Refused(f"stalled: the backward path breaks the start rule: {why}")
@@ -691,7 +726,6 @@ def _solve_one(
     limits: Limits,
     vias: bool,
     deadline: float,
-    table_floor: np.ndarray | None = None,
 ) -> np.ndarray:
     """One mink search q0 -> goal (14 arm values, in range): plain, then each via set. Raises Refused("solver" |
     "stalled" | "timeout")."""
@@ -700,7 +734,7 @@ def _solve_one(
     q_goal = q0.copy()
     q_goal[scene.arm_qadr] = goal
     arm_dof = scene.robot.vadr[15:29]
-    m, mink_limits, freeze = _ik_problem(scene, q0, limits, table_floor)
+    m, mink_limits, freeze = _ik_problem(scene, q0, limits)
     posture = mink.PostureTask(m, cost=1.0)
     posture.set_target(q_goal)
     # keeps the redundant arm dofs near the goal while a palm via-point leads

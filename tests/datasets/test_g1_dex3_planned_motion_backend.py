@@ -205,6 +205,7 @@ def test_single_sender_and_no_gaps(rig):
         threading.get_ident()
     }  # RPC holds: own thread
     assert [c["kind"] for c in client.calls] == ["hands", "return", "hands"]
+    assert [c["request_id"] for c in client.calls] == [1, 2, 3]  # one counter across the per-request clients
     assert be.at_ready and np.allclose(be.rest_hands, INIT_HANDS)
 
 
@@ -426,6 +427,14 @@ def test_cli_plan_server_needs_sonic_and_a_handoff_blend(monkeypatch, capsys, tm
     plan = ["--plan-server", "tcp://ws:5591", "--init-pose", str(tmp_path / "i.npz"), "--table", "0.3,0.8"]
     for extra in (["--backend", "decoupled"], ["--startup-tokens", "s.npz"], ["--handoff-blend-s", "0"]):
         assert "excludes" in cli_error(monkeypatch, capsys, *plan, *extra)
+
+
+def test_cli_plan_server_is_sim_only_and_ends_on_the_planner(monkeypatch, capsys, tmp_path):
+    """Robot guard: plan mode refuses without --gate-dir (no real-robot exit policy yet) and needs --end planner."""
+    plan = ["--plan-server", "tcp://ws:5591", "--init-pose", str(tmp_path / "i.npz"), "--table", "0.3,0.8"]
+    assert "sim-only (needs --gate-dir)" in cli_error(monkeypatch, capsys, *plan)
+    err = cli_error(monkeypatch, capsys, *plan, "--gate-dir", str(tmp_path), "--end", "stop")
+    assert "needs --end planner" in err
 
 
 def yaw_quat(deg):

@@ -857,7 +857,7 @@ def main():
     p.add_argument(
         "--plan-server",
         metavar="tcp://WS:5591",
-        help="table-safe plan mode (with --init-pose and --table): after the POSE switch on the planner token, every "
+        help="table-safe plan mode (with --init-pose and --table; sim only for now: needs --gate-dir): after the POSE switch on the planner token, every "
         "arm and hand move (to the init pose, between trials, the descent) is planned, verified and sim-gated by "
         "arm_motion_service.py on this address; a refusal holds at an operator gate (Enter = retry)",
     )
@@ -905,6 +905,15 @@ def main():
             p.error(f"--table: {e}")
         if bad := table_problems(a.table):
             p.error(f"--table: {'; '.join(bad)}")
+        if a.end != "planner":
+            p.error("--plan-server needs --end planner (the planned descent ends on the planner blend)")
+        if a.gate_dir is None:
+            # spec "Execution contract": lasting refusals end in a forced exit (no stop, no PLANNER command) until the
+            # real-robot exit policy is decided from the Task 8 send-cut experiments
+            p.error(
+                "--plan-server is sim-only (needs --gate-dir) until the real-robot exit policy is decided (spec "
+                "'Execution contract', Task 8 send-cut experiments)"
+            )
     if a.trials is not None:
         if a.trials < 1 or a.session_dir is None or a.log:
             p.error("--trials needs --session-dir and a count >= 1 (it replaces --log)")

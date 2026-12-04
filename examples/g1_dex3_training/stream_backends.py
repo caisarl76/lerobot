@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import itertools
 import json
 import os
 import select
@@ -72,7 +73,6 @@ PLAN_CHANGE_TILT_DEG = 1.0
 PLAN_TRIES = 3  # plans per operator gate while the robot keeps moving
 PLAN_GATE_DIR_GATES = 3  # R2: --gate-dir runs (no operator) pass this many refusal gates, then RuntimeError
 HANDS_SETTLE_TICKS = 100  # <= 2 s for the measured hands to reach the end of a hand path
-HANDS_SETTLED = 0.1  # rad
 DEBUG_CUT_TICKS = 25
 FORCED_EXIT = (
     "[streamer] forced exit: streamer stopped sending; what the deploy does next needs a separate check"
@@ -330,6 +330,8 @@ class SonicBackend:
         self.init = load_init_pose(init_pose) if init_pose else None
         self.takeover: Takeover | None = None  # legs and yaw measured at the POSE switch (the table frame)
         self.stance_arms: np.ndarray | None = None  # arms measured at the POSE switch: the descent goal
+        # plan request ids over the whole process (a fresh client per request)
+        self.request_ids = itertools.count(1)
         cut = getattr(a, "debug_cut", None)
         self.cut = cut.rsplit(":", 1) if cut else None  # --debug-cut PHASE:MODE (sims)
         self.cut_phase, self.cut_n, self.cut_done = None, 0, False
@@ -667,7 +669,8 @@ class SonicBackend:
     # Sender rule: the main thread sends tick by tick, except inside holding() (entered only around a plan RPC), where
     # only its thread sends the command last sent at entry.
     def make_client(self):
-        """A fresh PlanClient (40 s timeout) per request, used only by that request's worker thread (not thread-safe).
+        """A fresh PlanClient (40 s timeout) per request, used only by that request's worker thread (not thread-safe); the
+        request_id comes from the backend's counter (request_ids), so ids stay unique across clients.
         Imported here: zmq + msgpack, plan mode only."""
         try:
             from .arm_motion_service import PlanClient
@@ -725,6 +728,7 @@ class SonicBackend:
                 return "; ".join(problems)
             rep = self._rpc(
                 {
+                    "request_id": next(self.request_ids),
                     "kind": kind,
                     "state": {
                         k: getattr(snap, k)
@@ -792,7 +796,10 @@ class SonicBackend:
         for _ in ticks(HANDS_SETTLE_TICKS):
             self.send(tokens[-1], hands[-1], "hands settle")
             msg = self.state.latest()
-            if msg is not None and np.abs(observation_state(msg)[14:] - hands[-1]).max() <= HANDS_SETTLED:
+            if (
+                msg is not None
+                and np.abs(observation_state(msg)[14:] - hands[-1]).max() <= Limits().hands_settled
+            ):
                 return None
         return "hands did not settle"
 

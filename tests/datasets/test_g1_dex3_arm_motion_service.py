@@ -85,6 +85,10 @@ class ClientTests(unittest.TestCase):
         client.timeout_s = 2.0
         self.assertEqual(client.plan(kind="startup")["tag"], "second")
 
+    def test_caller_request_id(self):
+        self.serve()
+        self.assertEqual(PlanClient(self.addr).plan(request_id=7, kind="startup")["request_id"], 7)
+
     def test_mismatched_request_id_dropped(self):
         self.serve(reply=lambda r: {"request_id": r["request_id"] + 1, "ok": True})
         t0 = time.monotonic()
@@ -157,7 +161,7 @@ class ServiceTests(unittest.TestCase):
         port = free_port()
         # protocol tests: no closed-loop gate (tested in test_g1_dex3_closed_loop_gate)
         threading.Thread(target=svc.serve, args=(port,), kwargs={"gate": False}, daemon=True).start()
-        cls.client = PlanClient(f"tcp://127.0.0.1:{port}", timeout_s=30.0)
+        cls.client = PlanClient(f"tcp://127.0.0.1:{port}", timeout_s=40.0)
         for _ in range(100):  # the encoder loads first
             if cls.client.ping():
                 break
@@ -237,7 +241,7 @@ class ServiceTests(unittest.TestCase):
         self.assertIn("looser", self.client.plan(**fast)["reason"])  # default server: 1.0 cap
         port = free_port()
         threading.Thread(target=svc.serve, args=(port, 2.0), kwargs={"gate": False}, daemon=True).start()
-        client = PlanClient(f"tcp://127.0.0.1:{port}", timeout_s=30.0)
+        client = PlanClient(f"tcp://127.0.0.1:{port}", timeout_s=40.0)
         for _ in range(100):
             if client.ping():
                 break

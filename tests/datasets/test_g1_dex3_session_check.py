@@ -116,3 +116,25 @@ def test_speed_feet_tilt():
         and not c["tilt_max_deg"]["pass"]
         and not c["foot_contacts_min"]["pass"]
     )
+
+
+def test_handback_blend_boundary_not_judged():
+    """The hand-back blend (straight after the descent) moves the arms toward the planner token's own reference, which
+    the commanded-arm model does not know: no boundary there, and no false fail."""
+    tl = timeline()
+    n = len(PHASES)
+    extra = ["descent"] * 30 + ["handback blend"] * 100
+    tl["phase"] += extra
+    for k in ("arms", "cmd"):
+        tl[k] = np.vstack([tl[k], np.repeat(tl[k][-1:], len(extra), 0)])
+    tl["arms"][n + 30 :, 2] += np.linspace(
+        0, 0.1, 100
+    )  # reached drifts with the token blend, command unchanged
+    for k, v in (("table", tl["table"][-1:]), ("floor", tl["floor"][-1:]), ("feet", tl["feet"][-1:]),
+                 ("tilt", tl["tilt"][-1:])):  # fmt: skip
+        tl[k] = np.concatenate([tl[k], np.repeat(v, len(extra), 0)])
+    tl["contact"] += [""] * len(extra)
+    c = sts.session_criteria(tl)["criteria"]["boundary_err_rad"]
+    assert c["pass"] and not [
+        e for e in c["each"] if "handback" in e["boundary"] or "descent" in e["boundary"]
+    ]

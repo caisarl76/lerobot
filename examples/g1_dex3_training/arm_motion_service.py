@@ -9,7 +9,7 @@ Protocol (msgpack): arrays are {"b": float32 bytes, "shape": [...]}.
 held_token: the token the streamer holds now; the closed-loop gate (closed_loop_gate.close_loop, on by default) starts
 its simulation there. stats then carry the reached numbers (reached_min_table, reached_max_speed, passes, half_speed)
 and gated (True only when the gate ran and passed; False with --no-gate). A reply can take up to plan (~3 s) + the
-gate (fixed passes, a 35 s wall-time backstop): the client timeout is 40 s.
+gate (fixed passes, a 37 s wall-time backstop from the plan start): the client timeout is 40 s.
 """
 
 from __future__ import annotations
@@ -53,7 +53,7 @@ def unpack_arrays(x):
 class PlanClient:
     """Lazy-pirate REQ client. Not thread-safe: use it from one thread (ZMQ sockets are not)."""
 
-    def __init__(self, addr: str, timeout_s: float = 40.0):  # plan (~3 s) + closed-loop gate (35 s backstop)
+    def __init__(self, addr: str, timeout_s: float = 40.0):  # plan + gate: 37 s backstop (closed_loop_gate)
         self.addr, self.timeout_s, self.sock = addr, timeout_s, None
         self._ids = itertools.count(1)
 
@@ -82,9 +82,11 @@ class PlanClient:
         self._close()
         return None
 
-    def plan(self, **request_fields) -> dict | None:
-        """request_fields: kind, state, goal, table, takeover, limits, held_token (see the module docstring)."""
-        return self._ask({"op": "plan", "request_id": next(self._ids), **request_fields})
+    def plan(self, request_id: int | None = None, **request_fields) -> dict | None:
+        """request_fields: kind, state, goal, table, takeover, limits, held_token (see the module docstring).
+        request_id: the caller's id (unique across clients); None = this client's own counter."""
+        rid = next(self._ids) if request_id is None else request_id
+        return self._ask({"op": "plan", "request_id": rid, **request_fields})
 
     def ping(self) -> bool:
         return bool(self._ask({"op": "ping"}, timeout_s=1.0) is not None)

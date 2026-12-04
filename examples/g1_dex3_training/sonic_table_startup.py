@@ -135,56 +135,89 @@ def concat(parts, held) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[dict]]
 
 
 def plan(a):
-    """Startup and shutdown paths for one init pose and table, planned with arm_motion_planner.plan from the nominal
-    state (R1: legs and waist DEFAULT, upright, take-over = the same state, hands measured = command). Forward: arm path
-    stance -> init arms (hands 0), then a hand path 0 -> init hands if they are not 0. Reverse: a hand path init hands
-    -> 0 (if needed), then the descent init arms -> stance (hands 0). Hands never move during an arm path.
+    """Startup and shutdown paths for one init pose and table, planned with arm_motion_planner.plan from a settled sim
+    state (R33): the nominal stance (legs and waist DEFAULT) held on the stance token in the gate's decoder+physics
+    harness (closed_loop_gate.settle_request), take-over from that state; every later request starts from the state the
+    harness reaches after playing the previous segment (closed_loop_gate.simulate, as the streamer would measure it),
+    the same take-over. Forward: arm path stance -> init arms (hands 0), then a hand path 0 -> init hands if they are
+    not 0. Reverse: a hand path init hands -> 0 (if needed), then the descent to the stance arms measured at the
+    take-over (hands 0). Hands never move during an arm path.
     Each segment passes the closed-loop gate (closed_loop_gate.close_loop; --no-gate skips it, offline comparison only)
     from the token held before it: the startup from the stance token (stands in for the planner token), every later
-    segment from the previous segment's last token (the reverse from the forward path's last token)."""
+    segment from the previous segment's last token (the reverse from the forward path's last token).
+    --gap and --top-z must give the table the init pose was made for (its meta), else refused."""
     import arm_motion_planner as amp
     from make_init_pose import load_init_pose
 
     init_arms, init_hands = load_init_pose(a.init_pose)
+    init_meta = json.loads(str(np.load(a.init_pose)["meta"]))
     table = amp.TableBox.from_gap(a.gap, a.top_z)
+    made_for = init_meta.get("table") or {}
+    if not all(
+        np.isclose(v, made_for.get(k, np.nan), atol=1e-6) for k, v in dataclasses.asdict(table).items()
+    ):
+        raise SystemExit(
+            f"[plan] --gap {a.gap} --top-z {a.top_z} give table {dataclasses.asdict(table)}, but {a.init_pose} was made "
+            f"for {made_for or 'an unknown table'}: use the init pose's --gap and --top-z"
+        )
     enc = SonicEncoder(MODEL / "model_encoder.onnx", MODEL / "observation_config.yaml")
     zero = np.zeros(14)
     gate = None if a.no_gate else cg.close_loop
 
-    def run(kind, arms, hands, goal, held):
-        body = DEFAULT.copy()
-        body[15:29] = arms
-        state = amp.RobotState(body, hands, hands, np.array([1.0, 0, 0, 0]), 0.0)
-        # take-over from the state the request uses (here the R1 nominal state), never a separate nominal pose
-        takeover = amp.Takeover(state.body_q[:12].copy(), amp.yaw_deg(state.base_quat))
-        req = amp.PlanRequest(0, kind, state, goal, table, takeover, amp.Limits(), held_token=held)
+    def run(req):
         t0 = time.monotonic()
         res = amp.plan(req, enc, gate=gate)
         res.stats["plan_and_gate_s"] = time.monotonic() - t0
         if not res.ok:
             raise SystemExit(
-                f"[plan] {kind} refused after {res.stats['plan_and_gate_s']:.1f} s: {res.reason}"
+                f"[plan] {req.kind} refused after {res.stats['plan_and_gate_s']:.1f} s: {res.reason}"
             )
         reached = "" if gate is None else (
             f", reached min table {res.stats['reached_min_table'] * 100:.2f} cm, passes {res.stats['passes']}, "
             f"half speed {res.stats['half_speed']}"
         )  # fmt: skip
-        print(f"[plan] {kind}: {res.stats['duration_s']:.1f} s, min table {res.stats['min_table'] * 100:.2f} cm"
+        print(f"[plan] {req.kind}: {res.stats['duration_s']:.1f} s, min table {res.stats['min_table'] * 100:.2f} cm"
               f"{reached}, planned in {res.stats['plan_and_gate_s']:.1f} s", flush=True)  # fmt: skip
         return res
 
-    start = run("startup", STANCE_ARMS, zero, init_arms, cg.pose_token(STANCE_ARMS, enc))
-    at_init = start.arms[-1]  # = init arms clipped into the joint range (R9)
+    def after(req, res, kind, goal, held):
+        """The next request: the state the harness reaches after req's segment (its played tokens and hands), the
+        hand command at the segment end, the first request's take-over."""
+        toks = (
+            np.repeat(np.asarray(req.held_token, np.float32)[None], len(res.hands), 0)
+            if req.kind == "hands"
+            else res.tokens
+        )
+        nxt = cg.request_from_reached(
+            cg.simulate(req, toks, res.hands), req, kind, goal, held, takeover=req0.takeover
+        )
+        hands_cmd = np.asarray(res.hands[-1], float)
+        return dataclasses.replace(nxt, state=dataclasses.replace(nxt.state, hands_cmd=hands_cmd))
+
+    body = DEFAULT.copy()
+    body[15:29] = STANCE_ARMS
+    nominal = amp.RobotState(body, zero, zero, np.array([1.0, 0, 0, 0]), 0.0)
+    req0 = cg.settle_request(
+        amp.PlanRequest(0, "startup", nominal, init_arms, table, amp.Takeover(body[:12].copy(), 0.0), amp.Limits(),
+                        held_token=cg.pose_token(STANCE_ARMS, enc))
+    )  # fmt: skip
+    start = run(req0)
     fwd = [("startup", start)]
+    last = (req0, start)
     held = start.tokens[-1]
     if np.any(init_hands != 0):
-        fwd.append(("hands", run("hands", at_init, zero, init_hands, held)))
+        req = after(*last, "hands", init_hands, held)
+        last = (req, run(req))
+        fwd.append(("hands", last[1]))
     arms, hands, tokens, segments = concat(fwd, held=None)
     # the reverse starts where the streamer rests: the forward path's last token and hands (clipped, R9)
     rev = []
     if np.any(hands[-1] != 0):
-        rev.append(("hands", run("hands", at_init, hands[-1], zero, tokens[-1])))
-    rev.append(("descent", run("descent", at_init, zero, STANCE_ARMS, tokens[-1])))
+        req = after(*last, "hands", zero, tokens[-1])
+        last = (req, run(req))
+        rev.append(("hands", last[1]))
+    stance_arms = req0.state.body_q[15:29]  # the streamer's descent goal: the arms measured at the take-over
+    rev.append(("descent", run(after(*last, "descent", stance_arms, tokens[-1]))))
     rev_arms, rev_hands, rev_tokens, rev_segments = concat(rev, held=tokens[-1])
     for x, h, t, segs in ((arms, hands, tokens, segments), (rev_arms, rev_hands, rev_tokens, rev_segments)):
         both = (np.abs(np.diff(x, axis=0)).max(1) > 0) & (np.abs(np.diff(h, axis=0)).max(1) > 0)
@@ -194,13 +227,14 @@ def plan(a):
                 a0, b0 = sg["rows"]
                 held_tok = tokens[-1] if t is rev_tokens and a0 == 0 else t[a0 - 1]
                 assert (t[a0:b0] == held_tok).all(), "a hand path must hold the token held before it"
-    init_meta = json.loads(str(np.load(a.init_pose)["meta"]))
     meta = {
         "fps": FPS,
         "duration_s": len(arms) / FPS,
         "reverse_duration_s": len(rev_arms) / FPS,
         "max_joint_speed_rad_s": float(np.abs(np.diff(np.c_[arms, hands], axis=0)).max() * FPS),
-        "planner": "arm_motion_planner.plan (mink), nominal state (R1)",
+        "planner": "arm_motion_planner.plan (mink), settled sim state (R33)",
+        "takeover": {"legs": req0.takeover.legs.tolist(), "yaw_deg": req0.takeover.yaw},
+        "stance_arms_measured": stance_arms.tolist(),
         "init_pose": {
             "file": str(a.init_pose),
             "arms": init_arms.tolist(),
@@ -288,7 +322,8 @@ def check(a):
         if "rev_tokens" in z:
             rev = play(robot, dec, table, clears, rec, z["rev_tokens"], meta["duration_s"])
             rev["final_arm_error_rad_max"] = round(
-                float(np.abs(robot.state()[0][15:29] - STANCE_ARMS).max()), 3
+                float(np.abs(robot.state()[0][15:29] - meta.get("stance_arms_measured", STANCE_ARMS)).max()),
+                3,
             )
         if a.record:
             edge = float(robot.m.body("table").pos[0] - 0.4)
@@ -310,8 +345,12 @@ def check(a):
 TICK_HZ = 50
 TRIAL_PHASES = ("blend in", "episode")  # the policy's own motion (R31): reported, not judged
 ARM_KINDS = ("startup", "return", "descent")
-# token boundaries (spec "Token boundaries"): the first tick of these phases, and the first tick after an arm path
-BOUNDARY_PHASES = tuple(f"{k} blend" for k in ARM_KINDS) + ("blend in", "handback blend")
+# token boundaries (spec "Token boundaries"): the first tick of these phases, and the first tick after an arm path.
+# Not the hand-back blend (nor "after descent" when it follows): it blends tokens to the planner token, whose arm
+# reference is not a joint pose the harness knows (the decoder output is a PD setpoint), so a commanded-arm model of it
+# (Commanded: linear to the take-over arms) gives false fails. It is still judged by clearance, contacts, feet, tilt and
+# reached speed.
+BOUNDARY_PHASES = tuple(f"{k} blend" for k in ARM_KINDS) + ("blend in",)
 GATE_TICKS = 50  # each operator gate (Enter) is pressed after 1 s
 WAIT_TICKS = 25  # 0.5 s on the rest pose before the first chunk (wait_tick)
 CHUNK_S = 2.0  # the scripted trial: one chunk, init pose -> end pose
@@ -579,7 +618,11 @@ def session_criteria(tl: dict) -> dict:
                                     "pass": bool(speed[k] <= cg.REACHED_SPEED_MAX), **_where(ph, k)}  # fmt: skip
     # token boundaries: reached vs commanded arm change over the 0.2 s after the switch (k - 1 -> k - 1 + 0.2 s)
     starts = [
-        k for k in range(1, n) if ph[k] != ph[k - 1] and (ph[k] in BOUNDARY_PHASES or ph[k - 1] in ARM_KINDS)
+        k
+        for k in range(1, n)
+        if ph[k] != ph[k - 1]
+        and (ph[k] in BOUNDARY_PHASES or ph[k - 1] in ARM_KINDS)
+        and ph[k] != "handback blend"
     ]
     each = []
     for k in starts:
