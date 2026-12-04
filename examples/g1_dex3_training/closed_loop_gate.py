@@ -36,10 +36,10 @@ TABLE_CAP = 0.05  # m: reached table distances are computed up to this (larger r
 FINGER_KP, FINGER_KD = 2.0, 0.1  # Nm/rad, Nm s/rad: finger PD on the scene's hand torque motors
 SMOOTH_ROWS = 9  # correction: moving average over 0.3 s
 HALF_PLAN_S = 3.0  # s, fallback estimate of the half-speed re-time + verify + encode, for the time budget
+CORRECT_S = 0.3  # s, smoothing + retime of one correction (measured ~0.1 s), for the time budget
 STOP_GAIN = 0.001  # m: a correction pass that gains less reached table clearance ends the passes
-GATE_BUDGET_S = (
-    20.0  # close_loop wall time: plan() ~3 s before it, one simulation may overrun; RPC timeout 30 s
-)
+# close_loop wall time (R27: pass 1 + the reserved half-speed retry); plan() takes ~3 s before it; RPC timeout 40 s
+GATE_BUDGET_S = 24.0
 DECODER_THREADS = 4
 
 
@@ -437,15 +437,19 @@ def half_speed_result(req, result, lim, encoder):
 def close_loop(
     req, result, passes: int = 3, encoder=None, half_speed: bool = True, budget_s: float = GATE_BUDGET_S
 ):
-    """Gate a planned PlanResult within budget_s. Order (R24): pass 0 (the planned tokens); correction passes
-    (commanded arms += planned - reached, arm kinds) only while the time left after the pass still covers the half-speed
-    retry (its plan time + its first simulation: the half-speed ticks at the pass-0 per-tick time); the half-speed retry (the planned geometry re-timed with
-    v_max / 2, a_max / 2, stricter limits, R16, re-verified; its own pass 0 and corrections while time is left); then the remaining full-speed passes if
-    time is left; then a refusal "gate: ..." with the reached numbers of the last simulation. A simulation that would not
-    fit in the budget is not started. Returns a PlanResult: ok with the gate-passed tokens and stats["gated"] = True
+    """Gate a planned PlanResult within budget_s. Order (R24, R27):
+    1. pass 0 (the planned tokens);
+    2. pass 1 (commanded arms += planned - reached, arm kinds) only if the time left AFTER it (its simulation, the next
+       correction's retime + encode, a final re-verify) still covers the half-speed reserve: the retry's re-time +
+       verify + encode, its first simulation (the half-speed ticks at the pass-0 per-tick time) and the work after it;
+    3. the half-speed retry: the planned geometry re-timed with v_max / 2, a_max / 2 (stricter limits, R16) and
+       re-verified; its own pass 0 and corrections while they fit;
+    4. the remaining full-speed passes while they fit;
+    then a refusal "gate: ..." with the reached numbers of the last simulation. No simulation starts unless it and the
+    work after it fit in the budget. Returns a PlanResult: ok with the gate-passed tokens and stats["gated"] = True
     (arms = the planned path, re-timed with the commanded one and re-verified when corrected; duration_s, max_speed,
     min_table describe that returned path), or ok=False. stats gains reached_min_table, reached_max_speed, passes,
-    half_speed, gated, gate_s and gate_log (one entry per simulation or skipped step)."""
+    half_speed, half_speed_ran, gated, gate_s and gate_log (one entry per simulation or skipped step)."""
     import arm_motion_planner as amp
 
     if not result.ok:
@@ -457,8 +461,15 @@ def close_loop(
         deadline = t0 + budget_s
         per_tick = [0.007]  # s per simulated tick, updated after each simulation
 
+        # work around a simulation: preparing the next correction (smooth + retime + encode) and the final re-verify of a
+        # corrected win; both bounded by the pass-0 plan's own measured verify / encode times
+        verify_s = result.stats.get("verify_s") or 1.0
+        encode_s = result.stats.get("encode_s") or 0.5
+        post_s = CORRECT_S + encode_s + verify_s
+
         def fits(att, extra=0.0):
-            return time.monotonic() + att.ticks() * per_tick[0] + extra <= deadline
+            """att's next simulation plus the work after it (and `extra`) ends inside the budget."""
+            return time.monotonic() + att.ticks() * per_tick[0] + post_s + extra <= deadline
 
         full = _Attempt(req, result, req.limits, False, passes, encoder, log)
         if fits(full):
@@ -467,23 +478,17 @@ def close_loop(
             log.append({"half_speed": False, "pass": 0, "problems": [f"time budget {budget_s} s used up"]})
             full.done = True
         win = full if full.ok else None
-        # R24 reserve for the half-speed retry: its plan time (re-time + verify + encode) + its first simulation, i.e.
-        # the half-speed path's ticks (motion twice as long, holds unchanged) at the per-tick time of the pass-0 sim
-        plan_s = (result.stats.get("verify_s") or 0.0) + (result.stats.get("encode_s") or 0.0) or HALF_PLAN_S
+        # R24/R26 reserve for the half-speed retry: its plan (re-time + verify + encode), its first simulation (the
+        # half-speed path's ticks, motion twice as long and holds unchanged, at the pass-0 per-tick time) and the work
+        # after that simulation (post_s)
         hold = math.ceil(req.limits.hold_s * result.fps)
         half_rows = 2 * max(len(result.arms) - 2 * hold, 0) + 2 * hold
         half_ticks = half_rows * TICK_HZ / result.fps + (2 * HOLD_S + BLEND_S) * TICK_HZ
         reserve = (
-            plan_s + half_ticks * log[0]["sim_s"] / full.reached.t.size if full.reached is not None else 0.0
+            (verify_s + encode_s) + half_ticks * per_tick[0] + post_s if full.reached is not None else 0.0
         )
-        # pass 1 runs if, before it, the time left still covers the reserve (and the pass itself fits)
-        while (
-            win is None
-            and not full.done
-            and full.p <= 1
-            and fits(full)
-            and (not half_speed or time.monotonic() + reserve <= deadline)
-        ):
+        # R27: pass 1 runs only if the time left AFTER it (its simulation and the work after it) still covers the reserve
+        while win is None and not full.done and full.p <= 1 and fits(full, reserve if half_speed else 0.0):
             full.run(per_tick)  # passes 2+ come after the half-speed retry
             win = full if full.ok else None
         slow = None

@@ -7,7 +7,9 @@ Protocol (msgpack): arrays are {"b": float32 bytes, "shape": [...]}.
      -> {"request_id", "ok", "reason", "arms", "hands", "tokens", "fps", "stats", "stats_note"}
   {"op": "ping"} -> {"ok": True}
 held_token: the token the streamer holds now; the closed-loop gate (closed_loop_gate.close_loop, on by default) starts
-its simulation there. stats then carry the reached numbers (reached_min_table, reached_max_speed, passes, half_speed).
+its simulation there. stats then carry the reached numbers (reached_min_table, reached_max_speed, passes, half_speed)
+and gated (True only when the gate ran and passed; False with --no-gate). A reply can take up to plan (~3 s) + the
+gate budget (24 s): the client timeout is 40 s (R27).
 """
 
 from __future__ import annotations
@@ -51,7 +53,9 @@ def unpack_arrays(x):
 class PlanClient:
     """Lazy-pirate REQ client. Not thread-safe: use it from one thread (ZMQ sockets are not)."""
 
-    def __init__(self, addr: str, timeout_s: float = 30.0):  # plan + closed-loop gate: up to ~27 s
+    def __init__(
+        self, addr: str, timeout_s: float = 40.0
+    ):  # plan (~3 s) + closed-loop gate (budget 24 s), R27
         self.addr, self.timeout_s, self.sock = addr, timeout_s, None
         self._ids = itertools.count(1)
 

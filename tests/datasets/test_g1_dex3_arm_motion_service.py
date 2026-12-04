@@ -131,7 +131,7 @@ class ClientTests(unittest.TestCase):
         a[0] = 1.0
 
     def test_default_timeout(self):
-        self.assertEqual(PlanClient(self.addr).timeout_s, 30.0)
+        self.assertEqual(PlanClient(self.addr).timeout_s, 40.0)
 
     def test_client_import_needs_no_planner(self):
         code = (

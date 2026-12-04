@@ -304,7 +304,7 @@ if __name__ == "__main__":
     s.add_argument(
         "--no-gate", action="store_true", help="skip the closed-loop gate (offline comparison only)"
     )
-    s.add_argument("--gate-budget-s", type=float, default=20.0, help="gate wall time; 20 s = the service's (offline "
+    s.add_argument("--gate-budget-s", type=float, default=24.0, help="gate wall time; 24 s = the service's (offline "
                    "diagnostics may raise it to see the half-speed retry)")  # fmt: skip
     s = sub.add_parser("check")
     s.add_argument("--startup", required=True)

@@ -154,6 +154,18 @@ class GateTests(unittest.TestCase):
         self.assertTrue(out.stats["half_speed"] or "half-speed" in out.reason, out.reason)
         self.assertLessEqual(out.stats["gate_s"], self.cg.GATE_BUDGET_S + 1.0)
 
+    def test_pass1_never_starves_the_half_speed_retry(self):
+        """R27: with a 16 s budget the old rule (reserve checked BEFORE pass 1) ran pass 1 and left no time for the
+        half-speed retry; now pass 1 is skipped because the reserve must remain AFTER it, and the retry runs."""
+        out = self.cg.close_loop(self.req, self.res, encoder=self.encoder, budget_s=16.0)
+        log = out.stats["gate_log"]
+        sims = [(x["half_speed"], x["pass"]) for x in log if "reached_min_table" in x]
+        print("16 s budget:", sims, round(out.stats["gate_s"], 1))
+        self.assertTrue(out.stats["half_speed_ran"], log)
+        first_half = next(i for i, x in enumerate(sims) if x[0])
+        self.assertNotIn((False, 1), sims[:first_half])  # no full-speed pass 1 before the retry
+        self.assertLessEqual(out.stats["gate_s"], 16.0 + 1.0)
+
     def test_correction_reduces_hold_offset(self):
         """One correction pass (commanded += planned - reached) lowers the end-hold arm error, for a startup at 0.25."""
         import make_init_pose as mip
