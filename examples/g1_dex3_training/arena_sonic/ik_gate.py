@@ -128,10 +128,19 @@ def run(args):
             jq = wp.to_torch(robot.data.joint_pos).cpu().double().numpy()
             return p, q, jq
 
+        trace = []  # per tick, with --trace: command (motor order), pelvis, palms, wrists, joints (Isaac order), env frame
+
         def step(q43):
             env.step(torch.as_tensor(np.asarray(q43, np.float32), device=dev))
+            if args.trace:
+                p, q, jq = state()
+                trace.append([np.asarray(q43, np.float32)[:, :29], p[:, pel_i], q[:, pel_i],
+                              *(p[:, palm_i[s]].mean(1) for s in SIDES), *(q[:, wrist_i[s]] for s in SIDES), jq])  # fmt: skip
 
         targets, rows = grid(), []
+        if args.only:  # a subset of the grid, e.g. samples to render
+            keep = {tuple(t) for t in json.loads(Path(args.only).read_text())}
+            targets = [t for t in targets if t in keep]
         for start in range(0, len(targets), n):
             batch = targets[start : start + n]
             env.reset()
@@ -139,10 +148,10 @@ def run(args):
                 step(np.tile(default43, (n, 1)))
             p, q, _ = state()
             root_yaw = np.radians(args.spawn_yaw_deg)
-            sols, tgt_env, pel0 = [None] * n, [None] * n, [None] * n
+            sols, tgt_env, pel0, q0 = [None] * n, [None] * n, [None] * n, [None] * n
             for i, (side, x, y, z) in enumerate(batch):
                 pw = q[i, pel_i][[3, 0, 1, 2]]
-                pel0[i] = pelvis_tf(p[i, pel_i], pw)
+                pel0[i], q0[i] = pelvis_tf(p[i, pel_i], pw), pw
                 pos = np.array([p[i, pel_i, 0], p[i, pel_i, 1], 0.0]) + rz(root_yaw) @ np.array([x, y, 0.0])
                 pos[2] = p[i, pel_i, 2] + z
                 r_env = rz(root_yaw) @ PALM_DOWN[side]
@@ -179,10 +188,23 @@ def run(args):
                     off = w0[:3, :3].T @ (want[:3, 3] - w0[:3, 3])  # palm point in the wrist frame
                     r_cmd = cr @ w0[:3, :3]
                     pos_cmd = want[:3, 3] + cp - r_cmd @ off
-                    tgt = env_pose_to_pelvis(
-                        pos_cmd, rot_to_xyzw(r_cmd), p[i, pel_i], q[i, pel_i][[3, 0, 1, 2]]
+                    # at the current pelvis, the re-solve already takes out the pelvis motion that the
+                    # env-frame error (and so the correction) also contains: --corr_at_pel0 solves at pel0
+                    pel_p, pel_q = (
+                        (pel0[i][:3, 3], q0[i])
+                        if args.corr_at_pel0
+                        else (p[i, pel_i], q[i, pel_i][[3, 0, 1, 2]])
                     )
-                    sol, _ = ik.solve({side: tgt}, goal[i, :29].astype(np.float64))
+                    tgt = env_pose_to_pelvis(pos_cmd, rot_to_xyzw(r_cmd), pel_p, pel_q)
+                    sol, info = ik.solve({side: tgt}, goal[i, :29].astype(np.float64))
+                    # residual even when it fails, and the inputs to re-solve it offline
+                    rows[start + i][f"corr{it}_ik_pos_err_mm"] = 1000 * info["pos_err"]
+                    rows[start + i][f"corr{it}_ik_rot_err_deg"] = float(np.degrees(info["rot_err"]))
+                    if args.trace:
+                        rows[start + i][f"corr{it}_ik_input"] = {
+                            "target_pelvis": tgt.tolist(),
+                            "q_init": goal[i, :29].tolist(),
+                        }
                     rows[start + i][f"corr{it}_palm_cm_before"] = 100 * float(
                         np.linalg.norm(want[:3, 3] - pal)
                     )
@@ -215,7 +237,17 @@ def run(args):
                     r[f"palm_cm_{frame}"] = 100 * float(np.linalg.norm(pal - want[:3, 3]))
                     r[f"wrist_deg_{frame}"] = angle(wr.T @ want[:3, :3])
                 r["elbow_sim_minus_ik_rad"] = float(jq[i, elbow_j[side]] - sol[ELBOW[side]])
+                # final sim state (env frame) and the target, for rendering
+                r["sim"] = {"joint_pos": dict(zip(jn, jq[i].tolist(), strict=True)), "pelvis_pos": p[i, pel_i].tolist(),
+                            "pelvis_quat_wxyz": q[i, pel_i][[3, 0, 1, 2]].tolist(), "palm": pal.tolist(),
+                            "want": (pel0[i] @ t).tolist(), "want_wrist": (pel0[i] @ ik.fk(sol)[side]).tolist()}  # fmt: skip
                 r["elbow_sim_minus_cmd_rad"] = float(jq[i, elbow_j[side]] - goal[i, ELBOW[side]])
+            if args.trace:  # SIDES order for palm_*/wrist_*; quats xyzw
+                keys = ["cmd", "pelvis_pos", "pelvis_quat", *(f"palm_{s}" for s in SIDES), *(f"wrist_{s}" for s in SIDES), "joint_pos"]  # fmt: skip
+                Path(args.out).mkdir(parents=True, exist_ok=True)
+                np.savez_compressed(Path(args.out) / f"trace_{start:04d}.npz", targets=np.array(batch, dtype=object),
+                                    joint_names=np.array(jn), **{k: np.stack([t[j] for t in trace]) for j, k in enumerate(keys)})  # fmt: skip
+                trace.clear()
             print(f"[ik_gate] {start + len(batch)}/{len(targets)}", flush=True)
         out = Path(args.out)
         out.mkdir(parents=True, exist_ok=True)
@@ -255,6 +287,13 @@ def add_args(p):
         "--correct", type=int, default=0, help="closed-loop corrections after the hold (0 = open loop)"
     )
     p.add_argument("--corr_gain", type=float, default=1.0)
+    p.add_argument("--corr_at_pel0", action="store_true", help="solve corrections at the solve-time pelvis")
+    p.add_argument(
+        "--trace", action="store_true", help="save per-tick traces (trace_<batch>.npz) for diagnosis"
+    )
+    p.add_argument(
+        "--only", help="JSON list of [side, x, y, z] grid targets to run (default: the whole grid)"
+    )
     p.add_argument(
         "--corr_hold", type=int, default=HOLD, help="ticks held after each correction before measuring"
     )

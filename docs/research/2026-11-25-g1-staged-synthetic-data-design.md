@@ -197,8 +197,24 @@ its full prim path, because Isaac Sim 6.1 nests the links and a physics glob spa
 **IK through SONIC (WS1.3), gate failed (issue caisarl76/lerobot#62).** Palm-down targets on a grid (x 0.30–0.50 m, |y| ≤ 0.30 m, z pelvis +
 0–0.20 m), robot spawned at yaw 30°. The IK converges on 173/175 targets per hand. Tracked (palm ≤ 3 cm and wrist ≤ 10°
 in the env frame). The gate is ≥ 90 % of all 175 targets per hand; the first version counted converged targets only.
-All three runs predate the correction fixes of the Tasks 5-8 review (wait 96 ticks before measuring, keep a correction
-only if it solves): they are rescored with the current gate. The last row is the c3 setting rerun on the fixed code; the result is the same (by reach x 0.30/0.35/0.40/0.45/0.50 m: right 30/28/31/19/15, left 30/27/27/24/14 of 35). Of the misses, half (right 26/52, left 17/53) had a corrected solve fail, and most others end 3-4.5 cm off.
+The first three runs predate the review fix "keep a correction only if it solves"; they are rescored with the current
+gate. (The other fix of that review, wait 96 ticks before measuring, is in `ws1_accept.py` only. `ik_gate.py` already
+waits 100 ticks before the first measurement and 150 after each correction, longer than SONIC's 46-tick look-ahead;
+whether the hand and pelvis have stopped moving by then is not checked.) The last row is the c3 setting rerun on the
+fixed code. The totals are nearly the same (left 121 → 122), but 12 targets changed values (right 7, left 5) and one
+verdict flipped (left (0.45, 0.10, 0.20), miss → tracked). By reach x 0.30/0.35/0.40/0.45/0.50 m: right
+30/28/31/19/15, left 30/27/27/24/14 of 35. Every target falls in one row:
+
+| Final result (fixed-code c3)                 | Right | Left |
+| -------------------------------------------- | ----- | ---- |
+| Tracked (a correction solve failed in 1 / 3) | 123   | 122  |
+| First IK did not converge                    | 2     | 2    |
+| A correction solve failed, missed            | 26    | 17   |
+| Every solve converged, missed                | 24    | 34   |
+
+In the last row, 54 miss on the palm only, 3 on palm and wrist, 1 on the wrist only; 19 (right) and 31 (left) end at
+3–4.5 cm with the wrist in limit. Recovering only one group is not enough for 158/175: all near misses give 142/153,
+all failed-correction targets give 149/139.
 
 | Run                                        | Right   | Left    | Palm p50 / p95 (R) |
 | ------------------------------------------ | ------- | ------- | ------------------ |
@@ -206,13 +222,79 @@ only if it solves): they are rescored with the current gate. The last row is the
 | 2 corrections, gain 1.0                    | 98/175  | 86/175  | 2.7 / 7.8 cm       |
 | 3 corrections, gain 0.7                    | 123/175 | 121/175 | 2.0 / 6.9 cm       |
 | Same, rerun on the fixed code (2026-12-02) | 123/175 | 122/175 | 2.0 / 7.0 cm       |
+| Same + `--corr_at_pel0` (2026-12-03)       | 156/175 | 162/175 | 1.3 / 4.9 cm       |
 
-- In the open-loop run, about half the error is base sway and half is arm tracking. In the current pelvis frame the palm
-  error is 2.4 cm p50, and the sim elbow is 0.2 rad more bent than the IK solution.
+- In the open-loop run the command is the first solution. Against that solution placed at the current pelvis (base
+  motion taken out), the palm error is 2.35 cm p50 (right) and 2.60 cm (left); in the env frame it is 4.8 cm (right).
+  These are medians of vector errors, so subtracting them does not split the error into base motion and joint
+  tracking. The sim elbow is 0.2 rad more bent than the IK solution. In the corrected runs `palm_cm_pelvis_now` still
+  uses the first solution, not the corrected command, so it is not a tracking error.
+- The URDF and the sim model agree: the IK URDF's FK of the measured joints, at the measured pelvis, matches Isaac's
+  palm within 0.0005 mm and wrist within 0.03° (ep27 joint replay, 672 ticks; Task 8 run 4, 17,390 ticks).
+- The front target (0.50, 0, 0.15), unsolved for both hands, has a solution: offline, with the pelvis level, 18 of 20
+  random starts converge in 200 iterations. From the DEFAULT start the solve stops at 70 mm (also with 1000
+  iterations). The sim pelvis pose is not level, and whether the DEFAULT start stops at a true local minimum is not
+  checked.
+- 32 of the 34 targets whose first correction solve failed also failed the next two. Each retry is solved from a new
+  measurement, so the inputs differ; the solve residual was not logged before 2026-12-03.
 - Near the reach limit (x 0.45–0.50 m), many corrected targets cannot be solved.
 - With 3 corrections the error still falls on each correction (left p50 4.7 → 3.5 → 2.6 → 2.1 cm). For x ≤ 0.40 m, 89/105
   (right) and 84/105 (left) are tracked; most misses are 3.0–4.5 cm. The gate is recorded as failed, and Task 8 decides
   whether the tracking is good enough for grasps.
+
+**Near-target misses: correction overshoot (2026-12-03).** The status above stays FAIL; this is a diagnosis on a
+selected sample, not a gate result.
+
+- Correction law: each correction adds `gain × (goal − measured palm)` in the env frame to a running offset, then
+  re-solves the IK at the _current_ pelvis. The env-frame error already contains the pelvis motion since the first
+  solve, and re-solving at the current pelvis takes that motion out a second time, so the command overshoots.
+  `ik_gate.py --corr_at_pel0` solves every correction at the solve-time pelvis (`pel0`, measured after the 50-tick
+  settle) instead, so the offset becomes a plain integral of the env-frame error.
+- Sample: 50 targets with x ≤ 0.40 m, 37 that missed in the fixed-code c3 run plus 13 random tracked ones (seed 0),
+  run with `--only` (`eval/ik_gate_trace*/`). Same settings otherwise (3 corrections, gain 0.7, hold 150, 25 envs,
+  `--device cpu`, workstation GPU 1).
+
+| Same 50 targets                                 | Tracked |
+| ----------------------------------------------- | ------- |
+| Fixed-code c3, full 350-target run (2026-12-02) | 13/50   |
+| 50-target rerun, current-pelvis correction      | 35/50   |
+| 50-target rerun, `--corr_at_pel0`               | 49/50   |
+
+- 35 → 49 is the correction law: the two 50-target runs have the same target order, and the palm error before the
+  first correction is identical on all 50 targets. With `--corr_at_pel0` all 15 misses become tracked and 1 tracked
+  target misses: right (0.30, 0, 0.15) at 3.08 cm, wrist 4.17°. Palm p50 per measurement: 3.85 → 1.84 → 1.54 → 1.02
+  cm (median only; the error falls at all three corrections on 13/50 targets). No correction solve failed.
+- 13 → 35 happened without any change to the law: regrouped into new batches, all 50 targets ran in other env slots,
+  and the palm error before the first correction already differs on all 50 (median 0.13 cm, max 0.70 cm). Slot,
+  batch makeup and settling are not separated. The sample was also chosen from the misses of that run.
+- Commanded vs intended shift, per correction (n = 134 per run, corrections with error ≥ 1 cm that changed the
+  command): intended = −0.7 × (palm − goal) in the env frame at the correction tick; commanded = FK palm of the new
+  command minus FK palm of the old command, both at the same pelvis pose. Median |commanded| / |intended|: 1.85
+  (current pelvis), 1.01 (`pel0`). These are command shifts, not measured hand shifts; the measured palm moves 1.14
+  (current pelvis) and 1.47 (`pel0`) times the commanded shift (median).
+- Ruled out as the main cause on these targets: palm sway at the measurement (range ≤ 0.2 cm over the last 50 ticks,
+  typical), URDF vs sim (0.001 cm), IK residual at the palm (median 0.14 cm), and SONIC under-tracking waist yaw
+  (correlation with the final error 0.05; locking the IK waist yaw gave 35/50, unchanged).
+
+**Full gate with `--corr_at_pel0` (2026-12-03): FAIL, right 156/175, left 162/175 (gate ≥ 158).** Same setup as the
+fixed-code run: h100 GPU 7, same container, `--device cpu`, 25 envs, original grid order and batches, no `--only`,
+3 corrections, gain 0.7, hold 150 (`eval/ik_gate_c3_pel0`). The palm error before the first correction is identical to
+the fixed-code run on all 346 converged targets, so that run is the matched control.
+
+| Hand  | Reach           | Fixed-code c3 | `pel0` | Miss → tracked | Tracked → miss |
+| ----- | --------------- | ------------- | ------ | -------------- | -------------- |
+| Right | near (x ≤ 0.40) | 89/105        | 104    | 16             | 1              |
+| Right | far (x ≥ 0.45)  | 34/70         | 52     | 20             | 2              |
+| Left  | near (x ≤ 0.40) | 84/105        | 104    | 21             | 1              |
+| Left  | far (x ≥ 0.45)  | 38/70         | 58     | 21             | 1              |
+
+- By reach x 0.30/0.35/0.40/0.45/0.50 m: right 34/35/35/31/21, left 35/35/34/32/26 of 35.
+- Palm p50 per measurement: right 4.80 → 2.03 → 1.41 → 1.29 cm, left 4.73 → 2.47 → 1.53 → 1.16 cm.
+- Misses: right 19 = 2 first IK not converged + 12 with a failed correction solve + 5 with every solve converged;
+  left 13 = 2 + 8 + 3. The failed correction solves are at the far edge: right x 0.40/0.45/0.50 = 1/2/12, left 1/3/8.
+  Near misses left: right (0.30, 0, 0.10) at 4.0 cm, left (0.40, 0.30, 0.15) at 3.1 cm.
+- The right hand is 2 targets short. What remains is reach at x = 0.50 m (correction solves failing there), not the
+  correction law.
 
 **Dex3 contact settings (WS1.4).** The hold test replays the 6 lifted grid spots. At a lift of 9 cm, it freezes the
 command for 100 ticks. Each trial log alone recomputes the lift tick, the closed hand command and the palm-frame slip.
@@ -257,6 +339,7 @@ penetration ≤ 2 mm. Pass: 9/10.
 | 3: run 2 + 2 corrections at the grasp pose                 | 7/10     | 3 × lift short (8.0, 8.7, 8.7 cm at the deadline)                       |
 | 4: run 3 + review fixes, same placements                   | 7/10     | 2 × lift short, 1 × the hand hit the bottle on its way to the pre-grasp |
 | 4: run 3 + review fixes, new placements (seed 1, held out) | **8/10** | 2 × lift short (5.7, 8.2 cm)                                            |
+| 5: run 4 + `--corr_at_pel0`, seed 1 (2026-12-03)           | 6/10     | 4 × lift short (7.1, 7.6, 7.7, 8.6 cm)                                  |
 
 **Result: FAIL.** Runs 1-3 used the same 10 placements, and the protocol was changed between them, so their best score
 is not a held-out result. The checkpoint review fixes (wait 96 ticks before each correction's measurement, keep a
@@ -281,6 +364,20 @@ the deadline and then sagged by 0.5–1.8 cm. This is the tracking error of #62.
 - All 10 run 4 (seed 1) logs replayed in token mode (`replay --video_trials 1 --enable_cameras`): same `grasped`
   result in 10/10, bottle height difference ≤ 0.16 cm at the window end and ≤ 0.20 cm on any tick. Their head videos
   (`replay_NNN/replay_head.mp4`) were reviewed by eye: the jitter is very minor; trial 4 sways a little. Usable as data.
+- Run 5 (2026-12-03, `eval/ws1_accept_v5_pel0_s1`, workstation GPU 1) is run 4 seed 1 with `--corr_at_pel0`: the
+  pelvis is read once per trial after the case and bottle are placed, and every solve that uses the shared correction
+  (pre-grasp, grasp, lift, shake, hold) uses that pelvis. The option scored below run 4 and was removed from
+  `ws1_accept.py` afterwards (2026-12-04, never committed); run 4 stays the reference. Against run 4, per trial:
+  - Palm error before closing: median 1.25 → 1.20 cm, max 2.21 → 1.39 cm.
+  - Trial 0 passes (5.7 → 10.1 cm at the deadline; contact lost on 22 % → 0 % of the ticks from the lift command to
+    the window end, slip 1.46 → 0.04 cm). Trial 9 stays short (8.2 → 8.6 cm).
+  - Trials 5, 6, 7 newly fail (9.3 / 10.4 / 9.7 → 7.7 / 7.6 / 7.1 cm). Lowest bottle height in the hold, median 8.8 →
+    8.3 cm.
+  - Not the command and not the pelvis: the commanded palm rise over the lift ramp (FK, pelvis frame) is 9.9–10.7 cm
+    in every run 5 trial, and the pelvis moves ≤ 0.9 cm and ≤ 1.4° from placement to the deadline in both runs. On
+    trials 5–7 the palm rises 7.2–7.8 cm under load for a 10 cm command (run 4: 9.7–10.5 cm). The lift height varies
+    by 2–3 cm from trial to trial at the same command; a smaller approach error did not make the lift reliable. Only
+    10 trials per run, so 8/10 vs 6/10 alone does not rank the two options.
 - For WS3: correct the height after the lift (closed loop) and wait for `physical_success`; do not use the time from
   the command alone. 46 ticks is the time until a sent target reaches the centre frame (the body token is decoded 1
   tick later); it is not the time the lift physically completes.
