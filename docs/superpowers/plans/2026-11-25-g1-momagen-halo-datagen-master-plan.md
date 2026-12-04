@@ -40,8 +40,10 @@ licence; Llama-3-8B text encoder, gated), HALO datagen pieces (Apple sample-code
 - Isaac rendering needs RTX GPUs (workstation RTX 3060 x2 now, RTX 5080 in December); H100s only for model inference
   (Kimodo text encoder) and training. On shared H100 hosts run everything in containers.
 - Public repo: no personal paths, hosts or credentials in committed files.
-- Grasps are physical (finger-object contact and friction). No "assisted" grasp (MoMaGen's FixedJoint weld) and no
-  attachment helper in generation or in the success check.
+- Grasps: **assisted first** (user, 2026-12-04): WS2 and WS3 weld the object to the palm while the hand holds it, as
+  MoMaGen's `"grasping_mode": "assisted"`. The physical grasp (finger-object contact and friction, no weld) is deferred to
+  caisarl76/lerobot#66. Until then, assisted-mode yield is not a physical grasp rate. WS2 task plan:
+  `2026-12-04-g1-ws2-source-demos.md`.
 - AutoData needs an RTX GPU with RT cores and >= 16 GB VRAM: RTX 5080 (16 GB) meets it, the RTX 3060 (12 GB) does not.
   Until December, AutoData runs on the 3060 are best-effort (one env, small scenes); a run that fails for memory waits
   for the 5080.
@@ -119,6 +121,7 @@ object-frame replay).
       memory allows, else on the 5080) and they replay.
 
 - [ ] **WS1. G1 + Dex3 robot layer in Arena.**
+
   1. Joint-target executor: SONIC encoder (g1 mode: future joint pos/vel 10x5, `motion_anchor_orientation_heading`
      with the delta-heading term) -> decoder. Gate: the joint path (encoder in the
      loop) reproduces the offline token path on the same joint references, palm p95 <= 1 cm (the C++ deploy only ran
@@ -164,6 +167,7 @@ object-frame replay).
       predicts manipulation feasibility.
 
 - [ ] **WS5. Approach motion generation and arrival check (parallel track).**
+
   1. Root path: occupancy map of the scene, A\* corridor + acceleration-limited unicycle path (HALO `unicycle.py`,
      `common/placement.py`), start sampled 1.5-3.0 m away (HALO's sit spec as the template).
   2. Kimodo-G1 staged generation: walk -> turn -> stand keyframe at the stance (SONIC standing pose), best-of-N with
