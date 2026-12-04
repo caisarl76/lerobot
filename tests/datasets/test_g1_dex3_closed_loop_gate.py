@@ -48,6 +48,36 @@ def assert_gate_ok(case, res, label):
     case.assertEqual(res.stats["gate_log"][-1]["problems"], [], label)
 
 
+class GateProblemTests(unittest.TestCase):
+    """gate_problems alone (numpy only): clean numbers pass, any NaN fails closed."""
+
+    def reached(self, **over):
+        import closed_loop_gate as cg
+
+        n, g, p = 20, 3, 2
+        r = cg.Reached(
+            np.arange(1, n + 1) / 50, np.array(["hold"] * n), np.full(n, np.nan), np.zeros((n, 14)),
+            np.zeros((n, 14)), np.full((n, g), 0.05), np.full((n, p), 0.05), np.full(n, 8), np.zeros(n),
+            np.zeros(n), ["a", "b", "c"], [("x", "y"), ("u", "v")], np.array([0.01, 0.01]), {}, {},
+        )  # fmt: skip
+        return dataclasses.replace(r, **over)
+
+    def test_nan_fails_closed(self):
+        import closed_loop_gate as cg
+
+        self.assertEqual(cg.gate_problems(self.reached(), Limits()), [])
+        for field, idx in (
+            ("table", (3, 1)),
+            ("pairs", (3, 1)),
+            ("feet_moved", 3),
+            ("tilt", 3),
+            ("arms", (3, 2)),
+        ):
+            x = getattr(self.reached(), field).astype(float).copy()
+            x[idx] = np.nan
+            self.assertTrue(cg.gate_problems(self.reached(**{field: x}), Limits()), field)
+
+
 @unittest.skipUnless(HAS_SCENE, "needs $GEAR_ROOT with scene_43dof.xml")
 class GateTests(unittest.TestCase):
     @classmethod
@@ -103,6 +133,27 @@ class GateTests(unittest.TestCase):
         self.assertIn("reached table", text)
         self.assertRegex(text, r"(hand|wrist|elbow|shoulder)\w*_link/\d+ at -?\d+\.\d+ cm")
 
+    def test_close_loop_refusal_reports_reached_numbers(self):
+        """Gap 0.15 (outside the supported range), no corrections, no half speed: a "gate:" refusal with the numbers."""
+        out = self.cg.close_loop(self.req, self.res, passes=0, encoder=self.encoder, half_speed=False)
+        self.assertFalse(out.ok)
+        self.assertTrue(out.reason.startswith("gate: reached table"), out.reason)
+        self.assertLess(out.stats["reached_min_table"], 0.015)
+        self.assertEqual(out.stats["passes"], 0)
+        self.assertFalse(out.stats["half_speed"])
+        self.assertFalse(out.stats["gated"])
+        self.assertEqual(out.tokens.shape, (0, 64))
+
+    def test_budget_reserves_the_half_speed_retry(self):
+        """R24: a case that fails pass 0 and 1 (gap 0.15) still gets its half-speed retry inside the 20 s budget."""
+        out = self.cg.close_loop(self.req, self.res, encoder=self.encoder)
+        log = out.stats["gate_log"]
+        print("gate log:", [(x.get("half_speed"), x.get("pass"), x.get("reached_min_table")) for x in log])
+        self.assertTrue(out.stats["half_speed_ran"])
+        self.assertTrue(any(x["half_speed"] and "reached_min_table" in x for x in log))
+        self.assertTrue(out.stats["half_speed"] or "half-speed" in out.reason, out.reason)
+        self.assertLessEqual(out.stats["gate_s"], self.cg.GATE_BUDGET_S + 1.0)
+
     def test_correction_reduces_hold_offset(self):
         """One correction pass (commanded += planned - reached) lowers the end-hold arm error, for a startup at 0.25."""
         import make_init_pose as mip
@@ -145,12 +196,18 @@ class GateTests(unittest.TestCase):
         down = None
         if up.ok:
             reached = cg.simulate(up_req, up.tokens, up.hands)
+            self.assertEqual(
+                cg.gate_problems(reached, up_req.limits), []
+            )  # the returned tokens re-simulate clean
             down_req = cg.request_from_reached(
                 reached, up_req, "descent", self.sts.STANCE_ARMS, up.tokens[-1]
             )
             t0 = time.monotonic()
             down = amp.plan(down_req, self.encoder, gate=cg.close_loop)
             outcome.append((gap, "descent", down.ok, down.reason[:160], round(time.monotonic() - t0, 1)))
+            if down.ok:
+                again = cg.simulate(down_req, down.tokens, down.hands)
+                self.assertEqual(cg.gate_problems(again, down_req.limits), [])
         print(outcome)
         return up, down
 
@@ -220,6 +277,8 @@ class ServiceGateTests(unittest.TestCase):
         self.assertIn("reached_min_table", rep["stats"], rep["reason"])
         self.assertIn("passes", rep["stats"])
         print("service hands request:", rep["ok"], rep["reason"], rep["stats"].get("reached_min_table"))
+        self.assertTrue(rep["ok"], rep["reason"])
+        self.assertIs(rep["stats"]["gated"], True)  # R25: the gate ran and passed
 
 
 if __name__ == "__main__":

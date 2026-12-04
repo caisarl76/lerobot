@@ -216,6 +216,7 @@ class ServiceTests(unittest.TestCase):
         rep = self.client.plan(**self.request())
         self.assertTrue(rep["ok"], rep["reason"])
         self.assertEqual(rep["stats_note"], "min_* are lower bounds (capped above thresholds)")
+        self.assertIs(rep["stats"]["gated"], False)  # R25: --no-gate replies are never marked gated
         self.assertEqual(rep["arms"].shape[1], 14)
 
     def test_startup_and_hands_within_timeout(self):

@@ -308,7 +308,7 @@ if __name__ == "__main__":
                    "diagnostics may raise it to see the half-speed retry)")  # fmt: skip
     s = sub.add_parser("check")
     s.add_argument("--startup", required=True)
-    s.add_argument("--gaps", type=float, nargs="+", default=[0.05, 0.085, 0.12])
+    s.add_argument("--gaps", type=float, nargs="+", default=[0.20, 0.25, 0.30])
     s.add_argument("--record", help="directory: save reached qpos per 50 Hz tick for rendering")
     a = p.parse_args()
     plan(a) if a.cmd == "plan" else check(a)

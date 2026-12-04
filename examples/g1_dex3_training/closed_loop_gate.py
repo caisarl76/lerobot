@@ -16,6 +16,7 @@ commanded hands, as the real hands are). check leaves them unactuated; simulate(
 from __future__ import annotations
 
 import dataclasses
+import math
 import time
 from dataclasses import dataclass
 
@@ -34,7 +35,7 @@ SPEED_WINDOW_S = 0.1
 TABLE_CAP = 0.05  # m: reached table distances are computed up to this (larger read as the cap)
 FINGER_KP, FINGER_KD = 2.0, 0.1  # Nm/rad, Nm s/rad: finger PD on the scene's hand torque motors
 SMOOTH_ROWS = 9  # correction: moving average over 0.3 s
-HALF_PLAN_S = 3.0  # s, a half-speed plan() (solve + verify + encode), for the time budget
+HALF_PLAN_S = 3.0  # s, fallback estimate of the half-speed re-time + verify + encode, for the time budget
 STOP_GAIN = 0.001  # m: a correction pass that gains less reached table clearance ends the passes
 GATE_BUDGET_S = (
     20.0  # close_loop wall time: plan() ~3 s before it, one simulation may overrun; RPC timeout 30 s
@@ -90,6 +91,9 @@ class Sim:
         self.scene = scene = Scene(req.table)
         rob = scene.robot
         q0 = scene.set_state(req.state, req.takeover)  # measured pose, pelvis on the floor
+        q0[scene.hand_qadr] = (
+            req.state.hands_meas
+        )  # the fingers start where they were measured (not the command)
         mujoco.mj_resetData(scene.m, rob.d)
         rob.d.qpos[:] = q0
         mujoco.mj_forward(scene.m, rob.d)
@@ -329,15 +333,119 @@ def corrected(planned, cmd, reached_rows, arm_range, limits, fps):
     return out[:, :14], out[:, 14:]
 
 
+def _improved(prev: dict, cur: dict) -> bool:
+    """Between correction passes: fewer failing criteria, or, while the reached table criterion fails, at least STOP_GAIN
+    more reached clearance. A pass that fails only other criteria (the table distance may sit at its cap) keeps going."""
+    if len(cur["problems"]) < len(prev["problems"]):
+        return True
+    if any(q.startswith("reached table") for q in cur["problems"]):
+        return cur["reached_min_table"] >= prev["reached_min_table"] + STOP_GAIN
+    return True
+
+
+class _Attempt:
+    """One planned path through the gate: pass 0 = the planned tokens, then correction passes (arm kinds)."""
+
+    def __init__(self, req, res, lim, half, passes, encoder, log):
+        self.req, self.res, self.lim, self.half, self.passes, self.encoder, self.log = (
+            req, res, lim, half, passes, encoder, log,
+        )  # fmt: skip
+        self.planned, self.hands = np.asarray(res.arms, float), np.asarray(res.hands, float)
+        n = len(self.hands)
+        held = np.repeat(np.asarray(req.held_token, np.float32)[None], n, 0)
+        self.tokens = held if req.kind == "hands" else res.tokens
+        self.cmd, self.arm_range, self.reached, self.p = self.planned.copy(), None, None, 0
+        self.done, self.ok, self.corrected = False, False, False
+
+    def ticks(self) -> float:
+        return len(self.tokens) * TICK_HZ / self.res.fps + (2 * HOLD_S + BLEND_S) * TICK_HZ
+
+    def run(self, per_tick: list) -> None:
+        """Simulate the current tokens and gate them; if refused and passes remain (and the pass helped), prepare the
+        next correction. Sets done / ok."""
+        import arm_motion_planner as amp
+
+        ts = time.monotonic()
+        self.reached = r = simulate(self.req, self.tokens, self.hands)
+        per_tick[0] = (time.monotonic() - ts) / len(r.t)
+        problems = gate_problems(r, self.req.limits)
+        rows = _reached_rows(r, len(self.planned))
+        self.log.append({
+            "half_speed": self.half,
+            "pass": self.p,
+            "duration_s": len(self.tokens) / self.res.fps,
+            "sim_s": time.monotonic() - ts,
+            "reached_min_table": float(r.table.min()),
+            "reached_max_speed": reached_speed(r),
+            "hold_err_rad": float(np.abs(rows[-1] - self.planned[-1]).max()),
+            "max_correction_rad": float(np.abs(self.cmd - self.planned).max()),
+            "problems": problems,
+        })  # fmt: skip
+        if not problems:
+            self.done = self.ok = True
+            return
+        mine = [x for x in self.log if x.get("half_speed") == self.half and "reached_min_table" in x]
+        if (
+            self.req.kind == "hands"
+            or self.p == self.passes
+            or (self.p > 0 and not _improved(mine[-2], mine[-1]))
+        ):
+            self.done = True  # no correction for a hand path; out of passes; or the last pass did not help
+            return
+        if self.arm_range is None:
+            self.arm_range = amp.Scene(self.req.table).arm_range
+        try:
+            self.cmd, self.planned = corrected(
+                self.planned, self.cmd, rows, self.arm_range, self.lim, self.res.fps
+            )
+        except amp.Refused as e:  # retime could not time the commanded path: stop correcting
+            self.log[-1]["problems"] = problems + [f"correction: {e.reason}"]
+            self.done = True
+            return
+        self.hands = np.tile(self.hands[0], (len(self.cmd), 1))
+        self.tokens, _ = amp.encode_path(self.cmd, self.hands, self.encoder)
+        self.p += 1
+        self.corrected = True
+
+
+def half_speed_result(req, result, lim, encoder):
+    """The half-speed retry: the planned (verified) geometry re-timed with lim (v_max / 2, a_max / 2), verified again and
+    re-encoded. No new mink solve: at half the speed cap each IK step is half as long, and a fresh solve ran into wall_s
+    ("timeout") on the 15 cm case. Returns a PlanResult (ok=False with the reason if re-time or verify refuses)."""
+    import arm_motion_planner as amp
+
+    t0 = time.monotonic()
+    try:
+        scene = amp.Scene(req.table)
+        q0 = scene.set_state(req.state, req.takeover)
+        min_s = lim.hand_path_s if req.kind == "hands" else 0.0
+        x = amp.retime(np.c_[result.arms, result.hands], lim.v_max, lim.a_max, lim.hold_s, result.fps, min_s)
+        arms, hands = x[:, :14], x[:, 14:]
+        stats = dict(result.stats)
+        stats.update(amp.verify(scene, q0, arms, hands, lim, result.fps))
+        tokens = np.zeros((0, 64), np.float32)
+        if req.kind != "hands":
+            tokens, _ = amp.encode_path(arms, hands, encoder)
+        stats.update(
+            duration_s=len(arms) / result.fps, n_rows=len(arms), half_speed_plan_s=time.monotonic() - t0
+        )
+        return dataclasses.replace(result, arms=arms, hands=hands, tokens=tokens, stats=stats)
+    except amp.Refused as e:
+        return dataclasses.replace(result, ok=False, reason=e.reason)
+
+
 def close_loop(
     req, result, passes: int = 3, encoder=None, half_speed: bool = True, budget_s: float = GATE_BUDGET_S
 ):
-    """Gate a planned PlanResult: simulate; arm kinds get up to `passes` corrections (commanded arms += planned -
-    reached); then (half_speed) one retry planned with v_max / 2 and a_max / 2 (stricter limits, R16); then a refusal
-    with the reached numbers. budget_s bounds the wall time (a simulation that would not fit ends the attempts: the
-    reason says so). Returns a PlanResult: ok with the corrected tokens (arms = the planned, verified path) or
-    ok=False with reason "gate: ...". stats gains reached_min_table, reached_max_speed, passes, half_speed, gate_s and
-    gate_log (one entry per simulation)."""
+    """Gate a planned PlanResult within budget_s. Order (R24): pass 0 (the planned tokens); correction passes
+    (commanded arms += planned - reached, arm kinds) only while the time left after the pass still covers the half-speed
+    retry (its plan time + its first simulation: the half-speed ticks at the pass-0 per-tick time); the half-speed retry (the planned geometry re-timed with
+    v_max / 2, a_max / 2, stricter limits, R16, re-verified; its own pass 0 and corrections while time is left); then the remaining full-speed passes if
+    time is left; then a refusal "gate: ..." with the reached numbers of the last simulation. A simulation that would not
+    fit in the budget is not started. Returns a PlanResult: ok with the gate-passed tokens and stats["gated"] = True
+    (arms = the planned path, re-timed with the commanded one and re-verified when corrected; duration_s, max_speed,
+    min_table describe that returned path), or ok=False. stats gains reached_min_table, reached_max_speed, passes,
+    half_speed, gated, gate_s and gate_log (one entry per simulation or skipped step)."""
     import arm_motion_planner as amp
 
     if not result.ok:
@@ -346,105 +454,120 @@ def close_loop(
     log = []
     try:
         encoder = encoder or load_encoder()
-
         deadline = t0 + budget_s
         per_tick = [0.007]  # s per simulated tick, updated after each simulation
 
-        def attempt(res, lim, half):
-            """-> (tokens or None, planned arms, hands, reached, passes used)."""
-            planned, hands = np.asarray(res.arms, float), np.asarray(res.hands, float)
-            if req.kind == "hands":
-                tokens = np.repeat(np.asarray(req.held_token, np.float32)[None], len(hands), 0)
-            else:
-                tokens = res.tokens
-            cmd, arm_range, reached = planned.copy(), None, None
-            for p in range(passes + 1):
-                ticks = len(tokens) * TICK_HZ / res.fps + (2 * HOLD_S + BLEND_S) * TICK_HZ
-                if time.monotonic() + ticks * per_tick[0] > deadline:
-                    log.append(
-                        {"half_speed": half, "pass": p, "problems": [f"time budget {budget_s} s used up"]}
-                    )
-                    return None, planned, hands, reached, p
-                ts = time.monotonic()
-                reached = simulate(req, tokens, hands)
-                per_tick[0] = (time.monotonic() - ts) / len(reached.t)
-                problems = gate_problems(reached, req.limits)
-                rows = _reached_rows(reached, len(planned))
-                log.append({
-                    "half_speed": half,
-                    "pass": p,
-                    "duration_s": len(tokens) / res.fps,
-                    "reached_min_table": float(reached.table.min()),
-                    "reached_max_speed": reached_speed(reached),
-                    "hold_err_rad": float(np.abs(rows[-1] - planned[-1]).max()),
-                    "max_correction_rad": float(np.abs(cmd - planned).max()),
-                    "problems": problems,
-                })  # fmt: skip
-                if not problems:
-                    return tokens, planned, hands, reached, p
-                if req.kind == "hands" or p == passes:
-                    break
-                if p > 0 and not log[-1]["reached_min_table"] >= log[-2]["reached_min_table"] + STOP_GAIN:
-                    break  # this pass did not help: leave the time to the half-speed retry
-                if arm_range is None:
-                    arm_range = amp.Scene(req.table).arm_range
-                try:
-                    cmd, planned = corrected(planned, cmd, rows, arm_range, lim, res.fps)
-                except amp.Refused as e:  # retime could not time the commanded path: stop correcting
-                    log[-1]["problems"] = problems + [f"correction: {e.reason}"]
-                    break
-                hands = np.tile(hands[0], (len(cmd), 1))
-                tokens, _ = amp.encode_path(cmd, hands, encoder)
-            return None, planned, hands, reached, p
+        def fits(att, extra=0.0):
+            return time.monotonic() + att.ticks() * per_tick[0] + extra <= deadline
 
-        tokens, planned, hands, reached, p = attempt(result, req.limits, False)
-        res, half = result, False
-        # the half-speed plan (~3 s) and its first simulation (about twice as long) must fit in what is left
-        first_sim = (
-            2 * (len(result.arms) * TICK_HZ / result.fps + (2 * HOLD_S + BLEND_S) * TICK_HZ) * per_tick[0]
+        full = _Attempt(req, result, req.limits, False, passes, encoder, log)
+        if fits(full):
+            full.run(per_tick)
+        else:
+            log.append({"half_speed": False, "pass": 0, "problems": [f"time budget {budget_s} s used up"]})
+            full.done = True
+        win = full if full.ok else None
+        # R24 reserve for the half-speed retry: its plan time (re-time + verify + encode) + its first simulation, i.e.
+        # the half-speed path's ticks (motion twice as long, holds unchanged) at the per-tick time of the pass-0 sim
+        plan_s = (result.stats.get("verify_s") or 0.0) + (result.stats.get("encode_s") or 0.0) or HALF_PLAN_S
+        hold = math.ceil(req.limits.hold_s * result.fps)
+        half_rows = 2 * max(len(result.arms) - 2 * hold, 0) + 2 * hold
+        half_ticks = half_rows * TICK_HZ / result.fps + (2 * HOLD_S + BLEND_S) * TICK_HZ
+        reserve = (
+            plan_s + half_ticks * log[0]["sim_s"] / full.reached.t.size if full.reached is not None else 0.0
         )
-        if tokens is None and half_speed and time.monotonic() + HALF_PLAN_S + first_sim > deadline:
-            log.append(
-                {
-                    "half_speed": True,
-                    "problems": [f"time budget {budget_s} s: no time for the half-speed retry"],
-                }
-            )
-        elif tokens is None and half_speed:
-            lim = dataclasses.replace(req.limits, v_max=req.limits.v_max / 2, a_max=req.limits.a_max / 2)
-            slow = amp.plan(dataclasses.replace(req, limits=lim), encoder)
-            if slow.ok:
-                res, half = slow, True
-                tokens, planned, hands, reached, p = attempt(slow, lim, True)
+        # pass 1 runs if, before it, the time left still covers the reserve (and the pass itself fits)
+        while (
+            win is None
+            and not full.done
+            and full.p <= 1
+            and fits(full)
+            and (not half_speed or time.monotonic() + reserve <= deadline)
+        ):
+            full.run(per_tick)  # passes 2+ come after the half-speed retry
+            win = full if full.ok else None
+        slow = None
+        if win is None and half_speed and full.reached is not None:
+            if time.monotonic() + reserve > deadline:
+                log.append(
+                    {
+                        "half_speed": True,
+                        "problems": [f"time budget {budget_s} s: no time for the half-speed retry"],
+                    }
+                )
             else:
-                log.append({"half_speed": True, "problems": [f"half-speed plan refused: {slow.reason}"]})
-        stats = dict(res.stats)
+                lim = dataclasses.replace(req.limits, v_max=req.limits.v_max / 2, a_max=req.limits.a_max / 2)
+                planned_slow = half_speed_result(req, result, lim, encoder)
+                if not planned_slow.ok:
+                    log.append(
+                        {"half_speed": True, "problems": [f"half-speed plan refused: {planned_slow.reason}"]}
+                    )
+                else:
+                    slow = _Attempt(req, planned_slow, lim, True, passes, encoder, log)
+                    while not slow.done and fits(slow):
+                        slow.run(per_tick)
+                    if slow.ok:
+                        win = slow
+                    elif not slow.done:
+                        log.append(
+                            {
+                                "half_speed": True,
+                                "pass": slow.p,
+                                "problems": [f"time budget {budget_s} s used up"],
+                            }
+                        )
+        while (
+            win is None and not full.done and fits(full)
+        ):  # the remaining full-speed passes, if time is left
+            full.run(per_tick)
+            win = full if full.ok else None
+        sims = [x for x in log if "reached_min_table" in x]
+        last = win or (slow if sims and sims[-1]["half_speed"] else full)  # the last simulated attempt
+        stats = dict(last.res.stats)
         stats.update(
-            reached_min_table=None if reached is None else float(reached.table.min()),
-            reached_max_speed=None if reached is None else reached_speed(reached),
-            passes=p,
-            half_speed=half,
+            reached_min_table=None if last.reached is None else float(last.reached.table.min()),
+            reached_max_speed=None if last.reached is None else reached_speed(last.reached),
+            passes=last.p,
+            half_speed=last.half,
+            half_speed_ran=slow is not None and slow.reached is not None,
+            gated=win is not None,
             gate_s=time.monotonic() - t0,
             gate_log=log,
         )
-        if tokens is None:
+        if win is None:
             why = [q for x in log for q in x["problems"] if "time budget" in q or "half-speed plan" in q]
-            sims = [x for x in log if "reached_min_table" in x]
-            last = sims[-1]["problems"] if sims else []  # the last simulated attempt
+            tail = sims[-1]["problems"] if sims else []
+            ran = (
+                [f"half-speed retry ran: {'; '.join(x['problems'])}" for x in sims if x["half_speed"]][-1:]
+                if last is not slow
+                else []
+            )  # fmt: skip
             return dataclasses.replace(
-                res, ok=False, reason="gate: " + "; ".join(last + why), arms=res.arms[:0],
-                hands=res.hands[:0], tokens=np.zeros((0, 64), np.float32), stats=stats,
+                last.res, ok=False, reason="gate: " + ("half-speed retry: " if last is slow else "") + "; ".join(tail + ran + why), arms=last.res.arms[:0],
+                hands=last.res.hands[:0], tokens=np.zeros((0, 64), np.float32), stats=stats,
             )  # fmt: skip
         if req.kind == "hands":  # a hand path sends the held token: no token rows
-            return dataclasses.replace(res, stats=stats)
+            return dataclasses.replace(win.res, stats=stats)
+        if (
+            win.corrected
+        ):  # the returned planned path is re-timed: re-verify it and describe it (same geometry)
+            scene = amp.Scene(req.table)
+            q0 = scene.set_state(req.state, req.takeover)
+            stats.update(amp.verify(scene, q0, win.planned, win.hands, win.lim, win.res.fps))
+            stats.update(
+                duration_s=len(win.planned) / win.res.fps,
+                n_rows=len(win.planned),
+                path_rad=float(np.abs(np.diff(np.c_[win.planned, win.hands], axis=0)).max(1).sum()),
+                cmd_max_speed=float(np.abs(np.diff(win.cmd, axis=0)).max() * win.res.fps),
+            )
         # arms: the planned path (same geometry as verified; timed with the commanded path), tokens: the commanded one
-        return dataclasses.replace(res, arms=planned, hands=hands, tokens=tokens, stats=stats)
+        return dataclasses.replace(win.res, arms=win.planned, hands=win.hands, tokens=win.tokens, stats=stats)
     except amp.Refused as e:
         reason = e.reason
     except Exception as e:  # noqa: BLE001 - the gate never raises: any error refuses
         reason = f"gate: error: {type(e).__name__}: {e}"
     empty = np.zeros((0, 14))
-    stats = {"gate_log": log, "gate_s": time.monotonic() - t0}
+    stats = {"gate_log": log, "gate_s": time.monotonic() - t0, "gated": False}
     return amp.PlanResult(
         result.request_id,
         False,
