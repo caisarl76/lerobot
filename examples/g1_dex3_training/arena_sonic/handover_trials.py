@@ -204,6 +204,19 @@ class Sim:
         rec.setdefault("feet", []).append(
             self._t(self.robot.data.body_link_pos_w)[self.foot_ids] - self.origin
         )
+        # full state for the WS2 source demos (articulation joint order: joint_names in the trial npz)
+        d = self.robot.data
+        rec.setdefault("joint_pos", []).append(jq)
+        rec.setdefault("joint_vel", []).append(self._t(d.joint_vel))
+        rec.setdefault("root_pose", []).append(
+            np.r_[self._t(d.root_link_pos_w) - self.origin, self._t(d.root_link_quat_w)]
+        )
+        rec.setdefault("root_vel", []).append(self._t(d.root_link_vel_w))
+        bp = self._t(d.body_link_pos_w)
+        rec.setdefault("wrist_pose", []).append(
+            [np.r_[bp[i] - self.origin, q[i]] for i in self.wrist_ids]
+        )  # xyzw
+        rec.setdefault("bottle_vel", []).append(self._t(self.bottle.data.root_link_vel_w))
 
     def hold_detectors(self) -> dict | None:
         """Per-hand HoldDetector on the bottle, started now (after placement: the support is where it stands)."""
@@ -387,7 +400,8 @@ def run_trial(sim: Sim, args, trial: int, controller) -> dict:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(out / f"trial_{trial:03d}_sim.npz", **{k: np.asarray(v) for k, v in rec.items()},
-                        **{f"ctl_{k}": np.asarray(v) for k, v in controller.log.items()})  # fmt: skip
+                        **{f"ctl_{k}": np.asarray(v) for k, v in controller.log.items()},
+                        joint_names=np.array(sim.robot.joint_names))  # fmt: skip
     if frames:
         np.savez(out / f"trial_{trial:03d}_frames.npz", t=np.array([f[0] for f in frames]), phase=np.array([f[1] for f in frames]),
                  jpeg=np.array([np.frombuffer(f[2], np.uint8) for f in frames], dtype=object))  # fmt: skip
