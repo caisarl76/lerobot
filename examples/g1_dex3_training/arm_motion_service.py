@@ -3,9 +3,11 @@
 Client side imports numpy, zmq, msgpack only. The planner (mink, mujoco) is imported inside serve().
 Protocol (msgpack): arrays are {"b": float32 bytes, "shape": [...]}.
   {"op": "plan", "request_id", "kind", "state": {body_q, hands_meas, hands_cmd, base_quat, age_s}, "goal",
-   "table": {TableBox fields}, "takeover": {legs, yaw (deg)}, "limits": {Limits fields}}
+   "table": {TableBox fields}, "takeover": {legs, yaw (deg)}, "limits": {Limits fields}, "held_token" (64)}
      -> {"request_id", "ok", "reason", "arms", "hands", "tokens", "fps", "stats", "stats_note"}
   {"op": "ping"} -> {"ok": True}
+held_token: the token the streamer holds now; the closed-loop gate (closed_loop_gate.close_loop, on by default) starts
+its simulation there. stats then carry the reached numbers (reached_min_table, reached_max_speed, passes, half_speed).
 """
 
 from __future__ import annotations
@@ -49,7 +51,7 @@ def unpack_arrays(x):
 class PlanClient:
     """Lazy-pirate REQ client. Not thread-safe: use it from one thread (ZMQ sockets are not)."""
 
-    def __init__(self, addr: str, timeout_s: float = 6.0):
+    def __init__(self, addr: str, timeout_s: float = 30.0):  # plan + closed-loop gate: up to ~27 s
         self.addr, self.timeout_s, self.sock = addr, timeout_s, None
         self._ids = itertools.count(1)
 
@@ -79,7 +81,7 @@ class PlanClient:
         return None
 
     def plan(self, **request_fields) -> dict | None:
-        """request_fields: kind, state, goal, table, takeover, limits (see the module docstring)."""
+        """request_fields: kind, state, goal, table, takeover, limits, held_token (see the module docstring)."""
         return self._ask({"op": "plan", "request_id": next(self._ids), **request_fields})
 
     def ping(self) -> bool:
@@ -115,8 +117,9 @@ def _fail(request_id, reason):
     }
 
 
-def handle(req, planner, encoder, allow_v_max: float) -> dict:
-    """One request -> one reply. Never raises. planner: the imported arm_motion_planner module."""
+def handle(req, planner, encoder, allow_v_max: float, gate=None) -> dict:
+    """One request -> one reply. Never raises. planner: the imported arm_motion_planner module; gate: passed to
+    planner.plan (closed_loop_gate.close_loop, or None for --no-gate)."""
     rid = req.get("request_id", -1) if isinstance(req, dict) else -1
     try:
         if not isinstance(req, dict):
@@ -154,8 +157,11 @@ def handle(req, planner, encoder, allow_v_max: float) -> dict:
             table,
             takeover,
             planner.Limits(**req["limits"]),
+            held_token=_arr(req["held_token"], (64,), "held_token") if "held_token" in req else None,
         )
-        res = planner.plan(preq, encoder, allow_v_max)
+        if preq.held_token is None:
+            raise ValueError("held_token: missing (the 64 values of the token held now)")
+        res = planner.plan(preq, encoder, allow_v_max, gate=gate)
         return {
             "request_id": res.request_id,
             "ok": res.ok,
@@ -171,15 +177,22 @@ def handle(req, planner, encoder, allow_v_max: float) -> dict:
         return _fail(rid, f"bad request: {type(e).__name__}: {e}")
 
 
-def serve(port: int = PORT, allow_v_max: float = 1.0, bind: str = "tcp://*"):
+def serve(port: int = PORT, allow_v_max: float = 1.0, bind: str = "tcp://*", gate: bool = True):
+    """gate=False (--no-gate) skips the closed-loop gate: offline comparison only, never for the robot."""
     import arm_motion_planner as planner  # fail at startup, not on the first request
     from sonic_roundtrip_audit import MODEL
     from sonic_targets import SonicEncoder
 
     encoder = SonicEncoder(MODEL / "model_encoder.onnx", MODEL / "observation_config.yaml")
+    close_loop = None
+    if gate:
+        import closed_loop_gate
+
+        closed_loop_gate._decoder()  # load the 150 MB decoder now, not inside the first request
+        close_loop = closed_loop_gate.close_loop
     sock = zmq.Context.instance().socket(zmq.REP)
     sock.bind(f"{bind}:{port}")
-    print(f"arm motion plan service on {port} (allow_v_max {allow_v_max})", flush=True)
+    print(f"arm motion plan service on {port} (allow_v_max {allow_v_max}, gate {gate})", flush=True)
     while True:
         try:
             req = msgpack.unpackb(sock.recv(), raw=False)
@@ -187,7 +200,7 @@ def serve(port: int = PORT, allow_v_max: float = 1.0, bind: str = "tcp://*"):
             rep = _fail(-1, f"bad request: msgpack {type(e).__name__}: {e}")
         else:
             t0 = time.monotonic()
-            rep = handle(req, planner, encoder, allow_v_max)
+            rep = handle(req, planner, encoder, allow_v_max, close_loop)
             if isinstance(req, dict) and req.get("op") == "plan":
                 print(
                     f"plan {req.get('kind')} id={rep['request_id']} ok={rep['ok']} {rep.get('reason')} "
@@ -203,7 +216,10 @@ if __name__ == "__main__":
     ap.add_argument(
         "--allow-v-max", type=float, default=1.0, help="offline candidate only; never for the robot"
     )
+    ap.add_argument(
+        "--no-gate", action="store_true", help="skip the closed-loop gate: offline comparison only"
+    )
     a = ap.parse_args()
     if not 1.0 <= a.allow_v_max <= 2.0:
         ap.error("--allow-v-max must be in [1.0, 2.0]")
-    serve(a.port, a.allow_v_max)
+    serve(a.port, a.allow_v_max, gate=not a.no_gate)

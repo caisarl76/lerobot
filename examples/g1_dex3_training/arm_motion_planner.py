@@ -115,6 +115,7 @@ class PlanRequest:
     table: TableBox
     takeover: Takeover
     limits: Limits
+    held_token: np.ndarray | None = None  # 64: the token the streamer holds now (closed-loop gate start)
 
 
 class Refused(Exception):  # noqa: N818 - name fixed by the plan
@@ -836,10 +837,30 @@ class PlanResult:
     stats: dict
 
 
-def plan(req: PlanRequest, encoder=None, allow_v_max: float = Limits.v_max) -> PlanResult:
+def encode_path(arms, hands, encoder=None):
+    """SONIC tokens [N, 64] for a 30 Hz joint path (build_encoder_inputs, no slew limit) and the encoder report.
+    encoder: a SonicEncoder to reuse (built here when None)."""
+    from sonic_roundtrip_audit import CONVERTER_XML, MODEL
+    from sonic_targets import SonicEncoder, build_encoder_inputs, load_joint_limits
+
+    encoder = encoder or SonicEncoder(MODEL / "model_encoder.onnx", MODEL / "observation_config.yaml")
+    inputs, _, report = build_encoder_inputs(
+        np.c_[arms, hands],
+        load_joint_limits(CONVERTER_XML),
+        arm_speed_limit=None,
+        hand_speed_limit=None,
+        fps=PATH_FPS,
+    )
+    with ThreadPoolExecutor(ENCODE_THREADS) as pool:  # the ONNX session is thread-safe
+        parts = pool.map(encoder.encode, np.array_split(inputs, min(ENCODE_THREADS, len(inputs))))
+        return np.concatenate(list(parts)), report
+
+
+def plan(req: PlanRequest, encoder=None, allow_v_max: float = Limits.v_max, gate=None) -> PlanResult:
     """validate -> path (arm kinds: solve_path + the exact goal, hands held at hands_cmd; "hands": straight hands_cmd ->
-    goal over >= hand_path_s, arms held) -> retime -> verify -> encode (arm kinds). Never raises: a refusal or any error
-    gives ok=False and empty arrays. encoder: a SonicEncoder to reuse (built here when None and needed)."""
+    goal over >= hand_path_s, arms held) -> retime -> verify -> encode (arm kinds) -> gate (if given:
+    gate(req, result, encoder=encoder) -> PlanResult, e.g. closed_loop_gate.close_loop). Never raises: a refusal or any
+    error gives ok=False and empty arrays. encoder: a SonicEncoder to reuse (built here when None and needed)."""
     t_start = time.monotonic()
     try:
         lim = req.limits
@@ -886,22 +907,8 @@ def plan(req: PlanRequest, encoder=None, allow_v_max: float = Limits.v_max) -> P
         stats["verify_s"] = time.monotonic() - t
         tokens = np.zeros((0, 64), np.float32)
         if req.kind != "hands":
-            from sonic_roundtrip_audit import CONVERTER_XML, MODEL
-            from sonic_targets import SonicEncoder, build_encoder_inputs, load_joint_limits
-
             t = time.monotonic()
-            encoder = encoder or SonicEncoder(MODEL / "model_encoder.onnx", MODEL / "observation_config.yaml")
-            inputs, _, report = build_encoder_inputs(
-                np.c_[arms, hands],
-                load_joint_limits(CONVERTER_XML),
-                arm_speed_limit=None,
-                hand_speed_limit=None,
-                fps=PATH_FPS,
-            )
-            with ThreadPoolExecutor(ENCODE_THREADS) as pool:  # the ONNX session is thread-safe
-                tokens = np.concatenate(
-                    list(pool.map(encoder.encode, np.array_split(inputs, min(ENCODE_THREADS, len(inputs)))))
-                )
+            tokens, report = encode_path(arms, hands, encoder)
             stats["encode_s"] = time.monotonic() - t
             stats["encoder_clipped"] = report[
                 "clipped_values"
@@ -913,7 +920,8 @@ def plan(req: PlanRequest, encoder=None, allow_v_max: float = Limits.v_max) -> P
             path_rad=path_rad,
             plan_s=time.monotonic() - t_start,
         )
-        return PlanResult(req.request_id, True, "ok", arms, hands, tokens, PATH_FPS, stats)
+        res = PlanResult(req.request_id, True, "ok", arms, hands, tokens, PATH_FPS, stats)
+        return res if gate is None else gate(req, res, encoder=encoder)
     except Refused as e:
         reason = e.reason
     except Exception as e:  # noqa: BLE001 - plan() never raises: any error is a refusal

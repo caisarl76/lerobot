@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import functools
 import json
+import time
 from pathlib import Path
 
 import mujoco
@@ -129,40 +131,63 @@ def plan(a):
     """Startup and shutdown paths for one init pose and table, planned with arm_motion_planner.plan from the nominal
     state (R1: legs and waist DEFAULT, upright, take-over = the same state, hands measured = command). Forward: arm path
     stance -> init arms (hands 0), then a hand path 0 -> init hands if they are not 0. Reverse: a hand path init hands
-    -> 0 (if needed), then the descent init arms -> stance (hands 0). Hands never move during an arm path."""
+    -> 0 (if needed), then the descent init arms -> stance (hands 0). Hands never move during an arm path.
+    Each segment passes the closed-loop gate (closed_loop_gate.close_loop; --no-gate skips it, offline comparison only)
+    from the token held before it: the startup from the stance token (stands in for the planner token), every later
+    segment from the previous segment's last token (the reverse from the forward path's last token)."""
     import arm_motion_planner as amp
+    import closed_loop_gate as cg
     from make_init_pose import load_init_pose
 
     init_arms, init_hands = load_init_pose(a.init_pose)
     table = amp.TableBox.from_gap(a.gap, a.top_z)
     enc = SonicEncoder(MODEL / "model_encoder.onnx", MODEL / "observation_config.yaml")
     zero = np.zeros(14)
+    gate = None if a.no_gate else functools.partial(cg.close_loop, budget_s=a.gate_budget_s)
 
-    def run(kind, arms, hands, goal):
+    def run(kind, arms, hands, goal, held):
         body = DEFAULT.copy()
         body[15:29] = arms
         state = amp.RobotState(body, hands, hands, np.array([1.0, 0, 0, 0]), 0.0)
         req = amp.PlanRequest(
-            0, kind, state, goal, table, amp.Takeover(DEFAULT[:12].copy(), 0.0), amp.Limits()
+            0, kind, state, goal, table, amp.Takeover(DEFAULT[:12].copy(), 0.0), amp.Limits(), held_token=held
         )
-        res = amp.plan(req, enc)
+        t0 = time.monotonic()
+        res = amp.plan(req, enc, gate=gate)
+        res.stats["plan_and_gate_s"] = time.monotonic() - t0
         if not res.ok:
-            raise SystemExit(f"[plan] {kind} refused: {res.reason}")
-        print(f"[plan] {kind}: {res.stats['duration_s']:.1f} s, min table {res.stats['min_table'] * 100:.2f} cm, "
-              f"planned in {res.stats['plan_s']:.2f} s", flush=True)  # fmt: skip
+            raise SystemExit(
+                f"[plan] {kind} refused after {res.stats['plan_and_gate_s']:.1f} s: {res.reason}"
+            )
+        reached = "" if gate is None else (
+            f", reached min table {res.stats['reached_min_table'] * 100:.2f} cm, passes {res.stats['passes']}, "
+            f"half speed {res.stats['half_speed']}"
+        )  # fmt: skip
+        print(f"[plan] {kind}: {res.stats['duration_s']:.1f} s, min table {res.stats['min_table'] * 100:.2f} cm"
+              f"{reached}, planned in {res.stats['plan_and_gate_s']:.1f} s", flush=True)  # fmt: skip
         return res
 
-    start = run("startup", STANCE_ARMS, zero, init_arms)
+    start = run("startup", STANCE_ARMS, zero, init_arms, cg.pose_token(STANCE_ARMS, enc))
     at_init = start.arms[-1]  # = init arms clipped into the joint range (R9)
     fwd = [("startup", start)]
-    rev = []
+    held = start.tokens[-1]
     if np.any(init_hands != 0):
-        fwd.append(("hands", run("hands", at_init, zero, init_hands)))
-        rev.append(("hands", run("hands", at_init, init_hands, zero)))
-    rev.append(("descent", run("descent", at_init, zero, STANCE_ARMS)))
+        fwd.append(("hands", run("hands", at_init, zero, init_hands, held)))
     arms, hands, tokens, segments = concat(fwd, held=None)
-    # the reverse starts where the streamer rests: holding the forward path's last token
+    # the reverse starts where the streamer rests: the forward path's last token and hands (clipped, R9)
+    rev = []
+    if np.any(hands[-1] != 0):
+        rev.append(("hands", run("hands", at_init, hands[-1], zero, tokens[-1])))
+    rev.append(("descent", run("descent", at_init, zero, STANCE_ARMS, tokens[-1])))
     rev_arms, rev_hands, rev_tokens, rev_segments = concat(rev, held=tokens[-1])
+    for x, h, t, segs in ((arms, hands, tokens, segments), (rev_arms, rev_hands, rev_tokens, rev_segments)):
+        both = (np.abs(np.diff(x, axis=0)).max(1) > 0) & (np.abs(np.diff(h, axis=0)).max(1) > 0)
+        assert not both.any(), f"arms and hands change together at rows {np.flatnonzero(both)[:5]}"
+        for sg in segs:  # a hand path holds one token: the one held before it
+            if sg["hands_only"]:
+                a0, b0 = sg["rows"]
+                held_tok = tokens[-1] if t is rev_tokens and a0 == 0 else t[a0 - 1]
+                assert (t[a0:b0] == held_tok).all(), "a hand path must hold the token held before it"
     init_meta = json.loads(str(np.load(a.init_pose)["meta"]))
     meta = {
         "fps": FPS,
@@ -276,6 +301,11 @@ if __name__ == "__main__":
     s.add_argument("--init-pose", required=True, type=Path, help="make_init_pose.py file (arms, hands)")
     s.add_argument("--gap", type=float, required=True, help="table near edge in front of the torso, m")
     s.add_argument("--top-z", type=float, default=TABLE_TOP_Z)
+    s.add_argument(
+        "--no-gate", action="store_true", help="skip the closed-loop gate (offline comparison only)"
+    )
+    s.add_argument("--gate-budget-s", type=float, default=20.0, help="gate wall time; 20 s = the service's (offline "
+                   "diagnostics may raise it to see the half-speed retry)")  # fmt: skip
     s = sub.add_parser("check")
     s.add_argument("--startup", required=True)
     s.add_argument("--gaps", type=float, nargs="+", default=[0.05, 0.085, 0.12])

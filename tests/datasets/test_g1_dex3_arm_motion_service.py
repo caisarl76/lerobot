@@ -131,7 +131,7 @@ class ClientTests(unittest.TestCase):
         a[0] = 1.0
 
     def test_default_timeout(self):
-        self.assertEqual(PlanClient(self.addr).timeout_s, 6.0)
+        self.assertEqual(PlanClient(self.addr).timeout_s, 30.0)
 
     def test_client_import_needs_no_planner(self):
         code = (
@@ -155,7 +155,8 @@ class ServiceTests(unittest.TestCase):
 
         cls.DEFAULT, cls.STANCE = DEFAULT, STANCE_ARMS
         port = free_port()
-        threading.Thread(target=svc.serve, args=(port,), daemon=True).start()
+        # protocol tests: no closed-loop gate (tested in test_g1_dex3_closed_loop_gate)
+        threading.Thread(target=svc.serve, args=(port,), kwargs={"gate": False}, daemon=True).start()
         cls.client = PlanClient(f"tcp://127.0.0.1:{port}", timeout_s=30.0)
         for _ in range(100):  # the encoder loads first
             if cls.client.ping():
@@ -182,6 +183,7 @@ class ServiceTests(unittest.TestCase):
             "table": dataclasses.asdict(TableBox.from_gap(0.15)),
             "takeover": {"legs": body[:12], "yaw": 0.0},
             "limits": dataclasses.asdict(Limits()),
+            "held_token": np.zeros(64),
         }
         return {**req, **over}
 
@@ -201,6 +203,7 @@ class ServiceTests(unittest.TestCase):
             self.request(table={"near_x": "far"}),
             self.request(table={"near_x": 0.23, "top_z": 0.8}),
             self.request(takeover={}),
+            self.request(held_token=np.zeros(3)),
         ):
             rep = self.client.plan(**bad)
             self.assertFalse(rep["ok"])
@@ -232,7 +235,7 @@ class ServiceTests(unittest.TestCase):
         fast = self.request(limits={**self.request()["limits"], "v_max": 2.0})
         self.assertIn("looser", self.client.plan(**fast)["reason"])  # default server: 1.0 cap
         port = free_port()
-        threading.Thread(target=svc.serve, args=(port, 2.0), daemon=True).start()
+        threading.Thread(target=svc.serve, args=(port, 2.0), kwargs={"gate": False}, daemon=True).start()
         client = PlanClient(f"tcp://127.0.0.1:{port}", timeout_s=30.0)
         for _ in range(100):
             if client.ping():

@@ -88,7 +88,7 @@ class InitPoseTests(unittest.TestCase):
         table = TableBox.from_gap(0.15)
         with self.assertRaisesRegex(Refused, "not reached"):
             self.mip.solve_init_pose(table, [0.30, 0.20, 0.85], [0.30, -0.20, 0.85], np.zeros(14), Limits())
-        with self.assertRaises(Refused):
+        with self.assertRaisesRegex(Refused, "not reached"):
             self.mip.solve_init_pose(table, [0.35, 0.20, 0.78], [0.35, -0.20, 0.78], np.zeros(14), Limits())
 
     def test_from_ready_clips_hands(self):
