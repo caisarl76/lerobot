@@ -5,6 +5,8 @@ locate --mode replay --refs REFS --out OUT [--episodes 0-42] --device cpu g1_son
 record --mode replay --refs REFS --locate LOC --out OUT [--episodes ...] --grasp_mode assisted --device cpu
        g1_sonic_handover --embodiment g1_sonic                                                               (Arena)
 summary OUT                                                                  (numpy) reject / verdict counts
+replay --mode replay --h5 H5 --out OUT --grasp_mode assisted --device cpu g1_sonic_handover --embodiment g1_sonic
+load H5 TASK_YAML EMBODIMENT_YAML                       (container with AUTODATA_SRC) AutoData's DataGenInfoPool
 
 REFS/ep_NNN/streamer.npz come from teleop_ref.py (a 250-tick planner-token prefix, then the episode's sent sonic78).
 Rows: det_* and ctl_* have one row per replayed reference tick (episode tick = row - PREFIX); record rows (t, palm,
@@ -13,7 +15,8 @@ Rows: det_* and ctl_* have one row per replayed reference tick (episode tick = r
 locate: the bottle parked behind the robot (it falls to the floor, out of reach). close_tick on the sent hands gives
 the grasping side and the tick at 50 % of its closure rise; the bottle is estimated from the palm point there and
 OFFSET_RIGHT (mirrored in y for the left hand). Rejects: walks (pelvis > 10 cm from its placement xy during the
-episode), no_grasp (closure rise < 0.3 rad), off_case (estimate not on the case top, bottle radius inside its edge).
+episode), no_grasp (closure rise < 0.3 rad), off_case (the estimated centre less than 1 cm inside the case top's edge: a cylinder stands while its centre is over
+the support; the grid spot x 0.312 overhangs the near edge by ~1 cm and lifts).
 Also the hand-order check: per hand, the mean correlation of the sim's measured index/middle joints with the dataset's
 measured ones (observation.state) as stored (`dataset`) and with index/middle swapped (`swap`).
 record: --grasp_mode assisted, the bottle at the estimate, then the 8 neighbours at +-1.5 cm (nearest first) until one
@@ -36,7 +39,7 @@ from assisted_grasp import closure, release_row  # noqa: E402
 PREFIX = 250  # teleop_ref settle_ticks
 MIN_RISE, PARK_REF_XY = 0.3, (-1.0, 0.0)
 WALK_M, LIFT_OK_M, FAR_ATTACH_M, TILT_DEG = 0.10, 0.05, 0.06, 15.0
-STEP_M = 0.015
+STEP_M, REPLAY_TOL_M, EDGE_MARGIN_M = 0.015, 0.01, 0.01
 # palm point at close_tick minus the bottle centre at placement (pelvis-yaw frame), median over the 6 lifted
 # spots of the assisted grid replays (eval/ws2_assisted_grid, `calibrate`, 2026-12-04). Those replays play the same commands with the bottle
 # moved, so the per-spot offsets (spread about 4 cm in x and in y) span the window where that motion lifts the
@@ -135,7 +138,7 @@ def _hand_corr(sim_hand_q, obs_state):
     return out
 
 
-def locate_summary(npz, ref_npz, case_xy_ref, case_size, bottle_r) -> dict:
+def locate_summary(npz, ref_npz, case_xy_ref, case_size) -> dict:
     d, rows = _load(npz)
     ref = np.load(ref_npz, allow_pickle=True)
     res = json.loads((Path(npz).parent / "results.jsonl").read_text().splitlines()[-1])
@@ -157,7 +160,7 @@ def locate_summary(npz, ref_npz, case_xy_ref, case_size, bottle_r) -> dict:
         est_ref = arena_to_ref(est, _ref_root(npz), (root[0], root[1], np.radians(root[2])))
         out.update(side=side, close_tick=k, estimate_xy_arena=np.round(est, 4).tolist(),
                    estimate_xy_ref=np.round(est_ref, 4).tolist())  # fmt: skip
-        half = np.asarray(case_size[:2]) / 2 - bottle_r
+        half = np.asarray(case_size[:2]) / 2 - EDGE_MARGIN_M
         if (np.abs(est_ref - np.asarray(case_xy_ref)) > half).any():
             out["reject"] = "off_case"
     if walk > WALK_M:
@@ -227,7 +230,8 @@ def arena(mode: str) -> None:
     import handover_trials as ht
 
     ht.add_args(parser)
-    parser.add_argument("--refs", required=True)
+    parser.add_argument("--refs", help="locate/record: teleop_ref.py output root")
+    parser.add_argument("--h5", help="replay: the source-demo file")
     parser.add_argument("--episodes", default="0-42")
     parser.add_argument("--locate", help="record: the locate OUT dir")
     argv = [a for a in sys.argv[1:] if a != mode]
@@ -248,6 +252,10 @@ def arena(mode: str) -> None:
         sim = ht.Sim(env, args)
         out_root = Path(args.out)
         case_xy_ref = [sim.ref_root[0] + 0.08 + ht.GAP_M + isc.CASE[0] / 2, sim.ref_root[1]]
+        if mode == "replay":
+            replay_gate(sim, args, ht, isc)
+            sys.stdout.flush()
+            os._exit(0)
         for ep in _episodes(args.episodes):
             args.ref_run = str(Path(args.refs) / f"ep_{ep:03d}")
             ctl = ht.ReplayController(args)
@@ -258,7 +266,7 @@ def arena(mode: str) -> None:
                 (ep_out / "args.json").write_text(json.dumps(vars(args), default=str, indent=1))
                 ht.run_trial(sim, args, 0, ctl)
                 s = locate_summary(ep_out / "trial_000_sim.npz", Path(args.ref_run) / "streamer.npz", case_xy_ref,
-                                   isc.CASE, isc.BOTTLE_R)  # fmt: skip
+                                   isc.CASE)  # fmt: skip
                 (ep_out / "locate.json").write_text(json.dumps(s, indent=1))
                 print(f"[ws2] locate ep {ep}: {json.dumps(s)}", flush=True)
                 continue
@@ -287,6 +295,54 @@ def arena(mode: str) -> None:
         os._exit(0)
 
 
+def replay_gate(sim, args, ht, isc) -> None:
+    """Every demo of --h5: its obs/sonic78 (after the planner prefix) with the bottle at its bottle_xy_ref and
+    --grasp_mode assisted. Pass: verdict ok and the bottle within REPLAY_TOL_M of obs/object_pos on every tick."""
+    import h5py
+
+    p = np.load(args.planner_ref, allow_pickle=True)
+    tok = np.asarray(p["token"][p["phase"] == "planner token"][0], np.float32)
+    out_root, res = Path(args.out), {}
+    with h5py.File(args.h5) as f:
+        for name in sorted(f["data"], key=lambda n: int(n.split("_")[1])):
+            g = f["data"][name]
+            s78 = g["obs/sonic78"][()]
+            ref_dir = out_root / name
+            ref_dir.mkdir(parents=True, exist_ok=True)
+            np.savez(ref_dir / "streamer.npz", args=json.dumps({"dex3_right_order": "dataset"}),
+                     token=np.concatenate([np.repeat(tok[None], PREFIX, 0), s78[:, :64]]),
+                     hands=np.concatenate([np.repeat(s78[:1, 64:], PREFIX, 0), s78[:, 64:]]),
+                     phase=np.array(["planner token"] * PREFIX + ["episode"] * len(s78)))  # fmt: skip
+            xy = [float(v) for v in g.attrs["bottle_xy_ref"]]
+            args.ref_run, args.out, args.bottle = str(ref_dir), str(ref_dir), f"{xy[0]},{xy[1]}"
+            ht.run_trial(sim, args, 0, ht.ReplayController(args))
+            npz = ref_dir / "trial_000_sim.npz"
+            v = record_verdict(npz, isc.TABLE_TOP_Z, isc.BOTTLE_R, isc.BOTTLE_H)
+            d, rows = _load(npz)
+            stored = g["obs/object_pos"][()]
+            err = float(
+                np.linalg.norm(d["bottle_pos"][rows[PREFIX : PREFIX + len(stored)]] - stored, axis=1).max()
+            )
+            res[name] = {"episode": int(g.attrs["source_episode"]), "verdict": v["verdict"],
+                         "bottle_err_max_m": round(err, 5), "pass": v["verdict"] == "ok" and err <= REPLAY_TOL_M}  # fmt: skip
+            print(f"[ws2] replay {name}: {json.dumps(res[name])}", flush=True)
+    res["pass"] = all(r["pass"] for r in res.values())
+    (out_root / "replay_gate.json").write_text(json.dumps(res, indent=1))
+
+
+def load_gate(h5, task_yaml, embodiment_yaml) -> None:
+    """AutoData's own source loader (the WS0 core) on the demo file."""
+    from autodata_core.pool import DataGenInfoPool
+    from autodata_interfaces.embodiments import embodiment_adapter_from_yaml
+    from autodata_interfaces.tasks.task_descriptor import TaskDescriptor
+
+    pool = DataGenInfoPool.from_hdf5(h5, TaskDescriptor.from_yaml(task_yaml),
+                                     embodiment_adapter_from_yaml(embodiment_yaml), "cpu", uses_start_signals=False)  # fmt: skip
+    b = pool.subtask_boundaries
+    ok = all(len(eps) == pool.num_datagen_infos for eps in b.values())
+    print(json.dumps({"num_datagen_infos": pool.num_datagen_infos, "boundaries": b, "pass": ok}, default=str))
+
+
 def summary(out) -> None:
     out = Path(out)
     for name in ("locate.json", "record.json"):
@@ -307,5 +363,7 @@ if __name__ == "__main__":
         calibrate(sys.argv[2])
     elif cmd == "summary":
         summary(sys.argv[2])
+    elif cmd == "load":
+        load_gate(*sys.argv[2:5])
     else:
         arena(cmd)
