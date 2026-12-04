@@ -85,12 +85,12 @@ class FakeState:
     """latest(): a fresh message unless frozen; the measured hands follow the backend's last hand command (R3)."""
 
     def __init__(self):
-        self.msg, self.t, self.frozen, self.backend = base_msg(), None, False, None
+        self.msg, self.t, self.frozen, self.backend, self.stuck = base_msg(), None, False, None, False
 
     def latest(self):
         if not self.frozen:
             self.t = time.monotonic()
-            if self.backend is not None and self.backend.last_hands is not None:
+            if self.backend is not None and self.backend.last_hands is not None and not self.stuck:
                 h = np.asarray(self.backend.last_hands, float)
                 self.msg = {**self.msg, "left_hand_q": h[:7].tolist(), "right_hand_q": h[7:].tolist()}
         return self.msg
@@ -419,3 +419,109 @@ def test_cli_exclusions(monkeypatch, capsys, tmp_path):
     assert "go together" in cli_error(monkeypatch, capsys, *plan)
     assert "not metres" in cli_error(monkeypatch, capsys, *plan, "--table", "30,80")  # cm by mistake
     assert "excludes" in cli_error(monkeypatch, capsys, *plan, "--table", "0.3,0.8", "--start", "planner")
+
+
+def test_cli_plan_server_needs_sonic_and_a_handoff_blend(monkeypatch, capsys, tmp_path):
+    plan = ["--plan-server", "tcp://ws:5591", "--init-pose", str(tmp_path / "i.npz"), "--table", "0.3,0.8"]
+    for extra in (["--backend", "decoupled"], ["--startup-tokens", "s.npz"], ["--handoff-blend-s", "0"]):
+        assert "excludes" in cli_error(monkeypatch, capsys, *plan, *extra)
+
+
+def yaw_quat(deg):
+    h = np.radians(deg) / 2
+    return np.array([np.cos(h), 0, 0, np.sin(h)])
+
+
+def fresh_takeover(be, state, tmp_path):
+    """The backend before take_over(0, 1): planner mode, nothing sent; the deploy reports the planner token."""
+    (tmp_path / "settled.0").write_text("")
+    state.msg = {**state.msg, "token_state": PLANNER.tolist()}
+    be.takeover = be.stance_arms = be.planner = None
+    be.last_sent = be.last_hands = None
+    be.pose = False
+
+
+def test_plan_mode_take_over(rig, tmp_path):
+    client = FakeClient()
+    be, pub, state = rig(client, gate_dir=tmp_path)
+    fresh_takeover(be, state, tmp_path)
+    state.change(0, 0.03)  # measured legs and yaw differ from nominal: the take-over keeps the measured ones
+    state.msg = {**state.msg, "base_quat": yaw_quat(2.0)}
+    be.take_over(0, 1)
+    cmds = [i for i, e in enumerate(pub.log) if e["token"] is None]
+    assert len(cmds) == 1 and pub.log[cmds[0]]["msg"] == sb.command_message(start=True, planner=False)
+    pre = pub.log[: cmds[0]]  # R28: planner token with the measured (closed) hands before the switch
+    assert len(pre) == 50 and all(
+        e["phase"] == "planner token"
+        and np.array_equal(e["token"], PLANNER)
+        and np.allclose(e["hands"], CLOSED)
+        for e in pre
+    )
+    assert "handoff blend" not in {e["phase"] for e in pub.log}
+    assert [c["kind"] for c in client.calls] == ["hands", "startup", "hands"]
+    first = client.calls[0]
+    assert np.array_equal(first["held_token"], PLANNER) and np.allclose(first["state"]["hands_cmd"], CLOSED)
+    assert np.allclose(be.takeover.legs, state.msg["body_q"][:12]) and abs(be.takeover.yaw - 2.0) < 1e-6
+    assert (
+        np.allclose(first["takeover"]["legs"], state.msg["body_q"][:12])
+        and abs(first["takeover"]["yaw"] - 2.0) < 1e-6
+    )
+    assert np.allclose(be.stance_arms, 0.1) and np.allclose(client.calls[1]["goal"], INIT_ARMS)
+    assert be.pose and be.at_ready and max_gap(pub.log) <= 0.030 and not pub.overlap
+
+
+def test_take_over_refuses_a_stale_state(rig, tmp_path):
+    client = FakeClient()
+    be, pub, state = rig(client, gate_dir=tmp_path)
+    fresh_takeover(be, state, tmp_path)
+    state.latest()
+    state.frozen, state.t = True, time.monotonic() - 1.0
+    with pytest.raises(RuntimeError, match="old at the take-over"):
+        be.take_over(0, 1)
+    assert not [e for e in pub.log if e["token"] is None] and not be.pose and client.calls == []
+
+
+def test_hands_not_settled_goes_to_gate(rig, capsys):
+    be, pub, state = rig(FakeClient(), ("ctrl-c", 0.1))
+    state.stuck = True  # the measured hands stay closed
+    with pytest.raises(KeyboardInterrupt):
+        be.plan_motion("hands", np.zeros(14))
+    phases = [e["phase"] for e in pub.poses()]
+    assert phases.count("hands settle") == sb.HANDS_SETTLE_TICKS and phases[-1] == "hold for operator"
+    assert "hands did not settle" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("case", ["fps", "client", "state"])
+def test_unusable_reply_client_or_state_goes_to_gate(rig, capsys, case):
+    """A reply at another rate than the gate simulated, a client that cannot be made, a malformed state message: each
+    is a reason at the operator gate, never a played motion or an exception out of plan_motion."""
+    client = FakeClient((0.05, lambda req: {**reply(req), "fps": 20.0}, None))
+    be, pub, state = rig(client, ("ctrl-c", 0.1))
+    if case == "client":
+        be.make_client = lambda: (_ for _ in ()).throw(RuntimeError("no zmq here"))
+    if case == "state":
+        state.msg = {k: v for k, v in state.msg.items() if k != "base_quat"}
+    with pytest.raises(KeyboardInterrupt):
+        be.plan_motion("startup", INIT_ARMS)
+    out = capsys.readouterr().out
+    assert only_held(pub)
+    assert {"fps": "need 30", "client": "no zmq here", "state": "bad state"}[case] in out
+    assert "no reply" not in out
+
+
+@pytest.mark.parametrize("mode", ["drop", "exit", "kill"])
+def test_debug_cut_on_holding(rig, monkeypatch, mode):
+    """R29: holding() thread ticks count as phase "holding", so a gate-dir run can cut a still hold (during an RPC)."""
+    killed, exited = [], []
+    monkeypatch.setattr(sb.os, "kill", lambda pid, sig: killed.append(sig))
+    monkeypatch.setattr(sb.os, "_exit", lambda code: exited.append(code))
+    be, pub, _ = rig(FakeClient((1.0, reply, None)), gate_dir=Path("/nonexistent"), cut=f"holding:{mode}")
+    t = threading.Thread(target=be.plan_motion, args=("hands", np.zeros(14)), daemon=True)
+    t.start()
+    time.sleep(1.6)
+    holding = [e for e in pub.log if e["phase"] == "holding"]
+    if mode == "kill":
+        assert killed == [signal.SIGKILL] and len(holding) > 25
+    else:
+        assert len(holding) == 25 and len(pub.log) == 25 and pub.closed and not be.pose and t.is_alive()
+        assert exited == ([0] if mode == "exit" else [])

@@ -34,13 +34,13 @@ from pathlib import Path
 import numpy as np
 
 try:
-    from .arm_motion_planner import Limits, RobotState, TableBox, Takeover, state_problems
+    from .arm_motion_planner import PATH_FPS, Limits, RobotState, TableBox, Takeover, state_problems
     from .make_init_pose import load_init_pose
     from .sonic_targets import NOMINAL_BODY
     from .sonic_token_stream import ChunkResampler
     from .wbc_common import WAIST, pack_joint_message
 except ImportError:
-    from arm_motion_planner import Limits, RobotState, TableBox, Takeover, state_problems
+    from arm_motion_planner import PATH_FPS, Limits, RobotState, TableBox, Takeover, state_problems
     from make_init_pose import load_init_pose
     from sonic_targets import NOMINAL_BODY
     from sonic_token_stream import ChunkResampler
@@ -332,9 +332,12 @@ class SonicBackend:
         self.stance_arms: np.ndarray | None = None  # arms measured at the POSE switch: the descent goal
         cut = getattr(a, "debug_cut", None)
         self.cut = cut.rsplit(":", 1) if cut else None  # --debug-cut PHASE:MODE (sims)
-        self.cut_phase, self.cut_n = None, 0
+        self.cut_phase, self.cut_n, self.cut_done = None, 0, False
 
     def send(self, token, hands, phase, t_ep=-1.0, k=-1, chunk_t0=np.nan, joint_ref=None):
+        if self.cut_done:  # --debug-cut drop: the process stays alive and sends nothing
+            while True:
+                time.sleep(3600)
         token = np.asarray(token, np.float32)
         step_max = self.a.max_token_step
         if step_max > 0 and self.last_sent is not None:  # slew limit on every phase
@@ -347,26 +350,42 @@ class SonicBackend:
         self.pub.send(pose_message(token, hands, self.frame))
         self.frame += 1
         self.record(token, hands, phase, t_ep, k, chunk_t0, joint_ref)
-        if self.cut is not None:
-            self.cut_n = self.cut_n + 1 if phase == self.cut_phase else 1
-            self.cut_phase = phase
-            if phase == self.cut[0] and self.cut_n == DEBUG_CUT_TICKS:
-                self._debug_cut(self.cut[1])
+        self._count_cut(phase)
+
+    def _count_cut(self, phase: str):
+        """--debug-cut: count consecutive ticks of a phase (holding() thread ticks count as "holding")."""
+        if self.cut is None:
+            return
+        self.cut_n = self.cut_n + 1 if phase == self.cut_phase else 1
+        self.cut_phase = phase
+        if phase == self.cut[0] and self.cut_n == DEBUG_CUT_TICKS:
+            self._debug_cut(self.cut[1])
 
     def _debug_cut(self, mode: str):
-        """--debug-cut (sims only): cut the stream like a crash (kill), a clean exit (exit) or a dead link (drop)."""
+        """--debug-cut (sims only): cut the stream like a crash (kill), a clean exit (exit) or a dead link (drop).
+        From the holding() thread (R29): exit = os._exit(0) after closing the PUB (SystemExit would end only that
+        thread); drop = that thread stops and the main thread sleeps at its next send."""
         say(f"[streamer] debug cut: {mode} after {DEBUG_CUT_TICKS} ticks of {self.cut[0]!r}")
         if mode == "kill":
             os.kill(os.getpid(), signal.SIGKILL)
             return  # only reached with a patched os.kill (tests)
         self.pose = False  # nothing more is sent: no cleanup either
         self.pub.close()
+        self.pub = _NoPub()  # direct command sends after the cut go nowhere
+        self.cut_done = True
+        in_main = threading.current_thread() is threading.main_thread()
         if mode == "exit":
+            if not in_main:
+                with contextlib.suppress(OSError, ValueError):
+                    sys.stdout.flush()
+                os._exit(0)
+                return  # only reached with a patched os._exit (tests)
             with contextlib.suppress(AttributeError):
                 self.state.sock.close()
             raise SystemExit(0)
-        while True:  # drop: the process stays alive and sends nothing
-            time.sleep(3600)
+        if in_main:  # drop
+            while True:
+                time.sleep(3600)
 
     def _play(self, toks, hands, phase):
         """A 30 Hz table path (startup or its reverse), look-ahead interpolated to 50 Hz."""
@@ -503,18 +522,28 @@ class SonicBackend:
 
         def run():
             for _ in ticks(10**9):
-                if stop.is_set():
+                if stop.is_set() or self.cut_done:
                     return
                 self.pub.send(pose_message(token, hands, self.frame))
                 self.frame += 1
+                self._count_cut("holding")
 
         thread = threading.Thread(target=run, daemon=True)
-        thread.start()
         try:
+            thread.start()
             yield
         finally:
             stop.set()
-            thread.join()
+            interrupted = False
+            while (
+                thread.is_alive()
+            ):  # a Ctrl-C here must never leave this thread sending beside the main thread
+                try:
+                    thread.join()
+                except KeyboardInterrupt:
+                    interrupted = True
+            if interrupted:
+                raise KeyboardInterrupt
 
     def hold_for_operator(self, prompt: str | None = None) -> bool:
         """Keep streaming the last token and hands (hands stay closed on a held bottle) until the operator has cleared
@@ -652,13 +681,16 @@ class SonicBackend:
         msg = self.state.latest()
         if msg is None:
             return None, ["no robot state"]
-        st = RobotState(
-            np.array(msg["body_q"], float),
-            observation_state(msg)[14:],
-            np.array(self.last_hands, float),
-            np.array(msg["base_quat"], float),
-            self.state.age(),
-        )
+        try:
+            st = RobotState(
+                np.array(msg["body_q"], float),
+                observation_state(msg)[14:],
+                np.array(self.last_hands, float),
+                np.array(msg["base_quat"], float),
+                self.state.age(),
+            )
+        except (KeyError, TypeError, ValueError) as e:
+            return None, [f"bad state: {e!r}"]
         return st, state_problems(st, Limits(), self.takeover)
 
     def _rpc(self, req: dict):
@@ -668,13 +700,15 @@ class SonicBackend:
         box = {}
 
         def work():
-            client = self.make_client()
+            client = None
             try:
+                client = self.make_client()
                 box["rep"] = client.plan(**req)
             except Exception as e:  # noqa: BLE001 - reported at the operator gate
                 box["rep"] = e
             finally:
-                client._close()
+                if client is not None:
+                    client._close()
 
         worker = threading.Thread(target=work, daemon=True)
         with self.holding():
@@ -739,8 +773,8 @@ class SonicBackend:
                 and hands.shape[1] == 14
                 and len(hands) >= 2
                 and tokens.shape == (len(hands), 64)
-            ) or not (np.isfinite(hands).all() and np.isfinite(tokens).all() and fps > 0):
-                raise ValueError(f"tokens {tokens.shape}, hands {hands.shape}, fps {fps}")
+            ) or not (np.isfinite(hands).all() and np.isfinite(tokens).all() and fps == PATH_FPS):
+                raise ValueError(f"tokens {tokens.shape}, hands {hands.shape}, fps {fps} (need {PATH_FPS})")
         except (KeyError, TypeError, ValueError) as e:
             return f"bad reply: {e}"
         self._blend_to(tokens[0], self.last_hands, f"{kind} blend", n=PLAN_BLEND_TICKS)
@@ -808,6 +842,16 @@ class SonicBackend:
             say(FORCED_EXIT)
             self.pose = False
             raise
+
+
+class _NoPub:
+    """The PUB after a --debug-cut: sends go nowhere."""
+
+    def send(self, msg):
+        pass
+
+    def close(self):
+        pass
 
 
 class DecoupledBackend:
