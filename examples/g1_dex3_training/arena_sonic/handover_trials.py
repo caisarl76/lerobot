@@ -84,6 +84,8 @@ def add_args(p):
     p.add_argument("--max_arm_speed", type=float, default=6.0)
     p.add_argument("--arm_range_margin", type=float, default=0.15)
     p.add_argument("--dex3_right_order", choices=["dataset", "swap"], default="dataset")
+    p.add_argument("--grasp_mode", choices=["physical", "assisted"], default="physical",
+                   help="assisted: weld the bottle to the holding hand (assisted_grasp.py, WS2; physical grasp: #66)")  # fmt: skip
     p.add_argument("--jpeg_quality", type=int, default=90)
     p.add_argument(
         "--save_frames", type=int, default=0, help="keep the head frame (as the policy gets it) every N ticks"
@@ -132,6 +134,11 @@ class Sim:
             self.ref_root = (x, y, np.radians(yaw))
         self.t, self.dev = 0.0, self.u.device
         self.bg = None
+        self.assist, self.last_hands = None, np.zeros(14)
+        if getattr(args, "grasp_mode", "physical") == "assisted":
+            from assisted_grasp import AssistedGrasp
+
+            self.assist = AssistedGrasp(env, "bottle")
 
     # ---- state
     def _t(self, x):
@@ -218,6 +225,9 @@ class Sim:
         if holds is None:
             return
         states = [h.update() for h in holds.values()]
+        if self.assist is not None:
+            self.assist.decide([bool(t[0]) for t, _ in states], self.last_hands)
+            rec.setdefault("det_attached", []).append([self.assist.attached(s) for s in (0, 1)])
         rec.setdefault("det_t", []).append(self.t)
         rec.setdefault("det_force", []).append(touch_forces(self.env, "bottle")[0].cpu().numpy())
         rec.setdefault("det_touching", []).append([bool(t[0]) for t, _ in states])
@@ -313,6 +323,9 @@ class Sim:
         ]  # slots (thumb, middle, index) -> HANDS (thumb, index, middle)
         act = torch.as_tensor(np.r_[np.asarray(token, np.float32), hands], device=self.dev)[None]
         self.env.step(act)
+        self.last_hands = h
+        if self.assist is not None:
+            self.assist.apply()
         self.t += TICK
 
 
@@ -346,6 +359,8 @@ def run_trial(sim: Sim, args, trial: int, controller) -> dict:
     xy_world = sim.place_bottle(xy)
     root0 = sim.root_pose2d()
     holds = sim.hold_detectors()
+    if sim.assist is not None:
+        sim.assist.reset()
     judge = Judge({**task["judge"], "table_top_z": isc.TABLE_TOP_Z})
     judge.table_xy = sim.from_ref(task["table_xy_world"])[
         0
