@@ -78,11 +78,15 @@ def check_pose(scene, arms, hands, limits) -> dict:
     return {"table_min_m": float(table), "body_min_m": float(body), "arm_arm_min_m": float(arm_arm)}
 
 
-def solve_init_pose(table, left_xyz, right_xyz, hands, limits) -> tuple[np.ndarray, float]:
+def solve_init_pose(
+    table, left_xyz, right_xyz, hands, limits, check: bool = True
+) -> tuple[np.ndarray, float]:
     """mink IK from the planner stance (hands fixed at `hands`) to palm targets in the take-over frame, under the same
     collision limits as solve_path (arm_motion_planner._ik_problem). Tries the targets directly, then through each
     solve_path via-point set (hands spread behind the near edge, then over the top). Returns (arms [14], palm error m).
-    Raises Refused when no attempt reaches both targets within TARGET_TOL, or the pose fails validate as a goal."""
+    Raises Refused when no attempt reaches both targets within TARGET_TOL, or the pose fails validate as a goal.
+    check=False skips validate: only for test inputs made with a relaxed margin (the session check's trial end poses,
+    R31), never for an init pose."""
     import mink
     from arm_motion_planner import IK_DT, STALL_PROGRESS, STALL_STEPS, Refused, Scene, _ik_problem, _via_sets
     from sonic_table_startup import STANCE_ARMS
@@ -134,7 +138,8 @@ def solve_init_pose(table, left_xyz, right_xyz, hands, limits) -> tuple[np.ndarr
         best = min(best, err)
         if err <= TARGET_TOL:
             arms = cfg.q[arm_qadr].copy()
-            check_pose(scene, arms, hands, limits)
+            if check:
+                check_pose(scene, arms, hands, limits)
             return arms, float(err)
     raise Refused(f"target not reached: palm {best * 100:.1f} cm from its target under the limits (max 1 cm)")
 

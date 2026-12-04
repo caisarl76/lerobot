@@ -11,12 +11,18 @@ plays this precomputed path instead (legs stay at SONIC's nominal standing):
          the hands. Writes the startup .npz (30 Hz arms, hands, tokens, rev_*; meta names the hands-only rows).
   check: MuJoCo closed loop with the v1.1 decoder (offline harness, validated against NVIDIA's deploy) and a
          physical table: min reached clearance, table contacts, tilt, foot contacts, per table-edge distance.
+  session: the whole --plan-server session (take-over, hand paths, startup, policy ease-in, scripted trials, trial
+         end, descent, hand-back blend, PLANNER mode) through the real SonicBackend, its publisher stepping the same
+         decoder+physics one tick per message and the real plan service (closed-loop gate on) in a thread. Only Enter
+         is scripted (1 s per gate). JSON per gap: pass per criterion (spec "Verification"), per-phase numbers, the
+         trial (policy) phase reported apart (R31), every plan reply.
 
 Stance = the arm pose the official deploy reaches in planner mode (measured in sim, streamer logs 2026-09-24).
 Usage (GEAR_ROOT=<GR00T-WholeBodyControl checkout>, or the audit container with /gear_sonic mounted):
   python make_init_pose.py init.npz --gap 0.20 --left 0.30 0.20 0.92 --right 0.30 -0.20 0.92
   python sonic_table_startup.py plan --init-pose init.npz --gap 0.20 --out startup.npz
   python sonic_table_startup.py check --startup startup.npz --gaps 0.20 0.25 0.30
+  python sonic_table_startup.py session --init-pose init.npz --gaps 0.20 0.25 0.30 0.15 --trials 3 --out res.json
 """
 
 from __future__ import annotations
@@ -25,9 +31,11 @@ import argparse
 import dataclasses
 import functools
 import json
+import threading
 import time
 from pathlib import Path
 
+import closed_loop_gate as cg
 import mujoco
 import numpy as np
 from sonic_roundtrip_audit import (
@@ -136,7 +144,6 @@ def plan(a):
     from the token held before it: the startup from the stance token (stands in for the planner token), every later
     segment from the previous segment's last token (the reverse from the forward path's last token)."""
     import arm_motion_planner as amp
-    import closed_loop_gate as cg
     from make_init_pose import load_init_pose
 
     init_arms, init_hands = load_init_pose(a.init_pose)
@@ -246,6 +253,22 @@ def play(robot, dec, table, clears, rec, tokens, t0):
     }
 
 
+def stand_at_stance(robot, dec, enc) -> tuple[dict, np.ndarray]:
+    """Release and settle on the standing token (startup_hang), a 2 s token blend to the planner-stance arms (stands in
+    for the planner handoff), 1 s on the stance token. Returns (startup_hang info, stance token)."""
+    stand = enc.encode(generic_encoder_inputs(DEFAULT[None], 50, robot.limits)[0])[0]
+    body0 = DEFAULT.copy()
+    body0[15:29] = STANCE_ARMS
+    stance = enc.encode(generic_encoder_inputs(body0[None], 50, robot.limits)[0])[0]
+    info = startup_hang(robot, dec, stand)
+    for i in range(100):
+        w = (i + 1) / 100
+        robot.step(dec((1 - w) * stand + w * stance, *robot.state()))
+    for _ in range(50):
+        robot.step(dec(stance, *robot.state()))
+    return info, stance
+
+
 def check(a):
     z = np.load(a.startup)
     meta = json.loads(str(z["meta"]))
@@ -253,16 +276,7 @@ def check(a):
     results = {}
     for gap in a.gaps:
         robot, dec = Robot(), Decoder()
-        stand = enc.encode(generic_encoder_inputs(DEFAULT[None], 50, robot.limits)[0])[0]
-        body0 = DEFAULT.copy()
-        body0[15:29] = STANCE_ARMS
-        stance = enc.encode(generic_encoder_inputs(body0[None], 50, robot.limits)[0])[0]
-        info = startup_hang(robot, dec, stand)
-        for i in range(100):  # 2 s token blend to the planner-stance arms (stands in for the planner handoff)
-            w = (i + 1) / 100
-            robot.step(dec((1 - w) * stand + w * stance, *robot.state()))
-        for _ in range(50):
-            robot.step(dec(stance, *robot.state()))
+        info, _ = stand_at_stance(robot, dec, enc)
         table = with_table(robot, gap)
         clears = {s: Clearance(robot, table, s) for s in ("left", "right")}
         rec = {"t": [], "qpos": [], "clear": []}
@@ -293,6 +307,572 @@ def check(a):
     print(json.dumps({"startup_duration_s": meta["duration_s"], "results": results}, indent=1))
 
 
+# ---------------------------------------------------------------- session: the whole streamer session, offline
+TICK_HZ = 50
+TRIAL_PHASES = ("blend in", "episode")  # the policy's own motion (R31): reported, not judged
+ARM_KINDS = ("startup", "return", "descent")
+# token boundaries (spec "Token boundaries"): the first tick of these phases, and the first tick after an arm path
+BOUNDARY_PHASES = tuple(f"{k} blend" for k in ARM_KINDS) + ("blend in", "handback blend")
+GATE_TICKS = 50  # each operator gate (Enter) is pressed after 1 s
+WAIT_TICKS = 25  # 0.5 s on the rest pose before the first chunk (wait_tick)
+CHUNK_S = 2.0  # the scripted trial: one chunk, init pose -> end pose
+PLANNER_HOLD_S = 5.0  # PLANNER mode after the hand back
+SETTLE_MAX_S, SETTLE_YAW_DEG = (
+    150.0,
+    0.05,
+)  # before the table: stand until the heading turns less than this per 5 s
+HANDOFF_BLEND_S = 2.0  # the streamer's --handoff-blend-s default
+# pass criteria over the whole session (spec "Verification"); table, feet, tilt and speed as the closed-loop gate
+BOUNDARY_TOL, BOUNDARY_TICKS = 0.05, 10  # rad; 0.2 s after the switch
+HOLD_TOL, HOLD_TICKS = 0.10, 50  # rad at the end of a hold; an unchanged arm command this long is a hold
+# trial end poses (R31): test inputs 4-8 cm above the top, made with mink IK whose margin is relaxed to END_MARGIN only for
+# making them. (palm x past the near edge, palm z, half-closed hands), palms at y +-0.20
+END_GRID = ((0.02, 0.89, False), (0.06, 0.91, True), (0.02, 0.93, False), (0.06, 0.89, True), (0.02, 0.91, False),
+            (0.06, 0.93, True))  # fmt: skip
+END_MARGIN, END_CLEAR = 0.04, (0.04, 0.08)
+GRASP = np.array(
+    [0, 0.4, 0.8, -0.8, -0.8, -0.8, -0.8, 0, -0.4, -0.8, 0.8, 0.8, 0.8, 0.8]
+)  # half-closed, command order
+
+
+class SessionAbortedError(Exception):
+    pass
+
+
+class LockstepPub:
+    """SonicBackend's publisher in the offline session: each pose message is one 50 Hz tick of decoder + physics (with
+    the closed-loop gate's finger PD on the commanded hands). In PLANNER mode (before the POSE command and after the
+    hand back) a tick plays the planner stance token. rec, per tick: phase ("holding" unless the backend's record
+    callback names it: holding() thread sends are not recorded), qpos, commanded arms (cmd_arms), the robot geom touching
+    the table ("" for none), floor contacts."""
+
+    def __init__(self, robot, dec, planner_token, scene, table_geom):
+        from stream_backends import HEADER_SIZE
+
+        self.robot, self.dec, self.planner_token, self.scene, self.table = (
+            robot,
+            dec,
+            planner_token,
+            scene,
+            table_geom,
+        )
+        self.fingers = cg.FingerPD(robot.m, scene.hand_qadr)
+        self.hdr = len(b"pose") + HEADER_SIZE
+        self.planner_mode, self.on_pose_switch, self.cmd_arms = True, None, np.full(14, np.nan)
+        self.lock, self.wall, self.n = threading.Lock(), time.monotonic(), 0
+        self.rec = {k: [] for k in ("phase", "qpos", "cmd", "contact", "floor")}
+
+    def send(self, msg: bytes) -> None:
+        from stream_backends import RIGHT_ORDER
+
+        if msg.startswith(b"command"):
+            start, _, planner = msg[-3:]
+            self.planner_mode = bool(planner) or not start
+            if not self.planner_mode and self.on_pose_switch is not None:
+                self.on_pose_switch()
+            return
+        p = msg[self.hdr :]
+        right = np.empty(7)
+        right[RIGHT_ORDER] = np.frombuffer(p[292:320], "<f4")  # back to command order
+        self.tick(np.frombuffer(p[:256], "<f4"), np.r_[np.frombuffer(p[264:292], "<f4"), right])
+
+    def tick(self, token, hands, phase: str = "holding") -> None:
+        r = self.robot
+        with self.lock:
+            self.fingers(r.d, np.asarray(hands, float))
+            r.step(self.dec(self.planner_token if self.planner_mode else token, *r.state()))
+            hit = ""
+            for i in range(r.d.ncon):
+                c = r.d.contact[i]
+                if self.table in (c.geom1, c.geom2):
+                    hit = self.scene.geom_key(c.geom2 if c.geom1 == self.table else c.geom1)
+                    break
+            for k, v in zip(
+                self.rec, (phase, r.d.qpos.copy(), self.cmd_arms.copy(), hit, r.floor_contacts()), strict=True
+            ):
+                self.rec[k].append(v)
+            self.n += 1
+            self.wall = time.monotonic()
+
+    def close(self) -> None:
+        pass
+
+
+class SimState:
+    """The streamer's g1_debug source: latest() from the sim (measured hands in the deploy's slot order, which
+    observation_state maps back to command order), token_state = the planner stance token; age() = time since the last
+    tick."""
+
+    def __init__(self, pub):
+        self.pub = pub
+
+    def latest(self) -> dict:
+        from stream_backends import RIGHT_ORDER
+
+        p = self.pub
+        with p.lock:
+            q = p.robot.d.qpos.copy()
+        h = q[p.scene.hand_qadr]
+        right = h[7:][np.argsort(RIGHT_ORDER)]  # observation_state: right_hand_q[RIGHT_ORDER] = command order
+        return {"body_q": q[p.robot.qadr], "left_hand_q": h[:7], "right_hand_q": right, "base_quat": q[3:7],
+                "token_state": p.planner_token.copy()}  # fmt: skip
+
+    def age(self) -> float:
+        return time.monotonic() - self.pub.wall
+
+
+class Commanded:
+    """The backend's record callback: names the tick's phase and tracks the commanded arms (cmd_arms): the planned arms of
+    a played reply (its blend and rows, as _play_reply plays them), the scripted chunk's arms (blend in, episode), the
+    hand-back blend to the stance measured at the take-over; unchanged otherwise (holds, hand paths)."""
+
+    def __init__(self, pub):
+        self.pub, self.be, self.rep, self.chunk_arms = pub, None, None, None
+        self.prev, self.i, self.start = None, 0, None
+
+    def pose_switch(self) -> None:
+        self.pub.cmd_arms = np.asarray(self.be.stance_arms, float).copy()
+
+    def __call__(self, token, hands, phase, t_ep=-1.0, *_):
+        from stream_backends import PLAN_BLEND_TICKS
+
+        p = self.pub
+        k = p.n - 1
+        if self.prev != (phase, k - 1):
+            self.i, self.start = 0, p.cmd_arms.copy()
+        self.prev, i = (phase, k), self.i
+        self.i += 1
+        arms = p.cmd_arms
+        if phase in ("startup blend", "return blend", "descent blend"):
+            w = (i + 1) / PLAN_BLEND_TICKS
+            arms = (1 - w) * self.start + w * np.asarray(self.rep["arms"][0], float)
+        elif phase in ARM_KINDS:
+            rows, fps = np.asarray(self.rep["arms"], float), float(self.rep["fps"])
+            xs = np.r_[np.arange(0, len(rows) - 1, fps / TICK_HZ), len(rows) - 1]
+            x = xs[min(i, len(xs) - 1)]
+            j = min(int(x), len(rows) - 2)
+            arms = rows[j] + (x - j) * (rows[j + 1] - rows[j])
+        elif phase == "blend in":
+            w = (i + 1) / TICK_HZ
+            arms = (1 - w) * self.start + w * self.chunk_arms[0]
+        elif phase == "episode":
+            t = np.arange(len(self.chunk_arms)) / FPS
+            arms = np.array([np.interp(t_ep, t, self.chunk_arms[:, j]) for j in range(14)])
+        elif phase == "handback blend":
+            w = (i + 1) / round(HANDOFF_BLEND_S * TICK_HZ)
+            arms = (1 - w) * self.start + w * self.be.stance_arms
+        p.cmd_arms = np.asarray(arms, float).copy()
+        p.rec["phase"][k], p.rec["cmd"][k] = phase, p.cmd_arms.copy()
+
+
+def face_forward(robot, dec, token) -> dict:
+    """Stand on `token` until the heading stops turning (< SETTLE_YAW_DEG per 5 s, at most SETTLE_MAX_S): the harness has
+    no heading control, and after the release the stance token turns the robot ~16 deg over ~70 s (measured 12-04; the
+    real planner holds the heading). Then move the free joint to x = y = 0, yaw 0: on the flat floor the physics and the
+    decoder inputs (joints, body-frame gravity and angular velocity) are unchanged, and the take-over frame is the world
+    frame, as with_table and TableBox.from_gap assume."""
+    import arm_motion_planner as amp
+
+    d, t0 = robot.d, amp.yaw_deg(robot.d.qpos[3:7])
+    waited = 0.0
+    while waited < SETTLE_MAX_S:
+        y0 = amp.yaw_deg(d.qpos[3:7])
+        for _ in range(5 * TICK_HZ):
+            robot.step(dec(token, *robot.state()))
+        waited += 5.0
+        if abs(amp.yaw_deg(d.qpos[3:7]) - y0) < SETTLE_YAW_DEG:
+            break
+    yaw = amp.yaw_deg(d.qpos[3:7])
+    d.qpos[3:7] = amp._qmul(amp._qz(-yaw), d.qpos[3:7])
+    c, s = np.cos(np.radians(yaw)), np.sin(np.radians(yaw))
+    d.qvel[0:2] = [
+        c * d.qvel[0] + s * d.qvel[1],
+        -s * d.qvel[0] + c * d.qvel[1],
+    ]  # world linear velocity, by -yaw
+    d.qpos[0:2] = 0.0
+    mujoco.mj_forward(robot.m, d)
+    return {"heading_settle_s": waited, "heading_turned_deg": round(yaw - t0, 2)}
+
+
+def end_poses(gap: float, n: int) -> list:
+    """The first n END_GRID poses whose IK pose (nominal state, take-over frame) has its table clearance in END_CLEAR:
+    [(arms, hands, info)] (fewer if the grid runs out; trials cycle through them)."""
+    import arm_motion_planner as amp
+    from make_init_pose import _nominal, solve_init_pose
+
+    table = amp.TableBox.from_gap(gap, TABLE_TOP_Z)
+    scene, lim, out = amp.Scene(table), amp.Limits(margin=END_MARGIN), []
+    for dx, z, grasp in END_GRID:
+        hands = GRASP if grasp else np.zeros(14)
+        try:
+            arms, _ = solve_init_pose(table, [table.near_x + dx, 0.2, z], [table.near_x + dx, -0.2, z], hands, lim,
+                                      check=False)  # fmt: skip
+        except amp.Refused:
+            continue
+        clear = float(scene.clearances(_nominal(scene, arms, hands)[2])[0])
+        if END_CLEAR[0] <= clear <= END_CLEAR[1]:
+            info = {
+                "palm_x_past_edge_m": dx,
+                "palm_z_m": z,
+                "grasp": grasp,
+                "table_clearance_cm": round(100 * clear, 2),
+            }
+            out.append((arms, hands, info))
+        if len(out) == n:
+            break
+    if not out:
+        raise SystemExit(f"[session] no end pose {END_CLEAR} above the top at gap {gap}")
+    return out
+
+
+def trial_chunk(arms0, hands0, arms1, hands1, enc) -> tuple[np.ndarray, np.ndarray]:
+    """The scripted policy chunk: 30 Hz rows from the init pose to an end pose (cosine, the last 0.3 s still), encoded
+    like a planned path. Returns (chunk [N, 78] = tokens + hands, arms [N, 14])."""
+    import arm_motion_planner as amp
+
+    n = round(CHUNK_S * FPS) + 1
+    s = (0.5 - 0.5 * np.cos(np.pi * np.clip(np.arange(n) / (n - 10), 0, 1)))[:, None]
+    arms, hands = arms0 + s * (arms1 - arms0), hands0 + s * (hands1 - hands0)
+    tokens, _ = amp.encode_path(arms, hands, enc)
+    return np.c_[tokens, hands].astype(np.float32), arms
+
+
+def _where(phase, k: int, **kw) -> dict:
+    return {"t_s": round((k + 1) / TICK_HZ, 2), "phase": str(phase[k]), **kw}
+
+
+def session_criteria(tl: dict) -> dict:
+    """Pass criteria over a recorded session timeline (pure). tl, per 50 Hz tick: phase, arms [T, 14] reached, cmd
+    [T, 14] commanded (nan before the take-over), table [T, G] m per geom (table_names), contact (robot geom name or ""),
+    floor (foot contacts), feet (m moved), tilt (deg). Trial phases (TRIAL_PHASES) are not judged (R31), except that a
+    token boundary at the policy blend in is. Returns {"criteria": {name: {value, pass, where}}, "pass"}."""
+    ph = np.asarray(tl["phase"])
+    n = len(ph)
+    judged = ~np.isin(ph, TRIAL_PHASES)
+    arms, cmd = np.asarray(tl["arms"], float), np.asarray(tl["cmd"], float)
+    c = {}
+    hit = np.flatnonzero(judged & (np.asarray(tl["contact"]) != ""))
+    c["table_contact_ticks"] = {"value": int(len(hit)), "pass": not len(hit),
+                                **(_where(ph, hit[0], geom=tl["contact"][hit[0]]) if len(hit) else {})}  # fmt: skip
+    tab = np.where(judged[:, None], np.nan_to_num(np.asarray(tl["table"], float), nan=-np.inf), np.inf)
+    k, g = np.unravel_index(np.argmin(tab), tab.shape)
+    c["reached_clearance_cm"] = {"value": round(100 * float(tab[k, g]), 2), "min": 100 * cg.REACHED_TABLE_MIN,
+                                 "pass": bool(tab[k, g] >= cg.REACHED_TABLE_MIN),
+                                 **_where(ph, k, geom=tl["table_names"][g])}  # fmt: skip
+    floor = np.where(judged, np.asarray(tl["floor"]), 10**6)
+    k = int(np.argmin(floor))
+    c["foot_contacts_min"] = {"value": int(floor[k]), "min": cg.FOOT_CONTACTS,
+                              "pass": bool(floor[k] >= cg.FOOT_CONTACTS), **_where(ph, k)}  # fmt: skip
+    feet = np.where(judged, np.nan_to_num(np.asarray(tl["feet"], float), nan=np.inf), -np.inf)
+    k = int(np.argmax(feet))
+    c["feet_moved_cm"] = {"value": round(100 * float(feet[k]), 2), "max": 100 * cg.FEET_MOVED_MAX,
+                          "pass": bool(feet[k] <= cg.FEET_MOVED_MAX), **_where(ph, k)}  # fmt: skip
+    tilt = np.where(judged, np.nan_to_num(np.asarray(tl["tilt"], float), nan=np.inf), -np.inf)
+    k = int(np.argmax(tilt))
+    c["tilt_max_deg"] = {"value": round(float(tilt[k]), 2), "max_below": cg.TILT_MAX_DEG,
+                         "pass": bool(tilt[k] < cg.TILT_MAX_DEG), **_where(ph, k)}  # fmt: skip
+    w = round(cg.SPEED_WINDOW_S * TICK_HZ)
+    speed = np.full(n, -np.inf)
+    speed[w:] = np.where(judged[w:] & judged[:-w], np.nan_to_num(np.abs(arms[w:] - arms[:-w]).max(1), nan=np.inf),
+                         -np.inf) / (w / TICK_HZ)  # fmt: skip
+    k = int(np.argmax(speed))
+    c["reached_arm_speed_rad_s"] = {"value": round(float(speed[k]), 3), "max": cg.REACHED_SPEED_MAX,
+                                    "pass": bool(speed[k] <= cg.REACHED_SPEED_MAX), **_where(ph, k)}  # fmt: skip
+    # token boundaries: reached vs commanded arm change over the 0.2 s after the switch (k - 1 -> k - 1 + 0.2 s)
+    starts = [
+        k for k in range(1, n) if ph[k] != ph[k - 1] and (ph[k] in BOUNDARY_PHASES or ph[k - 1] in ARM_KINDS)
+    ]
+    each = []
+    for k in starts:
+        a0, a1 = k - 1, min(k - 1 + BOUNDARY_TICKS, n - 1)
+        err = float(np.abs((arms[a1] - arms[a0]) - (cmd[a1] - cmd[a0])).max())
+        what = f"after {ph[k - 1]}" if ph[k - 1] in ARM_KINDS else str(ph[k])
+        each.append(
+            {**_where(ph, k), "boundary": what, "err_rad": round(err, 4) if np.isfinite(err) else None}
+        )
+    errs = [e["err_rad"] for e in each]
+    c["boundary_err_rad"] = {"value": max((e for e in errs if e is not None), default=0.0), "max": BOUNDARY_TOL,
+                             "pass": all(e is not None and e <= BOUNDARY_TOL for e in errs), "n": len(each),
+                             "each": each}  # fmt: skip
+    # holds: runs of judged ticks with an unchanged (finite) arm command, >= HOLD_TICKS long; error at the run's end vs
+    # the command. A hold right after the trial holds the policy's last command (a test input, not a planned goal): its
+    # end error is reported in policy_holds, not judged (its clearance, contacts, feet, tilt and speed are)
+    still = np.r_[
+        False, judged[1:] & judged[:-1] & np.isfinite(cmd[1:]).all(1) & (cmd[1:] == cmd[:-1]).all(1)
+    ]
+    each, policy, k = [], [], 1
+    while k < n:
+        if not still[k]:
+            k += 1
+            continue
+        s = k - 1
+        while k < n and still[k]:
+            k += 1
+        e = k - 1
+        if e - s + 1 >= HOLD_TICKS:
+            err = float(np.abs(arms[e] - cmd[e]).max())
+            hold = {**_where(ph, e), "hold_s": round((e - s + 1) / TICK_HZ, 2), "err_rad": round(err, 4)}
+            (policy if s > 0 and ph[s - 1] in TRIAL_PHASES else each).append(hold)
+    c["hold_end_err_rad"] = {"value": max((x["err_rad"] for x in each), default=0.0), "max": HOLD_TOL,
+                             "pass": all(x["err_rad"] <= HOLD_TOL for x in each), "n": len(each), "each": each}  # fmt: skip
+    return {"criteria": c, "pass": all(v["pass"] for v in c.values()), "policy_holds": policy}
+
+
+def phase_stats(tl: dict, idx) -> dict:
+    """Min reached clearance (and its geom), table contact ticks, min foot contacts, max foot travel, tilt and reached arm
+    speed over the ticks idx."""
+    idx = np.asarray(idx)
+    if not len(idx):
+        return {}
+    tab = np.asarray(tl["table"])[idx]
+    k, g = np.unravel_index(np.argmin(tab), tab.shape)
+    arms, w = np.asarray(tl["arms"]), round(cg.SPEED_WINDOW_S * TICK_HZ)
+    lo = np.maximum(idx - w, 0)
+    speed = float((np.abs(arms[idx] - arms[lo]).max(1) / (w / TICK_HZ)).max())
+    return {
+        "ticks": int(len(idx)),
+        "min_clearance_cm": round(100 * float(tab[k, g]), 2),
+        "min_clearance_geom": tl["table_names"][g],
+        "min_clearance_t_s": round((idx[k] + 1) / TICK_HZ, 2),
+        "contact_ticks": int(sum(bool(tl["contact"][i]) for i in idx)),
+        "foot_contacts_min": int(np.asarray(tl["floor"])[idx].min()),
+        "feet_moved_max_cm": round(100 * float(np.asarray(tl["feet"])[idx].max()), 2),
+        "tilt_max_deg": round(float(np.asarray(tl["tilt"])[idx].max()), 2),
+        "reached_arm_speed_max_rad_s": round(speed, 3),
+    }
+
+
+def timeline(scene, rec) -> dict:
+    """Per-tick reached numbers from the recorded qpos (scene: Scene with the session's table in world coordinates)."""
+    import arm_motion_planner as amp
+
+    q = np.asarray(rec["qpos"])
+    table, feet = [], []
+    kin, foot = scene.robot.kin, scene.robot.foot_geoms
+    for x in q:
+        table.append(scene.table_distances(x, 0.2))  # runs the kinematics of x on kin
+        feet.append(kin.geom_xpos[foot].copy())
+    feet = np.asarray(feet)
+    return {
+        "phase": list(rec["phase"]), "arms": q[:, scene.arm_qadr], "cmd": np.asarray(rec["cmd"]),
+        "table": np.asarray(table), "table_names": scene.table_names, "contact": list(rec["contact"]),
+        "floor": np.asarray(rec["floor"]), "feet": np.linalg.norm(feet - feet[0], axis=2).max(1),
+        "tilt": np.array([amp.tilt_deg(x[3:7]) for x in q]),
+    }  # fmt: skip
+
+
+def start_service() -> str:
+    """The real plan service (closed-loop gate on) in a thread on a free localhost port; returns its address."""
+    import socket
+
+    import arm_motion_service as ams
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    threading.Thread(target=ams.serve, kwargs={"port": port, "bind": "tcp://127.0.0.1"}, daemon=True).start()
+    addr, deadline = f"tcp://127.0.0.1:{port}", time.monotonic() + 300
+    client = ams.PlanClient(addr)
+    while not client.ping():
+        if time.monotonic() > deadline:
+            raise SystemExit("[session] the plan service did not answer within 300 s")
+    client._close()
+    return addr
+
+
+def _plan_entry(req: dict, rep, rpc_s: float, sim_t: float) -> dict:
+    out = {"kind": req["kind"], "sim_t_s": round(sim_t, 2), "rpc_s": round(rpc_s, 2)}
+    if not isinstance(rep, dict):
+        return {**out, "ok": False, "reason": "no reply (timeout)" if rep is None else repr(rep)}
+    st = rep.get("stats") or {}
+    keep = ("gated", "passes", "half_speed", "half_speed_ran", "reached_min_table", "reached_max_speed", "min_table",
+            "duration_s", "plan_s", "gate_s")  # fmt: skip
+    return {
+        **out,
+        "ok": bool(rep.get("ok")),
+        "reason": str(rep.get("reason"))[:400],
+        **{k: st[k] for k in keep if k in st},
+    }
+
+
+def run_session(a, gap: float, addr: str, enc, ends: list) -> dict:
+    """One session at one gap through the real SonicBackend (plan mode), as sonic_policy_streamer runs it with --trials,
+    --plan-server, --init-pose and --table; only Enter (stream_backends.enter_pressed and the gate input) is scripted:
+    each operator gate is pressed after 1 s, and more than PLAN_GATE_DIR_GATES refusals in a row abort the session."""
+    import arm_motion_planner as amp
+    import stream_backends as sb
+
+    robot, dec = Robot(), Decoder()
+    settle, stance_tok = stand_at_stance(robot, dec, enc)
+    settle.update(face_forward(robot, dec, stance_tok))
+    table_geom = with_table(robot, gap)
+    edge = float(robot.m.body("table").pos[0] - 0.4)
+    scene = amp.Scene(
+        amp.TableBox(edge, TABLE_TOP_Z)
+    )  # the same table in world coordinates: the reached numbers
+    pub = LockstepPub(robot, dec, stance_tok, scene, table_geom)
+    tracker = Commanded(pub)
+    ns = argparse.Namespace(
+        action_space="sonic78", ready_pose=None, init_pose=a.init_pose, debug_cut=None, max_token_step=0.0,
+        gate_dir=None, handoff_blend_s=HANDOFF_BLEND_S, start="standing", end="planner", plan_server=addr,
+        table=amp.TableBox.from_gap(gap, TABLE_TOP_Z), chunk_anchor_s=0.0,
+    )  # fmt: skip
+    be = sb.SonicBackend(ns, pub, SimState(pub), tracker, FPS, None)
+    tracker.be, pub.on_pose_switch = be, tracker.pose_switch
+    plans, refusals, last_reason = [], [0], [""]
+    # observers only (the call goes through unchanged): reply logging, the played reply for the commanded arms
+    rpc, try_plan, play_reply = be._rpc, be._try_plan, be._play_reply
+
+    def logged_rpc(req):
+        t0 = time.monotonic()
+        rep = rpc(req)
+        plans.append(_plan_entry(req, rep, time.monotonic() - t0, pub.n / TICK_HZ))
+        return rep
+
+    def counted_try(kind, goal):
+        reason = try_plan(kind, goal)
+        refusals[0] = 0 if reason is None else refusals[0] + 1
+        last_reason[0] = f"{kind}: {reason}"
+        return reason
+
+    def kept_reply(kind, rep):
+        tracker.rep = rep
+        return play_reply(kind, rep)
+
+    be._rpc, be._try_plan, be._play_reply = logged_rpc, counted_try, kept_reply
+
+    def enter(pending: bytearray) -> bool:
+        pending += b"."  # polled once per tick
+        if len(pending) < GATE_TICKS:
+            return False
+        if refusals[0] > sb.PLAN_GATE_DIR_GATES:
+            raise SessionAbortedError(f"{refusals[0]} refusals in a row, the last: {last_reason[0]}")
+        return True
+
+    def typed(prompt: str = "") -> str:
+        """gate() without --gate-dir: in PLANNER mode the deploy holds the stance for 1 s; in POSE mode holding()
+        sends meanwhile, 1 s of its ticks."""
+        n0, deadline = pub.n, time.monotonic() + 60
+        if pub.planner_mode:
+            for _ in range(GATE_TICKS):
+                pub.tick(stance_tok, np.zeros(14), "PLANNER")
+        while pub.n < n0 + GATE_TICKS:
+            if time.monotonic() > deadline:
+                raise RuntimeError("no holding() ticks at an operator gate")
+            time.sleep(0.005)
+        return ""
+
+    saved, sb.enter_pressed, sb.input = sb.enter_pressed, enter, typed
+    aborted, wall0 = None, time.monotonic()
+    try:
+        be.connect()
+        for trial in range(a.trials):
+            if not be.at_ready:
+                be.take_over(trial, a.trials)  # ends at the init pose (planned)
+            with be.holding():
+                sb.gate(f"ready.{trial}", None, f"trial {trial + 1}/{a.trials}: ", consume=True)
+            for _ in range(WAIT_TICKS):
+                be.wait_tick()
+            arms1, hands1, _ = ends[trial % len(ends)]
+            chunk, tracker.chunk_arms = trial_chunk(*be.init, arms1, hands1, enc)
+            be.begin(chunk, None)
+            for i in range(round(CHUNK_S * TICK_HZ)):
+                be.episode_tick(i / TICK_HZ, i, 0.0)
+            be.finish(to_ready=True)  # Enter, hands open, planned return to the init pose
+            with be.holding():
+                sb.gate("verdict", None)
+        be.finish()  # Enter, hands open, planned descent, hand-back blend, PLANNER mode
+        for _ in range(round(PLANNER_HOLD_S * TICK_HZ)):
+            pub.tick(stance_tok, np.zeros(14), "PLANNER")
+    except SessionAbortedError as e:
+        aborted = str(e)
+    finally:
+        sb.enter_pressed = saved
+        del sb.input
+    wall = time.monotonic() - wall0
+    tl = timeline(scene, pub.rec)
+    res = session_criteria(tl)
+    ph = np.asarray(tl["phase"])
+    runs, k = [], 0
+    while k < len(ph):
+        e = k
+        while e + 1 < len(ph) and ph[e + 1] == ph[k]:
+            e += 1
+        runs.append([str(ph[k]), round(k / TICK_HZ, 2), round((e + 1) / TICK_HZ, 2),
+                     round(100 * float(tl["table"][k : e + 1].min()), 2)])  # fmt: skip
+        k = e + 1
+    trial = np.isin(ph, TRIAL_PHASES)
+    if a.record:
+        Path(a.record).mkdir(parents=True, exist_ok=True)
+        g = np.argmin(tl["table"], 1)
+        np.savez(Path(a.record) / f"session_gap{gap * 100:.0f}.npz", qpos=np.asarray(pub.rec["qpos"]), phase=ph,
+                 table_min=tl["table"].min(1), table_geom=np.asarray(tl["table_names"])[g],
+                 contact=np.asarray(tl["contact"]), table_edge_x=edge, gap=gap)  # fmt: skip
+    rpc_s = [p["rpc_s"] for p in plans]
+    return {
+        "pass": bool(res["pass"] and aborted is None),
+        "aborted": aborted,
+        "criteria": res["criteria"],
+        "policy_holds_not_judged": res["policy_holds"],
+        "trial_phase_not_judged": phase_stats(tl, np.flatnonzero(trial)),
+        "judged_phases": phase_stats(tl, np.flatnonzero(~trial)),
+        "phases": {p: phase_stats(tl, np.flatnonzero(ph == p)) for p in dict.fromkeys(ph)},
+        "plans": plans,
+        "refusals": [p for p in plans if not p["ok"]],
+        "timings": {
+            "sim_s": round(len(ph) / TICK_HZ, 2),
+            "wall_s": round(wall, 1),
+            "rpcs": len(plans),
+            "rpc_s_total": round(sum(rpc_s), 1),
+            "rpc_s_max": max(rpc_s, default=0.0),
+        },  # fmt: skip
+        "end_poses": [e[2] for e in ends],
+        "settle": {
+            k: settle[k] for k in ("fell", "settle_tilt_max_deg", "heading_settle_s", "heading_turned_deg")
+        },
+        "table_edge_world_x_m": round(edge, 4),
+        "runs": runs,
+    }
+
+
+def session(a):
+    """--gaps sessions through the real SonicBackend; prints (and with --out writes) the JSON results."""
+    import arm_motion_planner as amp
+    from make_init_pose import check_pose, load_init_pose
+
+    enc = SonicEncoder(MODEL / "model_encoder.onnx", MODEL / "observation_config.yaml")
+    init_arms, init_hands = load_init_pose(a.init_pose)
+    if a.end_poses:
+        z = np.load(a.end_poses)
+        hands = z["hands"] if "hands" in z else np.zeros_like(z["arms"])
+        given = [
+            (x, h, {"file": str(a.end_poses), "row": i})
+            for i, (x, h) in enumerate(zip(z["arms"], hands, strict=True))
+        ]
+    addr = start_service()
+    results = {}
+    for gap in a.gaps:
+        key = f"gap_{gap * 100:.0f}cm"
+        try:  # the init pose must validate as a goal at this gap (8 cm margin)
+            init_clear = check_pose(
+                amp.Scene(amp.TableBox.from_gap(gap, TABLE_TOP_Z)), init_arms, init_hands, amp.Limits()
+            )
+        except amp.Refused as e:
+            results[key] = {"pass": False, "init_pose_refused": e.reason}
+            continue
+        ends = given if a.end_poses else end_poses(gap, a.trials)
+        results[key] = {**run_session(a, gap, addr, enc, ends), "init_pose_clearances": init_clear}
+        r = results[key]
+        print(f"[session] {key}: pass {r['pass']} aborted {r['aborted']} "
+              f"{ {k: (v['value'], v['pass']) for k, v in r['criteria'].items()} }", flush=True)  # fmt: skip
+    out = json.dumps(
+        {"init_pose": str(a.init_pose), "trials": a.trials, "results": results}, indent=1, default=float
+    )
+    print(out)
+    if a.out:
+        Path(a.out).write_text(out + "\n")
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -310,5 +890,17 @@ if __name__ == "__main__":
     s.add_argument("--startup", required=True)
     s.add_argument("--gaps", type=float, nargs="+", default=[0.20, 0.25, 0.30])
     s.add_argument("--record", help="directory: save reached qpos per 50 Hz tick for rendering")
+    s = sub.add_parser("session")
+    s.add_argument(
+        "--init-pose", required=True, type=Path, help="make_init_pose.py file, validated at every gap"
+    )
+    s.add_argument("--gaps", type=float, nargs="+", default=[0.20, 0.25, 0.30])
+    s.add_argument("--trials", type=int, default=3)
+    s.add_argument("--end-poses", type=Path, help=".npz arms [K, 14] (hands [K, 14], default open): the trials' end "
+                   "poses, in turn; default: END_GRID per gap (mink IK, 4-8 cm above the top)")  # fmt: skip
+    s.add_argument(
+        "--record", help="directory: reached qpos, phase, clearance and contact per 50 Hz tick (video)"
+    )
+    s.add_argument("--out", help="also write the JSON results to this file")
     a = p.parse_args()
-    plan(a) if a.cmd == "plan" else check(a)
+    {"plan": plan, "check": check, "session": session}[a.cmd](a)

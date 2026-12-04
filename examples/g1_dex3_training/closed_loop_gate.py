@@ -80,6 +80,21 @@ class Reached:
     path_start: dict  # legs [12] and yaw (deg) when the path starts (after the start hold and the blend)
 
 
+class FingerPD:
+    """PD on the scene's Dex3 torque motors toward the commanded hands (command order; hand_qadr = Scene.hand_qadr)."""
+
+    def __init__(self, m, hand_qadr):
+        jid = [m.jnt_qposadr.tolist().index(a) for a in hand_qadr]
+        self.qadr, self.vadr = np.asarray(hand_qadr), m.jnt_dofadr[jid]
+        act = {int(m.actuator_trnid[a, 0]): a for a in range(m.nu)}
+        self.act = np.array([act[j] for j in jid])
+        self.lim = m.actuator_ctrlrange[self.act].T
+
+    def __call__(self, d, hands) -> None:
+        q, dq = d.qpos[self.qadr], d.qvel[self.vadr]
+        d.ctrl[self.act] = np.clip(FINGER_KP * (hands - q) - FINGER_KD * dq, *self.lim)
+
+
 class Sim:
     """One decoder+physics run on the Scene model (robot + table in the take-over frame)."""
 
@@ -99,12 +114,7 @@ class Sim:
         mujoco.mj_forward(scene.m, rob.d)
         self.dec = _decoder()
         _warm(self.dec, rob)
-        m = scene.m
-        jid = [m.jnt_qposadr.tolist().index(a) for a in scene.hand_qadr]
-        self.hand_vadr = m.jnt_dofadr[jid]
-        act = {int(m.actuator_trnid[a, 0]): a for a in range(m.nu)}
-        self.hand_act = np.array([act[j] for j in jid])
-        self.hand_lim = m.actuator_ctrlrange[self.hand_act].T
+        self.fingers = FingerPD(scene.m, scene.hand_qadr)
         self.foot0 = rob.d.geom_xpos[rob.foot_geoms].copy()
         self.floors = scene.pair_floors(req.limits)
         self.pair_cap = float(self.floors.max()) + 0.01
@@ -117,8 +127,7 @@ class Sim:
 
         rob, d = self.scene.robot, self.scene.robot.d
         if self.finger_pd:
-            q, dq = d.qpos[self.scene.hand_qadr], d.qvel[self.hand_vadr]
-            d.ctrl[self.hand_act] = np.clip(FINGER_KP * (hands - q) - FINGER_KD * dq, *self.hand_lim)
+            self.fingers(d, hands)
         rob.step(self.dec(token, *rob.state()))
         r, q = self.rec, d.qpos
         r["phase"].append(phase)
