@@ -4,7 +4,8 @@ python assisted_check.py ROOT   ROOT/<spot>/trial_000_sim.npz, run with --grasp_
 Rows: det_* (one per watched tick) and ctl_hands (the hands sent on that tick, same rows). det_attached[k, side] is
 AssistedGrasp's weld state on that row. Expected:
   6 lifted spots: attached before the lift (bottle lowest point 2 cm above its start), attached on every row from the
-          attach to the release (assisted_grasp.release_row on the sent hands), detached within 2 rows after it;
+          attach to the release (assisted_grasp.release_row on the sent hands), detached within 2 rows after it and
+          never attached again;
   miss (bottle 10 cm sideways): never attached;
   heavy (5 kg): attached and lifted >= 2 cm, the `grasped` height, which physical mode never reached at 5 kg (the
           arm itself sags under 49 N: the weld writes the pose once per control step, and in the 4 substeps between
@@ -41,10 +42,9 @@ def spot(run: Path) -> dict:
     first = int(np.argmax(a))
     lifted = np.flatnonzero(lift >= LIFT_M)
     rel = release_row(d["ctl_hands"], side, first)
-    after = a[rel : rel + DETACH_ROWS + 1] if rel is not None else np.array([False])
     s.update(attach=first, lift=int(lifted[0]) if len(lifted) else None, release=rel,
              held_to_release=bool(a[first : rel if rel is not None else len(a)].all()),
-             detached_after_release=bool(rel is None or not after[-1]))  # fmt: skip
+             detached_after_release=bool(rel is None or not a[rel + DETACH_ROWS :].any()))  # fmt: skip
     return s
 
 

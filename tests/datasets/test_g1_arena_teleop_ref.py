@@ -59,6 +59,17 @@ def test_write_ref_is_a_replay_reference(tmp_path):
     _planner(tmp_path / "planner.npz")
     write_ref(tmp_path / "ds", 0, tmp_path / "out", tmp_path / "planner.npz")
     s = np.load(tmp_path / "out/streamer.npz", allow_pickle=True)
-    assert json.loads(str(s["args"]))["dex3_right_order"] == "dataset"  # handover_trials main() reads this
+    # dataset-order hands: handover_trials.Sim.step's `swap` is the identity mapping (its `dataset` treats the right
+    # hand as comm slots and swaps index/middle); handover_trials main() reads this
+    assert json.loads(str(s["args"]))["dex3_right_order"] == "swap"
     assert s["token"][s["phase"] == "planner token"].shape == (PREFIX, 64)  # planner_token() reads this
     assert s["token"].shape == (PREFIX + 5, 64) and s["hands"].shape == (PREFIX + 5, 14)
+
+
+def test_swap_maps_dataset_hands_to_the_same_joints():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples/g1_dex3_training"))
+    from handover_trials import term_hands
+
+    h = np.arange(14, dtype=np.float32)
+    assert np.array_equal(term_hands(h, "swap"), h)  # right index command -> right index joint
+    assert np.array_equal(term_hands(h, "dataset")[7:], h[7:][[0, 1, 2, 5, 6, 3, 4]])

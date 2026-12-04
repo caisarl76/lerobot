@@ -38,3 +38,32 @@ def test_quat_matrix_roundtrip_including_180_deg():
     for q in qs:
         q = q / np.linalg.norm(q)
         assert np.allclose(_rot(_quat_xyzw(_rot(q))), _rot(q), atol=1e-9)
+
+
+class _Obj:
+    class data:  # noqa: N801
+        root_link_pos_w = np.array([0.3, -0.05, 0.9])
+        root_link_quat_w = np.array([0.0, 0.0, 0.0, 1.0])
+
+
+def _grasp():
+    from assisted_grasp import AssistedGrasp
+
+    g = object.__new__(AssistedGrasp)  # no Isaac: the wrist and object reads are stubbed
+    g.obj, g._np = _Obj, (lambda x: x)
+    g._wrist = lambda side: (np.zeros(3), np.eye(3), np.zeros(3), np.zeros(3))
+    g.reset()
+    return g
+
+
+def test_no_reattach_after_release_until_contact_ends():
+    g, closed, opening = _grasp(), _hands([1.0])[0], _hands([0.9])[0]
+    g.decide([False, True], closed)
+    assert g.attached(1)
+    g.decide([False, True], opening)  # closure 10 % below its peak: release
+    assert not g.attached(1)
+    g.decide([False, True], opening)  # the fingers still push: no new weld
+    assert not g.attached(1)
+    g.decide([False, False], opening)  # contact ends
+    g.decide([False, True], closed)  # a new grasp may attach
+    assert g.attached(1)

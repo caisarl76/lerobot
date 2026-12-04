@@ -3,7 +3,8 @@
 (the link that carries the Dex3 palm).
 
 Attach: the hand's HoldDetector reports `touching` (a thumb link and an index/middle link each push above 0.5 N for
-10 ticks): two-finger contact, never proximity alone. Release: the hand's sent index/middle closure falls 3 % below
+10 ticks): two-finger contact, never proximity alone; after a release that hand attaches again only once its touching
+has ended (the opening fingers still push for a few ticks). Release: the hand's sent index/middle closure falls 3 % below
 its maximum since the attach (hold_check.py's handover-release rule, on the sent command).
 
 Weld = kinematic attach: after every control step the object's root pose is written as the wrist pose times the
@@ -73,6 +74,10 @@ class AssistedGrasp:
         self.reset()
 
     def reset(self) -> None:
+        self._release()
+        self.blocked = [False, False]  # per hand: released, still touching
+
+    def _release(self) -> None:
         self.attached_side: int | None = None
         self.rel = None  # (R_wo, p_wo): object pose in the wrist frame at the attach
         self.peak = 0.0
@@ -93,9 +98,10 @@ class AssistedGrasp:
 
     def decide(self, touching: list[bool], hands_sent: np.ndarray) -> None:
         """Attach / release from this tick's touching flags (left, right) and the 14 hand targets sent."""
+        self.blocked = [b and t for b, t in zip(self.blocked, touching, strict=True)]
         if self.attached_side is None:
             for side in (1, 0):  # right first: the bottle tasks are right-handed unless only the left touches
-                if touching[side]:
+                if touching[side] and not self.blocked[side]:
                     p, r, _, _ = self._wrist(side)
                     op, oq = self._np(self.obj.data.root_link_pos_w), self._np(self.obj.data.root_link_quat_w)
                     self.attached_side, self.rel = side, (r.T @ _rot(oq), r.T @ (op - p))
@@ -105,7 +111,8 @@ class AssistedGrasp:
         c = float(closure(hands_sent, self.attached_side))
         self.peak = max(self.peak, c)
         if c < RELEASE_FRAC * self.peak:
-            self.reset()
+            self.blocked[self.attached_side] = True
+            self._release()
 
     def apply(self) -> None:
         """Write the welded object's pose and velocity (after env.step)."""

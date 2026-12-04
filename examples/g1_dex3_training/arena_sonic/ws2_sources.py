@@ -17,7 +17,8 @@ the grasping side and the tick at 50 % of its closure rise; the bottle is estima
 OFFSET_RIGHT (mirrored in y for the left hand). Rejects: walks (pelvis > 10 cm from its placement xy during the
 episode), no_grasp (closure rise < 0.3 rad), off_case (the estimated centre less than 1 cm inside the case top's edge: a cylinder stands while its centre is over
 the support; the grid spot x 0.312 overhangs the near edge by ~1 cm and lifts).
-Also the hand-order check: per hand, the mean correlation of the sim's measured index/middle joints with the dataset's
+Also a hand-order report (inconclusive for the right hand, whose index and middle teleop moves together; the order
+is set by handover_trials.term_hands): per hand, the mean correlation of the sim's measured index/middle joints with the dataset's
 measured ones (observation.state) as stored (`dataset`) and with index/middle swapped (`swap`).
 record: --grasp_mode assisted, the bottle at the estimate, then the 8 neighbours at +-1.5 cm (nearest first) until one
 is `ok`: attached and the bottle's lowest point >= 5 cm above the case top before the release, palm point to bottle
@@ -249,7 +250,7 @@ def arena(mode: str) -> None:
         parser = get_isaaclab_arena_environments_cli_parser(parser)
         args, hydra = parser.parse_known_args(argv)
         env = get_arena_builder_from_cli(args, hydra_overrides=hydra).make_registered()
-        args.dex3_right_order = "dataset"
+        args.dex3_right_order = "swap"  # dataset-order hands: the identity in handover_trials.term_hands
         sim = ht.Sim(env, args)
         out_root = Path(args.out)
         case_xy_ref = [sim.ref_root[0] + 0.08 + ht.GAP_M + isc.CASE[0] / 2, sim.ref_root[1]]
@@ -311,7 +312,7 @@ def replay_gate(sim, args, ht, isc) -> None:
             s78 = g["obs/sonic78"][()]
             ref_dir = out_root / name
             ref_dir.mkdir(parents=True, exist_ok=True)
-            np.savez(ref_dir / "streamer.npz", args=json.dumps({"dex3_right_order": "dataset"}),
+            np.savez(ref_dir / "streamer.npz", args=json.dumps({"dex3_right_order": "swap"}),
                      token=np.concatenate([np.repeat(tok[None], PREFIX, 0), s78[:, :64]]),
                      hands=np.concatenate([np.repeat(s78[:1, 64:], PREFIX, 0), s78[:, 64:]]),
                      phase=np.array(["planner token"] * PREFIX + ["episode"] * len(s78)))  # fmt: skip

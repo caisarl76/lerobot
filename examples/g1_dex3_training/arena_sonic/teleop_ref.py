@@ -5,7 +5,8 @@ python teleop_ref.py DATASET_ROOT EPISODE OUT_DIR [--planner_npz P]   (numpy + p
 The episode's `action` rows (sonic78 as sent: token[0:64], Dex3 targets[64:78] in dataset order, 50 Hz) follow a
 `settle_ticks` prefix on the planner token (planner_token() needs that phase), whose hands are the first row's.
 OUT_DIR/streamer.npz then plays with `handover_trials.py --mode replay --ref_run OUT_DIR` unchanged; its `args` say
-dex3_right_order=dataset (the `swap` order is for comm-slot streamer recordings only).
+dex3_right_order=swap: for dataset-order hands that is the identity in handover_trials.term_hands (`dataset` would
+swap the right index and middle).
 """
 
 from __future__ import annotations
@@ -55,7 +56,7 @@ def write_ref(
     r = episode_ref(dataset_root, episode, planner_npz, settle_ticks)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    args = {"dex3_right_order": "dataset", "dataset": str(dataset_root), "episode": episode, "fps": r["fps"]}
+    args = {"dex3_right_order": "swap", "dataset": str(dataset_root), "episode": episode, "fps": r["fps"]}
     np.savez(
         out / "streamer.npz",
         args=json.dumps(args),

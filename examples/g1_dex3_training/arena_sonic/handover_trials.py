@@ -330,16 +330,24 @@ class Sim:
         import torch
 
         h = np.asarray(hands_dataset, np.float32)
-        right_slots = h[7:][self.right_order]  # pose_message: right hand in --dex3-right-order
-        hands = np.r_[
-            h[:7], right_slots[self.right_swap]
-        ]  # slots (thumb, middle, index) -> HANDS (thumb, index, middle)
+        hands = term_hands(h, self.a.dex3_right_order)
         act = torch.as_tensor(np.r_[np.asarray(token, np.float32), hands], device=self.dev)[None]
         self.env.step(act)
         self.last_hands = h
         if self.assist is not None:
             self.assist.apply()
         self.t += TICK
+
+
+def term_hands(hands_dataset, right_order: str) -> np.ndarray:
+    """14 hands in the policy's (dataset) order -> the action term's HANDS order, as the deploy maps them: the right
+    hand goes out in --dex3-right-order, then comm slots (thumb, middle, index) -> HANDS (thumb, index, middle).
+    For dataset-order hands `swap` is the identity; `dataset` swaps the right index and middle."""
+    from stream_backends import RIGHT_SWAP
+
+    h = np.asarray(hands_dataset, np.float32)
+    right_slots = h[7:][RIGHT_SWAP if right_order == "swap" else np.arange(7)]
+    return np.r_[h[:7], right_slots[RIGHT_SWAP]]
 
 
 def planner_token(path: str) -> np.ndarray:
