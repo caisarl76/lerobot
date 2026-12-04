@@ -280,7 +280,8 @@ def test_replans_when_body_changed(rig, what):
 def test_moved_since_takeover_refused_locally(rig, capsys):
     client = FakeClient()
     be, pub, state = rig(client, ("ctrl-c", 0.1))
-    state.change(0, 0.12)
+    yaw = np.radians(16.0)  # past the 15 deg yaw-since-take-over limit (user 12-04)
+    state.msg = {**state.msg, "base_quat": np.array([np.cos(yaw / 2), 0, 0, np.sin(yaw / 2)])}
     with pytest.raises(KeyboardInterrupt):
         be.plan_motion("return", INIT_ARMS)
     assert client.calls == [] and only_held(pub)

@@ -96,20 +96,29 @@ class StateProblemTests(unittest.TestCase):
         body[12] += 0.2
         self.assertIn("waist", " ".join(self.problems(make_state(body))))
         body = NOMINAL_BODY.copy()
-        body[3] += 0.2
+        body[3] += 0.6
         self.assertIn("leg", " ".join(self.problems(make_state(body))))
 
-    def test_refuses_moved_since_takeover(self):
+    def test_leg_sanity_bound(self):
+        """User 12-04: legs may bend (SONIC balances forward arms with 0.17-0.22 rad of ankle); only a 0.5 rad sanity
+        bound from nominal stays on the streamer side (the feet-planted check is the service's)."""
         from sonic_targets import NOMINAL_BODY
 
         body = NOMINAL_BODY.copy()
-        body[3] += 0.12  # inside the 0.15 nominal tolerance, outside the 0.1 take-over one
-        text = " ".join(self.problems(make_state(body)))
-        self.assertIn("moved since take-over", text)
-        self.assertNotIn("leg", text.replace("take-over", ""))
-        self.assertEqual(yaw_deg(quat_yaw(6)), pytest.approx(6.0))
-        self.assertIn("moved since take-over", " ".join(self.problems(make_state(quat=quat_yaw(6)))))
-        self.assertEqual(self.problems(make_state(quat=quat_yaw(4))), [])
+        body[[4, 10]] += 0.22  # both ankles, as measured at the init pose
+        body[3] += 0.3  # and a knee, also differing from the take-over legs
+        self.assertEqual(self.problems(make_state(body)), [])
+        body[3] = NOMINAL_BODY[3] + 0.6
+        self.assertEqual(self.problems(make_state(body)), ["leg: more than 0.5 rad from nominal standing"])
+
+    def test_yaw_limit_15(self):
+        self.assertEqual(yaw_deg(quat_yaw(10)), pytest.approx(10.0))
+        self.assertEqual(self.problems(make_state(quat=quat_yaw(10))), [])
+        self.assertEqual(self.problems(make_state(quat=quat_yaw(-10))), [])
+        for yaw in (16, -16):
+            self.assertIn(
+                "moved since take-over: yaw 16.0 deg", " ".join(self.problems(make_state(quat=quat_yaw(yaw))))
+            )
 
     def test_refuses_hands_not_settled(self):
         cmd = np.zeros(14)
@@ -160,6 +169,20 @@ class StateProblemTests(unittest.TestCase):
         self.assertIn("looser", " ".join(limits_problems(Limits(max_tilt_deg=40.0))))
         self.assertIn("looser", " ".join(limits_problems(Limits(hold_s=0.5))))
         self.assertIn("v_max", " ".join(limits_problems(Limits(v_max=2.0))))
+        self.assertEqual(
+            limits_problems(Limits(feet_tol_m=0.01, feet_tol_deg=2.0, takeover_yaw_deg=10.0)), []
+        )
+        for k, v in (
+            ("feet_tol_m", 0.03),
+            ("feet_tol_deg", 4.0),
+            ("takeover_yaw_deg", 20.0),
+            ("leg_tol", 0.6),
+        ):
+            self.assertIn(f"{k} {v} is looser", " ".join(limits_problems(Limits(**{k: v}))))
+        self.assertIn(
+            "unknown field",
+            " ".join(limits_problems({**dataclasses.asdict(Limits()), "takeover_leg_tol": 0.1})),
+        )
         self.assertEqual(limits_problems(Limits(v_max=2.0), allow_v_max=2.0), [])
 
     def test_from_msg(self):
@@ -269,6 +292,43 @@ class SceneTests(unittest.TestCase):
 
     def validate(self, state, goal, table, kind="descent"):
         self.amp.validate(self.request(state, goal, table, kind), self.amp.Scene(table))
+
+    def feet_request(self, legs_now):
+        """A "return" request holding the ready-pose arms (clear of the thighs), the table far away (gap 0.50)."""
+        body = self.DEFAULT.copy()
+        body[15:29] = self.ready_arms
+        body[:12] = legs_now
+        table = TableBox.from_gap(0.50)
+        state = make_state(body, hands_cmd=self.ready_hands)
+        return PlanRequest(1, "return", state, self.ready_arms, table, nominal_takeover(), Limits()), table
+
+    def test_legs_bend_but_feet_planted_accepted(self):
+        """Both legs bend the same way (knees and ankle pitch: the feet stay parallel, side by side): 0.2 rad from
+        nominal and from the take-over legs, no refusal."""
+        legs = self.DEFAULT[:12].copy()
+        legs[[3, 9]] += 0.2
+        legs[[4, 10]] -= 0.2
+        req, table = self.feet_request(legs)
+        scene = self.amp.Scene(table)
+        moved_m, moved_deg = scene.feet_moved(legs, self.DEFAULT[:12])
+        self.assertLess(moved_m, 1e-6)
+        self.assertLess(moved_deg, 1e-3)
+        self.amp.validate(req, scene)  # no refusal
+
+    def test_step_refused(self):
+        """One foot moved relative to the other since the take-over: 3 cm (left hip pitch) or 4 deg (left hip yaw)."""
+        for j, delta, what in ((0, -0.06, "cm"), (2, np.radians(4.0), "deg")):
+            legs = self.DEFAULT[:12].copy()
+            legs[j] += delta
+            req, table = self.feet_request(legs)
+            scene = self.amp.Scene(table)
+            moved_m, moved_deg = scene.feet_moved(legs, self.DEFAULT[:12])
+            if what == "cm":
+                self.assertGreater(moved_m, 0.02)
+            else:
+                self.assertAlmostEqual(moved_deg, 4.0, places=1)
+            with self.assertRaisesRegex(Refused, "feet moved since take-over"):
+                self.amp.validate(req, scene)
 
     def test_nominal_state_frame(self):
         q = self.scene.set_state(make_state(), nominal_takeover())

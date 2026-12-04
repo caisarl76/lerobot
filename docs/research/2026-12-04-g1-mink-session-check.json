@@ -4,7 +4,7 @@
  "results": {
   "gap_20cm": {
    "pass": false,
-   "aborted": "4 refusals in a row, the last: hands: moved since take-over: re-measure the table and restart",
+   "aborted": "4 refusals in a row, the last: hands: plan refused: feet moved since take-over: 3.2 cm, 3.5 deg (max 2 cm, 3 deg): re-measure the table and restart",
    "criteria": {
     "table_contact_ticks": {
      "value": 0,
@@ -14,7 +14,7 @@
      "value": 3.81,
      "min": 1.5,
      "pass": true,
-     "t_s": 35.08,
+     "t_s": 36.58,
      "phase": "hold for operator",
      "geom": "right_hand_middle_1_link/0"
     },
@@ -26,24 +26,24 @@
      "phase": "PLANNER"
     },
     "feet_moved_cm": {
-     "value": 0.71,
+     "value": 0.72,
      "max": 1.0,
      "pass": true,
-     "t_s": 27.62,
+     "t_s": 29.52,
      "phase": "startup"
     },
     "tilt_max_deg": {
      "value": 2.93,
      "max_below": 5.0,
      "pass": true,
-     "t_s": 20.08,
+     "t_s": 21.6,
      "phase": "startup"
     },
     "reached_arm_speed_rad_s": {
-     "value": 1.194,
+     "value": 1.28,
      "max": 1.5,
      "pass": true,
-     "t_s": 24.74,
+     "t_s": 26.18,
      "phase": "startup"
     },
     "boundary_err_rad": {
@@ -53,19 +53,19 @@
      "n": 3,
      "each": [
       {
-       "t_s": 18.66,
+       "t_s": 20.12,
        "phase": "startup blend",
        "boundary": "startup blend",
        "err_rad": 0.0016
       },
       {
-       "t_s": 29.82,
+       "t_s": 31.32,
        "phase": "holding",
        "boundary": "after startup",
        "err_rad": 0.001
       },
       {
-       "t_s": 31.32,
+       "t_s": 32.82,
        "phase": "blend in",
        "boundary": "blend in",
        "err_rad": 0.0007
@@ -79,19 +79,19 @@
      "n": 3,
      "each": [
       {
-       "t_s": 18.64,
+       "t_s": 20.1,
        "phase": "holding",
-       "hold_s": 15.64,
-       "err_rad": 0.0013
+       "hold_s": 17.1,
+       "err_rad": 0.0012
       },
       {
-       "t_s": 20.16,
+       "t_s": 21.62,
        "phase": "startup",
        "hold_s": 1.04,
-       "err_rad": 0.0475
+       "err_rad": 0.0439
       },
       {
-       "t_s": 31.3,
+       "t_s": 32.8,
        "phase": "wait first chunk",
        "hold_s": 2.52,
        "err_rad": 0.0863
@@ -101,33 +101,33 @@
    },
    "policy_holds_not_judged": [
     {
-     "t_s": 46.32,
+     "t_s": 41.88,
      "phase": "hold for operator",
-     "hold_s": 12.02,
-     "err_rad": 0.2947
+     "hold_s": 6.08,
+     "err_rad": 0.2994
     }
    ],
    "trial_phase_not_judged": {
     "ticks": 150,
     "min_clearance_cm": 3.76,
     "min_clearance_geom": "right_hand_middle_1_link/0",
-    "min_clearance_t_s": 33.82,
+    "min_clearance_t_s": 35.32,
     "contact_ticks": 0,
     "foot_contacts_min": 8,
-    "feet_moved_max_cm": 0.59,
-    "tilt_max_deg": 1.77,
+    "feet_moved_max_cm": 0.6,
+    "tilt_max_deg": 1.78,
     "reached_arm_speed_max_rad_s": 1.481
    },
    "judged_phases": {
-    "ticks": 2166,
+    "ticks": 1944,
     "min_clearance_cm": 3.81,
     "min_clearance_geom": "right_hand_middle_1_link/0",
-    "min_clearance_t_s": 35.08,
+    "min_clearance_t_s": 36.58,
     "contact_ticks": 0,
     "foot_contacts_min": 8,
-    "feet_moved_max_cm": 0.71,
+    "feet_moved_max_cm": 0.72,
     "tilt_max_deg": 2.93,
-    "reached_arm_speed_max_rad_s": 1.194
+    "reached_arm_speed_max_rad_s": 1.28
    },
    "phases": {
     "PLANNER": {
@@ -153,10 +153,10 @@
      "reached_arm_speed_max_rad_s": 0.002
     },
     "holding": {
-     "ticks": 1006,
+     "ticks": 782,
      "min_clearance_cm": 3.83,
      "min_clearance_geom": "right_hand_middle_1_link/0",
-     "min_clearance_t_s": 35.32,
+     "min_clearance_t_s": 36.82,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
      "feet_moved_max_cm": 0.65,
@@ -167,7 +167,7 @@
      "ticks": 25,
      "min_clearance_cm": 13.32,
      "min_clearance_geom": "left_wrist_yaw_link/1",
-     "min_clearance_t_s": 6.72,
+     "min_clearance_t_s": 7.04,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
      "feet_moved_max_cm": 0.01,
@@ -178,7 +178,7 @@
      "ticks": 151,
      "min_clearance_cm": 13.31,
      "min_clearance_geom": "left_wrist_yaw_link/1",
-     "min_clearance_t_s": 10.22,
+     "min_clearance_t_s": 10.54,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
      "feet_moved_max_cm": 0.01,
@@ -189,7 +189,7 @@
      "ticks": 1,
      "min_clearance_cm": 13.31,
      "min_clearance_geom": "left_wrist_yaw_link/1",
-     "min_clearance_t_s": 10.24,
+     "min_clearance_t_s": 10.56,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
      "feet_moved_max_cm": 0.01,
@@ -200,29 +200,29 @@
      "ticks": 25,
      "min_clearance_cm": 13.24,
      "min_clearance_geom": "left_wrist_yaw_link/1",
-     "min_clearance_t_s": 18.66,
+     "min_clearance_t_s": 20.12,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
      "feet_moved_max_cm": 0.02,
      "tilt_max_deg": 1.74,
-     "reached_arm_speed_max_rad_s": 0.063
+     "reached_arm_speed_max_rad_s": 0.064
     },
     "startup": {
-     "ticks": 533,
-     "min_clearance_cm": 5.94,
+     "ticks": 535,
+     "min_clearance_cm": 5.83,
      "min_clearance_geom": "left_hand_index_1_link/0",
-     "min_clearance_t_s": 21.34,
+     "min_clearance_t_s": 22.8,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
-     "feet_moved_max_cm": 0.71,
+     "feet_moved_max_cm": 0.72,
      "tilt_max_deg": 2.93,
-     "reached_arm_speed_max_rad_s": 1.194
+     "reached_arm_speed_max_rad_s": 1.28
     },
     "wait first chunk": {
      "ticks": 25,
-     "min_clearance_cm": 8.98,
+     "min_clearance_cm": 8.99,
      "min_clearance_geom": "right_hand_middle_0_link/0",
-     "min_clearance_t_s": 31.3,
+     "min_clearance_t_s": 32.8,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
      "feet_moved_max_cm": 0.61,
@@ -231,23 +231,23 @@
     },
     "blend in": {
      "ticks": 50,
-     "min_clearance_cm": 8.19,
+     "min_clearance_cm": 8.2,
      "min_clearance_geom": "right_hand_middle_0_link/0",
-     "min_clearance_t_s": 32.3,
+     "min_clearance_t_s": 33.8,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
-     "feet_moved_max_cm": 0.59,
-     "tilt_max_deg": 1.77,
+     "feet_moved_max_cm": 0.6,
+     "tilt_max_deg": 1.78,
      "reached_arm_speed_max_rad_s": 0.093
     },
     "episode": {
      "ticks": 100,
      "min_clearance_cm": 3.76,
      "min_clearance_geom": "right_hand_middle_1_link/0",
-     "min_clearance_t_s": 33.82,
+     "min_clearance_t_s": 35.32,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
-     "feet_moved_max_cm": 0.57,
+     "feet_moved_max_cm": 0.58,
      "tilt_max_deg": 1.76,
      "reached_arm_speed_max_rad_s": 1.481
     },
@@ -255,10 +255,10 @@
      "ticks": 250,
      "min_clearance_cm": 3.81,
      "min_clearance_geom": "right_hand_middle_1_link/0",
-     "min_clearance_t_s": 35.08,
+     "min_clearance_t_s": 36.58,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
-     "feet_moved_max_cm": 0.68,
+     "feet_moved_max_cm": 0.6,
      "tilt_max_deg": 1.86,
      "reached_arm_speed_max_rad_s": 0.016
     }
@@ -266,8 +266,8 @@
    "plans": [
     {
      "kind": "hands",
-     "sim_t_s": 6.7,
-     "rpc_s": 3.7,
+     "sim_t_s": 7.02,
+     "rpc_s": 4.1,
      "ok": true,
      "reason": "ok",
      "gated": true,
@@ -275,16 +275,16 @@
      "half_speed": false,
      "half_speed_ran": false,
      "reached_min_table": 0.05,
-     "reached_max_speed": 0.08866865229740034,
+     "reached_max_speed": 0.00270680520071509,
      "min_table": 0.09,
      "duration_s": 3.033333333333333,
-     "plan_s": 0.47998459497466683,
-     "gate_s": 3.2049912298098207
+     "plan_s": 0.49779166281223297,
+     "gate_s": 3.5886025289073586
     },
     {
      "kind": "startup",
-     "sim_t_s": 18.64,
-     "rpc_s": 8.4,
+     "sim_t_s": 20.1,
+     "rpc_s": 9.83,
      "ok": true,
      "reason": "ok",
      "gated": true,
@@ -292,55 +292,77 @@
      "half_speed": false,
      "half_speed_ran": false,
      "reached_min_table": 0.05,
-     "reached_max_speed": 1.1944916454561871,
-     "min_table": 0.08194422405393786,
-     "duration_s": 10.666666666666666,
-     "plan_s": 2.3707647691480815,
-     "gate_s": 6.007174169179052
+     "reached_max_speed": 1.2799020357196322,
+     "min_table": 0.08194805299188239,
+     "duration_s": 10.7,
+     "plan_s": 3.0127051258459687,
+     "gate_s": 6.813274861779064
     },
     {
      "kind": "hands",
-     "sim_t_s": 42.32,
-     "rpc_s": 7.02,
+     "sim_t_s": 37.06,
+     "rpc_s": 0.27,
      "ok": false,
-     "reason": "gate: half-speed retry: reached table: right_hand_middle_1_link/0 at 0.96 cm at hold t=0.20s (min 1.5 cm; under it: right_hand_middle_1_link/0)",
-     "gated": false,
-     "passes": 0,
-     "half_speed": true,
-     "half_speed_ran": true,
-     "reached_min_table": 0.009611874667331486,
-     "reached_max_speed": 0.32953298187554936,
-     "min_table": 0.03917158509481621,
-     "duration_s": 3.033333333333333,
-     "plan_s": 0.42292864713817835,
-     "gate_s": 6.58815859304741
+     "reason": "feet moved since take-over: 2.8 cm, 2.8 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 38.32,
+     "rpc_s": 0.28,
+     "ok": false,
+     "reason": "feet moved since take-over: 2.9 cm, 3.2 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 39.58,
+     "rpc_s": 0.29,
+     "ok": false,
+     "reason": "feet moved since take-over: 3.1 cm, 3.4 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 40.88,
+     "rpc_s": 0.31,
+     "ok": false,
+     "reason": "feet moved since take-over: 3.2 cm, 3.5 deg (max 2 cm, 3 deg): re-measure the table and restart"
     }
    ],
    "refusals": [
     {
      "kind": "hands",
-     "sim_t_s": 42.32,
-     "rpc_s": 7.02,
+     "sim_t_s": 37.06,
+     "rpc_s": 0.27,
      "ok": false,
-     "reason": "gate: half-speed retry: reached table: right_hand_middle_1_link/0 at 0.96 cm at hold t=0.20s (min 1.5 cm; under it: right_hand_middle_1_link/0)",
-     "gated": false,
-     "passes": 0,
-     "half_speed": true,
-     "half_speed_ran": true,
-     "reached_min_table": 0.009611874667331486,
-     "reached_max_speed": 0.32953298187554936,
-     "min_table": 0.03917158509481621,
-     "duration_s": 3.033333333333333,
-     "plan_s": 0.42292864713817835,
-     "gate_s": 6.58815859304741
+     "reason": "feet moved since take-over: 2.8 cm, 2.8 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 38.32,
+     "rpc_s": 0.28,
+     "ok": false,
+     "reason": "feet moved since take-over: 2.9 cm, 3.2 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 39.58,
+     "rpc_s": 0.29,
+     "ok": false,
+     "reason": "feet moved since take-over: 3.1 cm, 3.4 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 40.88,
+     "rpc_s": 0.31,
+     "ok": false,
+     "reason": "feet moved since take-over: 3.2 cm, 3.5 deg (max 2 cm, 3 deg): re-measure the table and restart"
     }
    ],
    "timings": {
-    "sim_s": 46.32,
-    "wall_s": 44.5,
-    "rpcs": 3,
-    "rpc_s_total": 19.1,
-    "rpc_s_max": 8.4
+    "sim_s": 41.88,
+    "wall_s": 40.7,
+    "rpcs": 6,
+    "rpc_s_total": 15.1,
+    "rpc_s_max": 9.83
    },
    "end_poses": [
     {
@@ -385,86 +407,122 @@
     [
      "holding",
      3.0,
-     6.7,
+     7.02,
      13.31
     ],
     [
      "hands blend",
-     6.7,
-     7.2,
+     7.02,
+     7.52,
      13.32
     ],
     [
      "hands",
-     7.2,
-     10.22,
+     7.52,
+     10.54,
      13.31
     ],
     [
      "hands settle",
-     10.22,
-     10.24,
+     10.54,
+     10.56,
      13.31
     ],
     [
      "holding",
-     10.24,
-     18.64,
+     10.56,
+     20.1,
      13.24
     ],
     [
      "startup blend",
-     18.64,
-     19.14,
+     20.1,
+     20.6,
      13.24
     ],
     [
      "startup",
-     19.14,
-     29.8,
-     5.94
+     20.6,
+     31.3,
+     5.83
     ],
     [
      "holding",
-     29.8,
-     30.8,
-     9.0
+     31.3,
+     32.3,
+     9.02
     ],
     [
      "wait first chunk",
-     30.8,
-     31.3,
-     8.98
+     32.3,
+     32.8,
+     8.99
     ],
     [
      "blend in",
-     31.3,
-     32.3,
-     8.19
+     32.8,
+     33.8,
+     8.2
     ],
     [
      "episode",
-     32.3,
-     34.3,
+     33.8,
+     35.8,
      3.76
     ],
     [
      "hold for operator",
-     34.3,
-     35.3,
+     35.8,
+     36.8,
      3.81
     ],
     [
      "holding",
-     35.3,
-     42.32,
+     36.8,
+     37.06,
      3.83
     ],
     [
      "hold for operator",
-     42.32,
-     46.32,
-     3.97
+     37.06,
+     38.06,
+     3.84
+    ],
+    [
+     "holding",
+     38.06,
+     38.32,
+     3.86
+    ],
+    [
+     "hold for operator",
+     38.32,
+     39.32,
+     3.87
+    ],
+    [
+     "holding",
+     39.32,
+     39.58,
+     3.9
+    ],
+    [
+     "hold for operator",
+     39.58,
+     40.58,
+     3.91
+    ],
+    [
+     "holding",
+     40.58,
+     40.88,
+     3.93
+    ],
+    [
+     "hold for operator",
+     40.88,
+     41.88,
+     3.93
     ]
    ],
    "init_pose_clearances": {
@@ -475,7 +533,7 @@
   },
   "gap_25cm": {
    "pass": false,
-   "aborted": "4 refusals in a row, the last: hands: moved since take-over: re-measure the table and restart",
+   "aborted": "4 refusals in a row, the last: hands: plan refused: feet moved since take-over: 5.4 cm, 3.7 deg (max 2 cm, 3 deg): re-measure the table and restart",
    "criteria": {
     "table_contact_ticks": {
      "value": 0,
@@ -485,7 +543,7 @@
      "value": 4.75,
      "min": 1.5,
      "pass": true,
-     "t_s": 32.16,
+     "t_s": 32.62,
      "phase": "hold for operator",
      "geom": "left_hand_middle_1_link/0"
     },
@@ -497,24 +555,24 @@
      "phase": "PLANNER"
     },
     "feet_moved_cm": {
-     "value": 1.12,
+     "value": 1.2,
      "max": 1.0,
      "pass": false,
-     "t_s": 37.1,
+     "t_s": 38.6,
      "phase": "hold for operator"
     },
     "tilt_max_deg": {
-     "value": 2.82,
+     "value": 2.8,
      "max_below": 5.0,
      "pass": true,
-     "t_s": 19.32,
+     "t_s": 19.78,
      "phase": "startup"
     },
     "reached_arm_speed_rad_s": {
-     "value": 1.071,
+     "value": 1.02,
      "max": 1.5,
      "pass": true,
-     "t_s": 23.84,
+     "t_s": 24.92,
      "phase": "startup"
     },
     "boundary_err_rad": {
@@ -524,19 +582,19 @@
      "n": 3,
      "each": [
       {
-       "t_s": 17.76,
+       "t_s": 18.22,
        "phase": "startup blend",
        "boundary": "startup blend",
        "err_rad": 0.0016
       },
       {
-       "t_s": 27.62,
+       "t_s": 28.08,
        "phase": "holding",
        "boundary": "after startup",
        "err_rad": 0.001
       },
       {
-       "t_s": 29.12,
+       "t_s": 29.58,
        "phase": "blend in",
        "boundary": "blend in",
        "err_rad": 0.003
@@ -544,45 +602,45 @@
      ]
     },
     "hold_end_err_rad": {
-     "value": 0.0868,
+     "value": 0.0866,
      "max": 0.1,
      "pass": true,
      "n": 3,
      "each": [
       {
-       "t_s": 17.74,
+       "t_s": 18.2,
        "phase": "holding",
-       "hold_s": 14.74,
+       "hold_s": 15.2,
        "err_rad": 0.0014
       },
       {
-       "t_s": 19.26,
+       "t_s": 19.72,
        "phase": "startup",
        "hold_s": 1.04,
        "err_rad": 0.0371
       },
       {
-       "t_s": 29.1,
+       "t_s": 29.56,
        "phase": "wait first chunk",
        "hold_s": 2.52,
-       "err_rad": 0.0868
+       "err_rad": 0.0866
       }
      ]
     }
    },
    "policy_holds_not_judged": [
     {
-     "t_s": 37.1,
+     "t_s": 38.6,
      "phase": "hold for operator",
-     "hold_s": 5.0,
-     "err_rad": 0.1716
+     "hold_s": 6.04,
+     "err_rad": 0.1714
     }
    ],
    "trial_phase_not_judged": {
     "ticks": 150,
     "min_clearance_cm": 4.76,
     "min_clearance_geom": "left_hand_middle_1_link/0",
-    "min_clearance_t_s": 32.1,
+    "min_clearance_t_s": 32.56,
     "contact_ticks": 0,
     "foot_contacts_min": 8,
     "feet_moved_max_cm": 0.66,
@@ -590,15 +648,15 @@
     "reached_arm_speed_max_rad_s": 0.929
    },
    "judged_phases": {
-    "ticks": 1705,
+    "ticks": 1780,
     "min_clearance_cm": 4.75,
     "min_clearance_geom": "left_hand_middle_1_link/0",
-    "min_clearance_t_s": 32.16,
+    "min_clearance_t_s": 32.62,
     "contact_ticks": 0,
     "foot_contacts_min": 8,
-    "feet_moved_max_cm": 1.12,
-    "tilt_max_deg": 2.82,
-    "reached_arm_speed_max_rad_s": 1.071
+    "feet_moved_max_cm": 1.2,
+    "tilt_max_deg": 2.8,
+    "reached_arm_speed_max_rad_s": 1.02
    },
    "phases": {
     "PLANNER": {
@@ -624,21 +682,21 @@
      "reached_arm_speed_max_rad_s": 0.002
     },
     "holding": {
-     "ticks": 610,
-     "min_clearance_cm": 9.35,
-     "min_clearance_geom": "right_hand_middle_0_link/0",
-     "min_clearance_t_s": 28.6,
+     "ticks": 685,
+     "min_clearance_cm": 4.82,
+     "min_clearance_geom": "left_hand_middle_1_link/0",
+     "min_clearance_t_s": 33.58,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
-     "feet_moved_max_cm": 0.58,
+     "feet_moved_max_cm": 1.12,
      "tilt_max_deg": 1.85,
-     "reached_arm_speed_max_rad_s": 0.006
+     "reached_arm_speed_max_rad_s": 0.008
     },
     "hands blend": {
      "ticks": 25,
      "min_clearance_cm": 16.97,
      "min_clearance_geom": "left_wrist_yaw_link/1",
-     "min_clearance_t_s": 6.64,
+     "min_clearance_t_s": 6.98,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
      "feet_moved_max_cm": 0.01,
@@ -649,7 +707,7 @@
      "ticks": 151,
      "min_clearance_cm": 16.96,
      "min_clearance_geom": "left_wrist_yaw_link/1",
-     "min_clearance_t_s": 10.14,
+     "min_clearance_t_s": 10.48,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
      "feet_moved_max_cm": 0.01,
@@ -660,7 +718,7 @@
      "ticks": 1,
      "min_clearance_cm": 16.96,
      "min_clearance_geom": "left_wrist_yaw_link/1",
-     "min_clearance_t_s": 10.16,
+     "min_clearance_t_s": 10.5,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
      "feet_moved_max_cm": 0.01,
@@ -671,7 +729,7 @@
      "ticks": 25,
      "min_clearance_cm": 16.89,
      "min_clearance_geom": "left_wrist_yaw_link/1",
-     "min_clearance_t_s": 17.76,
+     "min_clearance_t_s": 18.22,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
      "feet_moved_max_cm": 0.02,
@@ -680,42 +738,42 @@
     },
     "startup": {
      "ticks": 468,
-     "min_clearance_cm": 5.71,
+     "min_clearance_cm": 5.66,
      "min_clearance_geom": "left_hand_index_1_link/0",
-     "min_clearance_t_s": 20.24,
+     "min_clearance_t_s": 20.74,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
      "feet_moved_max_cm": 0.61,
-     "tilt_max_deg": 2.82,
-     "reached_arm_speed_max_rad_s": 1.071
+     "tilt_max_deg": 2.8,
+     "reached_arm_speed_max_rad_s": 1.02
     },
     "wait first chunk": {
      "ticks": 25,
      "min_clearance_cm": 9.35,
      "min_clearance_geom": "right_hand_middle_0_link/0",
-     "min_clearance_t_s": 28.84,
+     "min_clearance_t_s": 29.34,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
      "feet_moved_max_cm": 0.55,
-     "tilt_max_deg": 1.78,
+     "tilt_max_deg": 1.77,
      "reached_arm_speed_max_rad_s": 0.004
     },
     "blend in": {
      "ticks": 50,
      "min_clearance_cm": 9.35,
      "min_clearance_geom": "right_hand_middle_0_link/0",
-     "min_clearance_t_s": 29.12,
+     "min_clearance_t_s": 29.58,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
      "feet_moved_max_cm": 0.54,
-     "tilt_max_deg": 1.78,
+     "tilt_max_deg": 1.77,
      "reached_arm_speed_max_rad_s": 0.139
     },
     "episode": {
      "ticks": 100,
      "min_clearance_cm": 4.76,
      "min_clearance_geom": "left_hand_middle_1_link/0",
-     "min_clearance_t_s": 32.1,
+     "min_clearance_t_s": 32.56,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
      "feet_moved_max_cm": 0.66,
@@ -726,10 +784,10 @@
      "ticks": 250,
      "min_clearance_cm": 4.75,
      "min_clearance_geom": "left_hand_middle_1_link/0",
-     "min_clearance_t_s": 32.16,
+     "min_clearance_t_s": 32.62,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
-     "feet_moved_max_cm": 1.12,
+     "feet_moved_max_cm": 1.2,
      "tilt_max_deg": 0.67,
      "reached_arm_speed_max_rad_s": 0.051
     }
@@ -737,8 +795,8 @@
    "plans": [
     {
      "kind": "hands",
-     "sim_t_s": 6.62,
-     "rpc_s": 3.62,
+     "sim_t_s": 6.96,
+     "rpc_s": 4.06,
      "ok": true,
      "reason": "ok",
      "gated": true,
@@ -746,16 +804,16 @@
      "half_speed": false,
      "half_speed_ran": false,
      "reached_min_table": 0.05,
-     "reached_max_speed": 0.08866865229740034,
+     "reached_max_speed": 0.00270680520071509,
      "min_table": 0.09,
      "duration_s": 3.033333333333333,
-     "plan_s": 0.45357017405331135,
-     "gate_s": 3.1540627568028867
+     "plan_s": 0.47274646908044815,
+     "gate_s": 3.5732763749547303
     },
     {
      "kind": "startup",
-     "sim_t_s": 17.74,
-     "rpc_s": 7.59,
+     "sim_t_s": 18.2,
+     "rpc_s": 7.89,
      "ok": true,
      "reason": "ok",
      "gated": true,
@@ -763,20 +821,77 @@
      "half_speed": false,
      "half_speed_ran": false,
      "reached_min_table": 0.05,
-     "reached_max_speed": 1.0709491953597283,
-     "min_table": 0.0818907680463113,
+     "reached_max_speed": 1.0196717971543534,
+     "min_table": 0.08190022841541318,
      "duration_s": 9.366666666666667,
-     "plan_s": 2.0934569276869297,
-     "gate_s": 5.482811775058508
+     "plan_s": 2.235699870157987,
+     "gate_s": 5.638280163984746
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 33.82,
+     "rpc_s": 0.28,
+     "ok": false,
+     "reason": "feet moved since take-over: 3.6 cm, 2.9 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 35.06,
+     "rpc_s": 0.25,
+     "ok": false,
+     "reason": "feet moved since take-over: 4.3 cm, 3.3 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 36.32,
+     "rpc_s": 0.27,
+     "ok": false,
+     "reason": "feet moved since take-over: 4.9 cm, 3.5 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 37.6,
+     "rpc_s": 0.29,
+     "ok": false,
+     "reason": "feet moved since take-over: 5.4 cm, 3.7 deg (max 2 cm, 3 deg): re-measure the table and restart"
     }
    ],
-   "refusals": [],
+   "refusals": [
+    {
+     "kind": "hands",
+     "sim_t_s": 33.82,
+     "rpc_s": 0.28,
+     "ok": false,
+     "reason": "feet moved since take-over: 3.6 cm, 2.9 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 35.06,
+     "rpc_s": 0.25,
+     "ok": false,
+     "reason": "feet moved since take-over: 4.3 cm, 3.3 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 36.32,
+     "rpc_s": 0.27,
+     "ok": false,
+     "reason": "feet moved since take-over: 4.9 cm, 3.5 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 37.6,
+     "rpc_s": 0.29,
+     "ok": false,
+     "reason": "feet moved since take-over: 5.4 cm, 3.7 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    }
+   ],
    "timings": {
-    "sim_s": 37.1,
-    "wall_s": 35.3,
-    "rpcs": 2,
-    "rpc_s_total": 11.2,
-    "rpc_s_max": 7.59
+    "sim_s": 38.6,
+    "wall_s": 37.3,
+    "rpcs": 6,
+    "rpc_s_total": 13.0,
+    "rpc_s_max": 7.89
    },
    "end_poses": [
     {
@@ -821,74 +936,122 @@
     [
      "holding",
      3.0,
-     6.62,
+     6.96,
      16.97
     ],
     [
      "hands blend",
-     6.62,
-     7.12,
+     6.96,
+     7.46,
      16.97
     ],
     [
      "hands",
-     7.12,
-     10.14,
+     7.46,
+     10.48,
      16.96
     ],
     [
      "hands settle",
-     10.14,
-     10.16,
+     10.48,
+     10.5,
      16.96
     ],
     [
      "holding",
-     10.16,
-     17.74,
+     10.5,
+     18.2,
      16.89
     ],
     [
      "startup blend",
-     17.74,
-     18.24,
+     18.2,
+     18.7,
      16.89
     ],
     [
      "startup",
-     18.24,
-     27.6,
-     5.71
+     18.7,
+     28.06,
+     5.66
     ],
     [
      "holding",
-     27.6,
-     28.6,
+     28.06,
+     29.06,
      9.35
     ],
     [
      "wait first chunk",
-     28.6,
-     29.1,
+     29.06,
+     29.56,
      9.35
     ],
     [
      "blend in",
-     29.1,
-     30.1,
+     29.56,
+     30.56,
      9.35
     ],
     [
      "episode",
-     30.1,
-     32.1,
+     30.56,
+     32.56,
      4.76
     ],
     [
      "hold for operator",
-     32.1,
-     37.1,
+     32.56,
+     33.56,
      4.75
+    ],
+    [
+     "holding",
+     33.56,
+     33.82,
+     4.82
+    ],
+    [
+     "hold for operator",
+     33.82,
+     34.82,
+     4.82
+    ],
+    [
+     "holding",
+     34.82,
+     35.06,
+     4.86
+    ],
+    [
+     "hold for operator",
+     35.06,
+     36.06,
+     4.88
+    ],
+    [
+     "holding",
+     36.06,
+     36.32,
+     4.92
+    ],
+    [
+     "hold for operator",
+     36.32,
+     37.32,
+     4.94
+    ],
+    [
+     "holding",
+     37.32,
+     37.6,
+     4.98
+    ],
+    [
+     "hold for operator",
+     37.6,
+     38.6,
+     4.99
     ]
    ],
    "init_pose_clearances": {
@@ -899,7 +1062,7 @@
   },
   "gap_30cm": {
    "pass": false,
-   "aborted": "4 refusals in a row, the last: hands: leg: more than the tolerance from nominal standing",
+   "aborted": "4 refusals in a row, the last: hands: plan refused: feet moved since take-over: 2.7 cm, 4.4 deg (max 2 cm, 3 deg): re-measure the table and restart",
    "criteria": {
     "table_contact_ticks": {
      "value": 0,
@@ -909,7 +1072,7 @@
      "value": 6.43,
      "min": 1.5,
      "pass": true,
-     "t_s": 22.92,
+     "t_s": 23.14,
      "phase": "startup",
      "geom": "right_hand_middle_0_link/0"
     },
@@ -921,24 +1084,24 @@
      "phase": "PLANNER"
     },
     "feet_moved_cm": {
-     "value": 0.51,
+     "value": 0.52,
      "max": 1.0,
      "pass": true,
-     "t_s": 35.88,
+     "t_s": 37.12,
      "phase": "hold for operator"
     },
     "tilt_max_deg": {
      "value": 2.76,
      "max_below": 5.0,
      "pass": true,
-     "t_s": 18.82,
+     "t_s": 19.04,
      "phase": "startup"
     },
     "reached_arm_speed_rad_s": {
      "value": 1.15,
      "max": 1.5,
      "pass": true,
-     "t_s": 22.82,
+     "t_s": 23.04,
      "phase": "startup"
     },
     "boundary_err_rad": {
@@ -948,19 +1111,19 @@
      "n": 3,
      "each": [
       {
-       "t_s": 17.4,
+       "t_s": 17.62,
        "phase": "startup blend",
        "boundary": "startup blend",
        "err_rad": 0.0016
       },
       {
-       "t_s": 26.4,
+       "t_s": 26.62,
        "phase": "holding",
        "boundary": "after startup",
        "err_rad": 0.0011
       },
       {
-       "t_s": 27.9,
+       "t_s": 28.12,
        "phase": "blend in",
        "boundary": "blend in",
        "err_rad": 0.0008
@@ -974,19 +1137,19 @@
      "n": 3,
      "each": [
       {
-       "t_s": 17.38,
+       "t_s": 17.6,
        "phase": "holding",
-       "hold_s": 14.38,
-       "err_rad": 0.0015
+       "hold_s": 14.6,
+       "err_rad": 0.0014
       },
       {
-       "t_s": 18.9,
+       "t_s": 19.12,
        "phase": "startup",
        "hold_s": 1.04,
        "err_rad": 0.0437
       },
       {
-       "t_s": 27.88,
+       "t_s": 28.1,
        "phase": "wait first chunk",
        "hold_s": 2.52,
        "err_rad": 0.089
@@ -996,17 +1159,17 @@
    },
    "policy_holds_not_judged": [
     {
-     "t_s": 35.88,
+     "t_s": 37.12,
      "phase": "hold for operator",
-     "hold_s": 5.0,
-     "err_rad": 0.1323
+     "hold_s": 6.02,
+     "err_rad": 0.1313
     }
    ],
    "trial_phase_not_judged": {
     "ticks": 150,
     "min_clearance_cm": 6.08,
     "min_clearance_geom": "right_hand_middle_0_link/0",
-    "min_clearance_t_s": 30.08,
+    "min_clearance_t_s": 30.3,
     "contact_ticks": 0,
     "foot_contacts_min": 8,
     "feet_moved_max_cm": 0.44,
@@ -1014,13 +1177,13 @@
     "reached_arm_speed_max_rad_s": 1.194
    },
    "judged_phases": {
-    "ticks": 1644,
+    "ticks": 1706,
     "min_clearance_cm": 6.43,
     "min_clearance_geom": "right_hand_middle_0_link/0",
-    "min_clearance_t_s": 22.92,
+    "min_clearance_t_s": 23.14,
     "contact_ticks": 0,
     "foot_contacts_min": 8,
-    "feet_moved_max_cm": 0.51,
+    "feet_moved_max_cm": 0.52,
     "tilt_max_deg": 2.76,
     "reached_arm_speed_max_rad_s": 1.15
    },
@@ -1048,15 +1211,15 @@
      "reached_arm_speed_max_rad_s": 0.002
     },
     "holding": {
-     "ticks": 592,
-     "min_clearance_cm": 10.86,
-     "min_clearance_geom": "right_hand_middle_1_link/0",
-     "min_clearance_t_s": 26.98,
+     "ticks": 654,
+     "min_clearance_cm": 7.12,
+     "min_clearance_geom": "right_hand_middle_0_link/0",
+     "min_clearance_t_s": 32.12,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
-     "feet_moved_max_cm": 0.34,
-     "tilt_max_deg": 1.88,
-     "reached_arm_speed_max_rad_s": 0.006
+     "feet_moved_max_cm": 0.51,
+     "tilt_max_deg": 2.04,
+     "reached_arm_speed_max_rad_s": 0.016
     },
     "hands blend": {
      "ticks": 25,
@@ -1095,7 +1258,7 @@
      "ticks": 25,
      "min_clearance_cm": 20.0,
      "min_clearance_geom": "left_shoulder_yaw_link/0",
-     "min_clearance_t_s": 17.4,
+     "min_clearance_t_s": 17.62,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
      "feet_moved_max_cm": 0.02,
@@ -1106,7 +1269,7 @@
      "ticks": 425,
      "min_clearance_cm": 6.43,
      "min_clearance_geom": "right_hand_middle_0_link/0",
-     "min_clearance_t_s": 22.92,
+     "min_clearance_t_s": 23.14,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
      "feet_moved_max_cm": 0.33,
@@ -1117,7 +1280,7 @@
      "ticks": 25,
      "min_clearance_cm": 10.86,
      "min_clearance_geom": "right_hand_middle_1_link/0",
-     "min_clearance_t_s": 27.4,
+     "min_clearance_t_s": 27.62,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
      "feet_moved_max_cm": 0.35,
@@ -1128,7 +1291,7 @@
      "ticks": 50,
      "min_clearance_cm": 10.87,
      "min_clearance_geom": "right_hand_middle_1_link/0",
-     "min_clearance_t_s": 27.9,
+     "min_clearance_t_s": 28.12,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
      "feet_moved_max_cm": 0.37,
@@ -1139,7 +1302,7 @@
      "ticks": 100,
      "min_clearance_cm": 6.08,
      "min_clearance_geom": "right_hand_middle_0_link/0",
-     "min_clearance_t_s": 30.08,
+     "min_clearance_t_s": 30.3,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
      "feet_moved_max_cm": 0.44,
@@ -1150,10 +1313,10 @@
      "ticks": 250,
      "min_clearance_cm": 6.89,
      "min_clearance_geom": "right_hand_middle_0_link/0",
-     "min_clearance_t_s": 30.9,
+     "min_clearance_t_s": 31.12,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
-     "feet_moved_max_cm": 0.51,
+     "feet_moved_max_cm": 0.52,
      "tilt_max_deg": 2.04,
      "reached_arm_speed_max_rad_s": 0.062
     }
@@ -1162,7 +1325,7 @@
     {
      "kind": "hands",
      "sim_t_s": 6.66,
-     "rpc_s": 3.66,
+     "rpc_s": 3.84,
      "ok": true,
      "reason": "ok",
      "gated": true,
@@ -1170,16 +1333,16 @@
      "half_speed": false,
      "half_speed_ran": false,
      "reached_min_table": 0.05,
-     "reached_max_speed": 0.08866865229740034,
+     "reached_max_speed": 0.00270680520071509,
      "min_table": 0.09,
      "duration_s": 3.033333333333333,
-     "plan_s": 0.45849298732355237,
-     "gate_s": 3.189702471718192
+     "plan_s": 0.4617486512288451,
+     "gate_s": 3.3627283480018377
     },
     {
      "kind": "startup",
-     "sim_t_s": 17.38,
-     "rpc_s": 7.23,
+     "sim_t_s": 17.6,
+     "rpc_s": 7.74,
      "ok": true,
      "reason": "ok",
      "gated": true,
@@ -1190,17 +1353,74 @@
      "reached_max_speed": 1.1495558353443014,
      "min_table": 0.08189738804203936,
      "duration_s": 8.5,
-     "plan_s": 2.026820091996342,
-     "gate_s": 5.193342494312674
+     "plan_s": 2.0968896010890603,
+     "gate_s": 5.633369055110961
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 32.34,
+     "rpc_s": 0.25,
+     "ok": false,
+     "reason": "feet moved since take-over: 2.0 cm, 3.9 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 33.6,
+     "rpc_s": 0.27,
+     "ok": false,
+     "reason": "feet moved since take-over: 2.3 cm, 4.2 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 34.86,
+     "rpc_s": 0.28,
+     "ok": false,
+     "reason": "feet moved since take-over: 2.5 cm, 4.3 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 36.12,
+     "rpc_s": 0.28,
+     "ok": false,
+     "reason": "feet moved since take-over: 2.7 cm, 4.4 deg (max 2 cm, 3 deg): re-measure the table and restart"
     }
    ],
-   "refusals": [],
+   "refusals": [
+    {
+     "kind": "hands",
+     "sim_t_s": 32.34,
+     "rpc_s": 0.25,
+     "ok": false,
+     "reason": "feet moved since take-over: 2.0 cm, 3.9 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 33.6,
+     "rpc_s": 0.27,
+     "ok": false,
+     "reason": "feet moved since take-over: 2.3 cm, 4.2 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 34.86,
+     "rpc_s": 0.28,
+     "ok": false,
+     "reason": "feet moved since take-over: 2.5 cm, 4.3 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 36.12,
+     "rpc_s": 0.28,
+     "ok": false,
+     "reason": "feet moved since take-over: 2.7 cm, 4.4 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    }
+   ],
    "timings": {
-    "sim_s": 35.88,
-    "wall_s": 34.1,
-    "rpcs": 2,
-    "rpc_s_total": 10.9,
-    "rpc_s_max": 7.23
+    "sim_s": 37.12,
+    "wall_s": 36.4,
+    "rpcs": 6,
+    "rpc_s_total": 12.7,
+    "rpc_s_max": 7.74
    },
    "end_poses": [
     {
@@ -1269,50 +1489,98 @@
     [
      "holding",
      10.2,
-     17.38,
+     17.6,
      20.0
     ],
     [
      "startup blend",
-     17.38,
-     17.88,
+     17.6,
+     18.1,
      20.0
     ],
     [
      "startup",
-     17.88,
-     26.38,
+     18.1,
+     26.6,
      6.43
     ],
     [
      "holding",
-     26.38,
-     27.38,
+     26.6,
+     27.6,
      10.86
     ],
     [
      "wait first chunk",
-     27.38,
-     27.88,
+     27.6,
+     28.1,
      10.86
     ],
     [
      "blend in",
-     27.88,
-     28.88,
+     28.1,
+     29.1,
      10.87
     ],
     [
      "episode",
-     28.88,
-     30.88,
+     29.1,
+     31.1,
      6.08
     ],
     [
      "hold for operator",
-     30.88,
-     35.88,
+     31.1,
+     32.1,
      6.89
+    ],
+    [
+     "holding",
+     32.1,
+     32.34,
+     7.12
+    ],
+    [
+     "hold for operator",
+     32.34,
+     33.34,
+     7.14
+    ],
+    [
+     "holding",
+     33.34,
+     33.6,
+     7.16
+    ],
+    [
+     "hold for operator",
+     33.6,
+     34.6,
+     7.17
+    ],
+    [
+     "holding",
+     34.6,
+     34.86,
+     7.19
+    ],
+    [
+     "hold for operator",
+     34.86,
+     35.86,
+     7.19
+    ],
+    [
+     "holding",
+     35.86,
+     36.12,
+     7.2
+    ],
+    [
+     "hold for operator",
+     36.12,
+     37.12,
+     7.19
     ]
    ],
    "init_pose_clearances": {
@@ -1323,7 +1591,7 @@
   },
   "gap_15cm": {
    "pass": false,
-   "aborted": "4 refusals in a row, the last: hands: moved since take-over: re-measure the table and restart",
+   "aborted": "4 refusals in a row, the last: hands: plan refused: feet moved since take-over: 3.5 cm, 2.1 deg (max 2 cm, 3 deg): re-measure the table and restart",
    "criteria": {
     "table_contact_ticks": {
      "value": 0,
@@ -1333,8 +1601,8 @@
      "value": 2.81,
      "min": 1.5,
      "pass": true,
-     "t_s": 35.48,
-     "phase": "hold for operator",
+     "t_s": 34.76,
+     "phase": "holding",
      "geom": "right_hand_middle_1_link/0"
     },
     "foot_contacts_min": {
@@ -1345,24 +1613,24 @@
      "phase": "PLANNER"
     },
     "feet_moved_cm": {
-     "value": 0.8,
+     "value": 0.79,
      "max": 1.0,
      "pass": true,
-     "t_s": 28.72,
+     "t_s": 28.0,
      "phase": "startup"
     },
     "tilt_max_deg": {
      "value": 2.83,
      "max_below": 5.0,
      "pass": true,
-     "t_s": 20.88,
+     "t_s": 20.2,
      "phase": "startup"
     },
     "reached_arm_speed_rad_s": {
-     "value": 1.065,
+     "value": 1.068,
      "max": 1.5,
      "pass": true,
-     "t_s": 28.28,
+     "t_s": 27.56,
      "phase": "startup"
     },
     "boundary_err_rad": {
@@ -1372,19 +1640,19 @@
      "n": 3,
      "each": [
       {
-       "t_s": 19.4,
+       "t_s": 18.72,
        "phase": "startup blend",
        "boundary": "startup blend",
        "err_rad": 0.0016
       },
       {
-       "t_s": 29.86,
+       "t_s": 29.14,
        "phase": "holding",
        "boundary": "after startup",
        "err_rad": 0.0015
       },
       {
-       "t_s": 31.36,
+       "t_s": 30.64,
        "phase": "blend in",
        "boundary": "blend in",
        "err_rad": 0.0025
@@ -1392,61 +1660,61 @@
      ]
     },
     "hold_end_err_rad": {
-     "value": 0.0908,
+     "value": 0.0909,
      "max": 0.1,
      "pass": true,
      "n": 3,
      "each": [
       {
-       "t_s": 19.38,
+       "t_s": 18.7,
        "phase": "holding",
-       "hold_s": 16.38,
+       "hold_s": 15.7,
        "err_rad": 0.0012
       },
       {
-       "t_s": 20.9,
+       "t_s": 20.22,
        "phase": "startup",
        "hold_s": 1.04,
        "err_rad": 0.0452
       },
       {
-       "t_s": 31.34,
+       "t_s": 30.62,
        "phase": "wait first chunk",
        "hold_s": 2.52,
-       "err_rad": 0.0908
+       "err_rad": 0.0909
       }
      ]
     }
    },
    "policy_holds_not_judged": [
     {
-     "t_s": 39.34,
+     "t_s": 39.58,
      "phase": "hold for operator",
-     "hold_s": 5.0,
-     "err_rad": 0.3159
+     "hold_s": 5.96,
+     "err_rad": 0.3161
     }
    ],
    "trial_phase_not_judged": {
     "ticks": 150,
     "min_clearance_cm": 3.08,
     "min_clearance_geom": "right_hand_middle_1_link/0",
-    "min_clearance_t_s": 34.34,
+    "min_clearance_t_s": 33.62,
     "contact_ticks": 0,
     "foot_contacts_min": 8,
-    "feet_moved_max_cm": 0.66,
-    "tilt_max_deg": 1.47,
+    "feet_moved_max_cm": 0.65,
+    "tilt_max_deg": 1.48,
     "reached_arm_speed_max_rad_s": 1.507
    },
    "judged_phases": {
-    "ticks": 1817,
+    "ticks": 1829,
     "min_clearance_cm": 2.81,
     "min_clearance_geom": "right_hand_middle_1_link/0",
-    "min_clearance_t_s": 35.48,
+    "min_clearance_t_s": 34.76,
     "contact_ticks": 0,
     "foot_contacts_min": 8,
-    "feet_moved_max_cm": 0.8,
+    "feet_moved_max_cm": 0.79,
     "tilt_max_deg": 2.83,
-    "reached_arm_speed_max_rad_s": 1.065
+    "reached_arm_speed_max_rad_s": 1.068
    },
    "phases": {
     "PLANNER": {
@@ -1472,21 +1740,21 @@
      "reached_arm_speed_max_rad_s": 0.002
     },
     "holding": {
-     "ticks": 692,
-     "min_clearance_cm": 8.58,
-     "min_clearance_geom": "right_hand_middle_0_link/0",
-     "min_clearance_t_s": 30.84,
+     "ticks": 706,
+     "min_clearance_cm": 2.81,
+     "min_clearance_geom": "right_hand_middle_1_link/0",
+     "min_clearance_t_s": 34.76,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
-     "feet_moved_max_cm": 0.74,
-     "tilt_max_deg": 1.44,
+     "feet_moved_max_cm": 0.73,
+     "tilt_max_deg": 1.45,
      "reached_arm_speed_max_rad_s": 0.009
     },
     "hands blend": {
      "ticks": 25,
      "min_clearance_cm": 10.24,
      "min_clearance_geom": "left_wrist_yaw_link/1",
-     "min_clearance_t_s": 6.96,
+     "min_clearance_t_s": 6.68,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
      "feet_moved_max_cm": 0.01,
@@ -1497,7 +1765,7 @@
      "ticks": 151,
      "min_clearance_cm": 10.23,
      "min_clearance_geom": "left_wrist_yaw_link/1",
-     "min_clearance_t_s": 10.46,
+     "min_clearance_t_s": 10.18,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
      "feet_moved_max_cm": 0.01,
@@ -1508,7 +1776,7 @@
      "ticks": 1,
      "min_clearance_cm": 10.23,
      "min_clearance_geom": "left_wrist_yaw_link/1",
-     "min_clearance_t_s": 10.48,
+     "min_clearance_t_s": 10.2,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
      "feet_moved_max_cm": 0.01,
@@ -1519,65 +1787,65 @@
      "ticks": 25,
      "min_clearance_cm": 10.17,
      "min_clearance_geom": "left_wrist_yaw_link/1",
-     "min_clearance_t_s": 19.4,
+     "min_clearance_t_s": 18.72,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
      "feet_moved_max_cm": 0.02,
      "tilt_max_deg": 1.74,
-     "reached_arm_speed_max_rad_s": 0.064
+     "reached_arm_speed_max_rad_s": 0.063
     },
     "startup": {
-     "ticks": 498,
-     "min_clearance_cm": 4.7,
+     "ticks": 496,
+     "min_clearance_cm": 4.76,
      "min_clearance_geom": "right_hand_thumb_2_link/0",
-     "min_clearance_t_s": 24.68,
+     "min_clearance_t_s": 23.96,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
-     "feet_moved_max_cm": 0.8,
+     "feet_moved_max_cm": 0.79,
      "tilt_max_deg": 2.83,
-     "reached_arm_speed_max_rad_s": 1.065
+     "reached_arm_speed_max_rad_s": 1.068
     },
     "wait first chunk": {
      "ticks": 25,
-     "min_clearance_cm": 8.57,
+     "min_clearance_cm": 8.58,
      "min_clearance_geom": "right_hand_middle_0_link/0",
-     "min_clearance_t_s": 31.22,
+     "min_clearance_t_s": 30.5,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
-     "feet_moved_max_cm": 0.69,
-     "tilt_max_deg": 1.46,
+     "feet_moved_max_cm": 0.67,
+     "tilt_max_deg": 1.47,
      "reached_arm_speed_max_rad_s": 0.005
     },
     "blend in": {
      "ticks": 50,
-     "min_clearance_cm": 8.16,
+     "min_clearance_cm": 8.17,
      "min_clearance_geom": "right_hand_middle_0_link/0",
-     "min_clearance_t_s": 32.34,
+     "min_clearance_t_s": 31.62,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
-     "feet_moved_max_cm": 0.66,
-     "tilt_max_deg": 1.47,
+     "feet_moved_max_cm": 0.65,
+     "tilt_max_deg": 1.48,
      "reached_arm_speed_max_rad_s": 0.1
     },
     "episode": {
      "ticks": 100,
      "min_clearance_cm": 3.08,
      "min_clearance_geom": "right_hand_middle_1_link/0",
-     "min_clearance_t_s": 34.34,
+     "min_clearance_t_s": 33.62,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
-     "feet_moved_max_cm": 0.61,
-     "tilt_max_deg": 1.39,
+     "feet_moved_max_cm": 0.6,
+     "tilt_max_deg": 1.38,
      "reached_arm_speed_max_rad_s": 1.507
     },
     "hold for operator": {
      "ticks": 250,
      "min_clearance_cm": 2.81,
      "min_clearance_geom": "right_hand_middle_1_link/0",
-     "min_clearance_t_s": 35.48,
+     "min_clearance_t_s": 34.88,
      "contact_ticks": 0,
      "foot_contacts_min": 8,
-     "feet_moved_max_cm": 0.69,
+     "feet_moved_max_cm": 0.71,
      "tilt_max_deg": 0.89,
      "reached_arm_speed_max_rad_s": 0.034
     }
@@ -1585,8 +1853,8 @@
    "plans": [
     {
      "kind": "hands",
-     "sim_t_s": 6.94,
-     "rpc_s": 4.21,
+     "sim_t_s": 6.66,
+     "rpc_s": 3.67,
      "ok": true,
      "reason": "ok",
      "gated": true,
@@ -1594,37 +1862,94 @@
      "half_speed": false,
      "half_speed_ran": false,
      "reached_min_table": 0.05,
-     "reached_max_speed": 0.08866865229740034,
+     "reached_max_speed": 0.00270680520071509,
      "min_table": 0.09,
      "duration_s": 3.033333333333333,
-     "plan_s": 0.5016118958592415,
-     "gate_s": 3.695548656862229
+     "plan_s": 0.437445268034935,
+     "gate_s": 3.216806367971003
     },
     {
      "kind": "startup",
-     "sim_t_s": 19.38,
-     "rpc_s": 9.48,
+     "sim_t_s": 18.7,
+     "rpc_s": 8.59,
      "ok": true,
      "reason": "ok",
      "gated": true,
      "passes": 0,
      "half_speed": false,
      "half_speed_ran": false,
-     "reached_min_table": 0.046714532465307324,
-     "reached_max_speed": 1.0651747642295435,
-     "min_table": 0.0819359410646804,
-     "duration_s": 9.966666666666667,
-     "plan_s": 2.709113337099552,
-     "gate_s": 6.7608904698863626
+     "reached_min_table": 0.04730123311672938,
+     "reached_max_speed": 1.0678445881755396,
+     "min_table": 0.08193766573550712,
+     "duration_s": 9.933333333333334,
+     "plan_s": 2.3052581632509828,
+     "gate_s": 6.277982261963189
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 34.86,
+     "rpc_s": 0.25,
+     "ok": false,
+     "reason": "feet moved since take-over: 3.0 cm, 1.8 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 36.1,
+     "rpc_s": 0.26,
+     "ok": false,
+     "reason": "feet moved since take-over: 3.2 cm, 2.0 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 37.34,
+     "rpc_s": 0.25,
+     "ok": false,
+     "reason": "feet moved since take-over: 3.4 cm, 2.1 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 38.58,
+     "rpc_s": 0.25,
+     "ok": false,
+     "reason": "feet moved since take-over: 3.5 cm, 2.1 deg (max 2 cm, 3 deg): re-measure the table and restart"
     }
    ],
-   "refusals": [],
+   "refusals": [
+    {
+     "kind": "hands",
+     "sim_t_s": 34.86,
+     "rpc_s": 0.25,
+     "ok": false,
+     "reason": "feet moved since take-over: 3.0 cm, 1.8 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 36.1,
+     "rpc_s": 0.26,
+     "ok": false,
+     "reason": "feet moved since take-over: 3.2 cm, 2.0 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 37.34,
+     "rpc_s": 0.25,
+     "ok": false,
+     "reason": "feet moved since take-over: 3.4 cm, 2.1 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    },
+    {
+     "kind": "hands",
+     "sim_t_s": 38.58,
+     "rpc_s": 0.25,
+     "ok": false,
+     "reason": "feet moved since take-over: 3.5 cm, 2.1 deg (max 2 cm, 3 deg): re-measure the table and restart"
+    }
+   ],
    "timings": {
-    "sim_s": 39.34,
-    "wall_s": 38.7,
-    "rpcs": 2,
-    "rpc_s_total": 13.7,
-    "rpc_s_max": 9.48
+    "sim_s": 39.58,
+    "wall_s": 37.9,
+    "rpcs": 6,
+    "rpc_s_total": 13.3,
+    "rpc_s_max": 8.59
    },
    "end_poses": [
     {
@@ -1669,74 +1994,122 @@
     [
      "holding",
      3.0,
-     6.94,
+     6.66,
      10.23
     ],
     [
      "hands blend",
-     6.94,
-     7.44,
+     6.66,
+     7.16,
      10.24
     ],
     [
      "hands",
-     7.44,
-     10.46,
+     7.16,
+     10.18,
      10.23
     ],
     [
      "hands settle",
-     10.46,
-     10.48,
+     10.18,
+     10.2,
      10.23
     ],
     [
      "holding",
-     10.48,
-     19.38,
+     10.2,
+     18.7,
      10.17
     ],
     [
      "startup blend",
-     19.38,
-     19.88,
+     18.7,
+     19.2,
      10.17
     ],
     [
      "startup",
-     19.88,
-     29.84,
-     4.7
+     19.2,
+     29.12,
+     4.76
     ],
     [
      "holding",
-     29.84,
-     30.84,
-     8.58
+     29.12,
+     30.12,
+     8.59
     ],
     [
      "wait first chunk",
-     30.84,
-     31.34,
-     8.57
+     30.12,
+     30.62,
+     8.58
     ],
     [
      "blend in",
-     31.34,
-     32.34,
-     8.16
+     30.62,
+     31.62,
+     8.17
     ],
     [
      "episode",
-     32.34,
-     34.34,
+     31.62,
+     33.62,
      3.08
     ],
     [
      "hold for operator",
-     34.34,
-     39.34,
+     33.62,
+     34.62,
      2.81
+    ],
+    [
+     "holding",
+     34.62,
+     34.86,
+     2.81
+    ],
+    [
+     "hold for operator",
+     34.86,
+     35.86,
+     2.81
+    ],
+    [
+     "holding",
+     35.86,
+     36.1,
+     2.86
+    ],
+    [
+     "hold for operator",
+     36.1,
+     37.1,
+     2.84
+    ],
+    [
+     "holding",
+     37.1,
+     37.34,
+     2.84
+    ],
+    [
+     "hold for operator",
+     37.34,
+     38.34,
+     2.83
+    ],
+    [
+     "holding",
+     38.34,
+     38.58,
+     2.83
+    ],
+    [
+     "hold for operator",
+     38.58,
+     39.58,
+     2.83
     ]
    ],
    "init_pose_clearances": {

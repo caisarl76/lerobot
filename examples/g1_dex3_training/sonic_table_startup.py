@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import functools
 import json
 import threading
 import time
@@ -150,7 +149,7 @@ def plan(a):
     table = amp.TableBox.from_gap(a.gap, a.top_z)
     enc = SonicEncoder(MODEL / "model_encoder.onnx", MODEL / "observation_config.yaml")
     zero = np.zeros(14)
-    gate = None if a.no_gate else functools.partial(cg.close_loop, budget_s=a.gate_budget_s)
+    gate = None if a.no_gate else cg.close_loop
 
     def run(kind, arms, hands, goal, held):
         body = DEFAULT.copy()
@@ -884,8 +883,6 @@ if __name__ == "__main__":
     s.add_argument(
         "--no-gate", action="store_true", help="skip the closed-loop gate (offline comparison only)"
     )
-    s.add_argument("--gate-budget-s", type=float, default=24.0, help="gate wall time; 24 s = the service's (offline "
-                   "diagnostics may raise it to see the half-speed retry)")  # fmt: skip
     s = sub.add_parser("check")
     s.add_argument("--startup", required=True)
     s.add_argument("--gaps", type=float, nargs="+", default=[0.20, 0.25, 0.30])

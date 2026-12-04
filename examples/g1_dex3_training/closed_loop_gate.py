@@ -4,10 +4,13 @@ A kinematically verified path is not enough: SONIC tracks it loosely (constant a
 the arms move). Before a segment is sent, its exact tokens and hands run through the decoder+physics harness of
 sonic_table_startup.check (sonic_roundtrip_audit Robot.step + Decoder, the same 50 Hz look-ahead interpolation as
 play()), from the request's measured pose, with the table in the take-over frame (arm_motion_planner.Scene: the robot
-turns by yaw - take-over yaw, the table stays). The reached motion must pass the gate over the start hold, the 0.5 s
-blend into the path, the path and the end hold. Arm paths get up to 3 correction passes (commanded arms += planned -
-reached, clipped to the joint range and the speed and acceleration caps; the kinematic verify stays on the planned
-path), then one retry planned at half speed; then a refusal with the reached numbers.
+turns by yaw - take-over yaw, the table stays). The 2 s warm-up hold is not judged (user 2026-12-04): the reached
+motion must pass the gate from the 0.5 s blend into the path, over the path and the end hold; and at the warm-up end
+every arm and hand geom must be within MISMATCH_M of where it is in the measured pose ("sim mismatch" otherwise).
+Fixed passes, not a time budget (the result must not depend on CPU load): full speed pass 0 and one correction pass
+(commanded arms += planned - reached, clipped to the joint range and the speed and acceleration caps; the kinematic
+verify stays on the planned path), then the same at half speed, stopping at the first pass that passes; then a
+refusal with the reached numbers. A wall-time backstop (BACKSTOP_S) refuses ("time") inside the client's 40 s timeout.
 
 Addition to the check harness: the Dex3 fingers are position-controlled here (a PD on their torque motors to the
 commanded hands, as the real hands are). check leaves them unactuated; simulate(finger_pd=False) matches check exactly.
@@ -16,7 +19,6 @@ commanded hands, as the real hands are). check leaves them unactuated; simulate(
 from __future__ import annotations
 
 import dataclasses
-import math
 import time
 from dataclasses import dataclass
 
@@ -35,11 +37,9 @@ SPEED_WINDOW_S = 0.1
 TABLE_CAP = 0.05  # m: reached table distances are computed up to this (larger read as the cap)
 FINGER_KP, FINGER_KD = 2.0, 0.1  # Nm/rad, Nm s/rad: finger PD on the scene's hand torque motors
 SMOOTH_ROWS = 9  # correction: moving average over 0.3 s
-HALF_PLAN_S = 3.0  # s, fallback estimate of the half-speed re-time + verify + encode, for the time budget
-CORRECT_S = 0.3  # s, smoothing + retime of one correction (measured ~0.1 s), for the time budget
-STOP_GAIN = 0.001  # m: a correction pass that gains less reached table clearance ends the passes
-# close_loop wall time (R27: pass 1 + the reserved half-speed retry); plan() takes ~3 s before it; RPC timeout 40 s
-GATE_BUDGET_S = 24.0
+CORRECTIONS = 1  # correction passes per speed: pass 0 + pass 1 at full speed, then at half speed (user 12-04)
+BACKSTOP_S = 35.0  # s of gate wall time, then "time" (plan() takes ~3 s before it; the client waits 40 s)
+MISMATCH_M = 0.02  # m: an arm/hand geom this far from the measured pose at the warm-up end -> "sim mismatch"
 DECODER_THREADS = 4
 
 
@@ -78,6 +78,8 @@ class Reached:
     floors: np.ndarray  # [P] R14 floors
     end_state: dict  # the reached state after the end hold: body_q [29], base_quat [4], hands [14] (measured)
     path_start: dict  # legs [12] and yaw (deg) when the path starts (after the start hold and the blend)
+    # (geom, m): the arm/hand geom farthest from its place in the measured pose at the warm-up end
+    mismatch: tuple = ("", 0.0)
 
 
 class FingerPD:
@@ -111,6 +113,7 @@ class Sim:
         )  # the fingers start where they were measured (not the command)
         mujoco.mj_resetData(scene.m, rob.d)
         rob.d.qpos[:] = q0
+        self.q0 = q0
         mujoco.mj_forward(scene.m, rob.d)
         self.dec = _decoder()
         _warm(self.dec, rob)
@@ -166,7 +169,20 @@ class Sim:
             self.floors,
             self.state(),
             getattr(self, "path_start", {}),
+            getattr(self, "mismatch", ("", 0.0)),
         )
+
+    def warmed_up(self) -> None:
+        """End of the warm-up hold: note the arm/hand geom farthest from its place in the measured pose (same Scene, same
+        frame), and measure foot travel from here (the warm-up is not judged)."""
+        s, d = self.scene, self.scene.robot.d
+        k = s.robot.kin
+        k.qpos[:] = self.q0
+        self.mj.mj_kinematics(s.m, k)
+        dist = np.linalg.norm(d.geom_xpos[s.table_geoms] - k.geom_xpos[s.table_geoms], axis=1)
+        g = int(np.argmax(dist))
+        self.mismatch = (s.table_names[g], float(dist[g]))
+        self.foot0 = d.geom_xpos[s.robot.foot_geoms].copy()
 
 
 _DEC = None
@@ -221,6 +237,7 @@ def start(req, first_token, hold_s: float = HOLD_S, finger_pd: bool = True) -> S
     sim = Sim(req, finger_pd)
     for _ in range(round(hold_s * TICK_HZ)):
         sim.step(held, hands0, "hold")
+    sim.warmed_up()
     n = round(BLEND_S * TICK_HZ)
     for i in range(n):
         w = (i + 1) / n
@@ -276,10 +293,26 @@ def _when(r: Reached, k: int) -> str:
     return f"{r.phase[k]} t={(k - first + 1) / TICK_HZ:.2f}s"
 
 
+def judged(r: Reached) -> Reached:
+    """The ticks the gate judges: from the blend into the segment on (the warm-up hold is not judged)."""
+    keep = r.phase != "hold"
+    fields = ("t", "phase", "row", "arms", "hands", "table", "pairs", "floor_contacts", "feet_moved", "tilt")
+    return dataclasses.replace(r, **{k: getattr(r, k)[keep] for k in fields})
+
+
 def gate_problems(r: Reached, limits) -> list[str]:
-    """Spec gate over every tick: reached table clearance >= 1.5 cm per geom, R14 self floors, 8 foot contacts, feet
-    moved <= 1 cm, tilt < 5 deg, reached arm joint speed <= 1.5 rad/s over 0.1 s windows. NaN fails."""
+    """Spec gate over every tick after the warm-up hold (phase "hold" is not judged): reached table clearance >= 1.5 cm
+    per geom, R14 self floors, 8 foot contacts, feet moved <= 1 cm, tilt < 5 deg, reached arm joint speed <= 1.5 rad/s
+    over 0.1 s windows; and the warm-up end within MISMATCH_M of the measured pose. NaN fails."""
     out = []
+    if not r.mismatch[1] <= MISMATCH_M:
+        out.append(
+            f"sim mismatch: {r.mismatch[0]} {r.mismatch[1] * 100:.1f} cm from the measured pose at the warm-up end "
+            f"(max {MISMATCH_M * 100:.0f} cm)"
+        )
+    r = judged(r)
+    if not len(r.t):
+        return out + ["no ticks after the warm-up"]
     short = np.where(np.isnan(r.table), -np.inf, r.table)
     if not short.min() >= REACHED_TABLE_MIN:
         k, g = np.unravel_index(np.argmin(short), short.shape)
@@ -342,16 +375,6 @@ def corrected(planned, cmd, reached_rows, arm_range, limits, fps):
     return out[:, :14], out[:, 14:]
 
 
-def _improved(prev: dict, cur: dict) -> bool:
-    """Between correction passes: fewer failing criteria, or, while the reached table criterion fails, at least STOP_GAIN
-    more reached clearance. A pass that fails only other criteria (the table distance may sit at its cap) keeps going."""
-    if len(cur["problems"]) < len(prev["problems"]):
-        return True
-    if any(q.startswith("reached table") for q in cur["problems"]):
-        return cur["reached_min_table"] >= prev["reached_min_table"] + STOP_GAIN
-    return True
-
-
 class _Attempt:
     """One planned path through the gate: pass 0 = the planned tokens, then correction passes (arm kinds)."""
 
@@ -364,19 +387,15 @@ class _Attempt:
         held = np.repeat(np.asarray(req.held_token, np.float32)[None], n, 0)
         self.tokens = held if req.kind == "hands" else res.tokens
         self.cmd, self.arm_range, self.reached, self.p = self.planned.copy(), None, None, 0
-        self.done, self.ok, self.corrected = False, False, False
+        self.done, self.ok, self.corrected, self.mismatch = False, False, False, False
 
-    def ticks(self) -> float:
-        return len(self.tokens) * TICK_HZ / self.res.fps + (2 * HOLD_S + BLEND_S) * TICK_HZ
-
-    def run(self, per_tick: list) -> None:
-        """Simulate the current tokens and gate them; if refused and passes remain (and the pass helped), prepare the
-        next correction. Sets done / ok."""
+    def run(self) -> None:
+        """Simulate the current tokens and gate them; if refused and a correction pass remains, prepare it. Sets done /
+        ok (and mismatch: no correction can change the warm-up)."""
         import arm_motion_planner as amp
 
         ts = time.monotonic()
         self.reached = r = simulate(self.req, self.tokens, self.hands)
-        per_tick[0] = (time.monotonic() - ts) / len(r.t)
         problems = gate_problems(r, self.req.limits)
         rows = _reached_rows(r, len(self.planned))
         self.log.append({
@@ -384,8 +403,8 @@ class _Attempt:
             "pass": self.p,
             "duration_s": len(self.tokens) / self.res.fps,
             "sim_s": time.monotonic() - ts,
-            "reached_min_table": float(r.table.min()),
-            "reached_max_speed": reached_speed(r),
+            "reached_min_table": float(judged(r).table.min()),
+            "reached_max_speed": reached_speed(judged(r)),
             "hold_err_rad": float(np.abs(rows[-1] - self.planned[-1]).max()),
             "max_correction_rad": float(np.abs(self.cmd - self.planned).max()),
             "problems": problems,
@@ -393,13 +412,9 @@ class _Attempt:
         if not problems:
             self.done = self.ok = True
             return
-        mine = [x for x in self.log if x.get("half_speed") == self.half and "reached_min_table" in x]
-        if (
-            self.req.kind == "hands"
-            or self.p == self.passes
-            or (self.p > 0 and not _improved(mine[-2], mine[-1]))
-        ):
-            self.done = True  # no correction for a hand path; out of passes; or the last pass did not help
+        self.mismatch = any(q.startswith("sim mismatch") for q in problems)
+        if self.req.kind == "hands" or self.p == self.passes or self.mismatch:
+            self.done = True  # no correction for a hand path, out of passes, or a mismatch no pass can change
             return
         if self.arm_range is None:
             self.arm_range = amp.Scene(self.req.table).arm_range
@@ -444,21 +459,22 @@ def half_speed_result(req, result, lim, encoder):
 
 
 def close_loop(
-    req, result, passes: int = 3, encoder=None, half_speed: bool = True, budget_s: float = GATE_BUDGET_S
+    req,
+    result,
+    passes: int = CORRECTIONS,
+    encoder=None,
+    half_speed: bool = True,
+    backstop_s: float = BACKSTOP_S,
 ):
-    """Gate a planned PlanResult within budget_s. Order (R24, R27):
-    1. pass 0 (the planned tokens);
-    2. pass 1 (commanded arms += planned - reached, arm kinds) only if the time left AFTER it (its simulation, the next
-       correction's retime + encode, a final re-verify) still covers the half-speed reserve: the retry's re-time +
-       verify + encode, its first simulation (the half-speed ticks at the pass-0 per-tick time) and the work after it;
-    3. the half-speed retry: the planned geometry re-timed with v_max / 2, a_max / 2 (stricter limits, R16) and
-       re-verified; its own pass 0 and corrections while they fit;
-    4. the remaining full-speed passes while they fit;
-    then a refusal "gate: ..." with the reached numbers of the last simulation. No simulation starts unless it and the
-    work after it fit in the budget. Returns a PlanResult: ok with the gate-passed tokens and stats["gated"] = True
-    (arms = the planned path, re-timed with the commanded one and re-verified when corrected; duration_s, max_speed,
-    min_table describe that returned path), or ok=False. stats gains reached_min_table, reached_max_speed, passes,
-    half_speed, half_speed_ran, gated, gate_s and gate_log (one entry per simulation or skipped step)."""
+    """Gate a planned PlanResult with fixed passes (user 12-04): full speed pass 0 and `passes` correction passes (arm
+    kinds), then, if none passed, the half-speed retry (the planned geometry re-timed with v_max / 2, a_max / 2: stricter
+    limits, R16; re-verified) with the same passes; it stops at the first pass that passes. A sim mismatch at the
+    warm-up end refuses at once. Before each step the wall time is checked against backstop_s ("time"); otherwise the
+    clock plays no part. Returns a PlanResult: ok with the gate-passed tokens and stats["gated"] = True (arms = the
+    planned path, re-timed with the commanded one and re-verified when corrected; duration_s, max_speed, min_table
+    describe that returned path), or ok=False with "gate: ..." and the reached numbers of the last simulation. stats gains
+    reached_min_table, reached_max_speed, passes, half_speed, half_speed_ran, gated, gate_s and gate_log (one entry per
+    simulation or skipped step)."""
     import arm_motion_planner as amp
 
     if not result.ok:
@@ -467,80 +483,43 @@ def close_loop(
     log = []
     try:
         encoder = encoder or load_encoder()
-        deadline = t0 + budget_s
-        per_tick = [0.007]  # s per simulated tick, updated after each simulation
 
-        # work around a simulation: preparing the next correction (smooth + retime + encode) and the final re-verify of a
-        # corrected win; both bounded by the pass-0 plan's own measured verify / encode times
-        verify_s = result.stats.get("verify_s") or 1.0
-        encode_s = result.stats.get("encode_s") or 0.5
-        post_s = CORRECT_S + encode_s + verify_s
-
-        def fits(att, extra=0.0):
-            """att's next simulation plus the work after it (and `extra`) ends inside the budget."""
-            return time.monotonic() + att.ticks() * per_tick[0] + post_s + extra <= deadline
+        def play(att) -> bool:
+            """Run att's passes; False if the backstop stopped them."""
+            while not att.done:
+                if time.monotonic() - t0 > backstop_s:
+                    log.append(
+                        {
+                            "half_speed": att.half,
+                            "pass": att.p,
+                            "problems": [f"time: {backstop_s:.0f} s backstop"],
+                        }
+                    )
+                    return False
+                att.run()
+            return True
 
         full = _Attempt(req, result, req.limits, False, passes, encoder, log)
-        if fits(full):
-            full.run(per_tick)
-        else:
-            log.append({"half_speed": False, "pass": 0, "problems": [f"time budget {budget_s} s used up"]})
-            full.done = True
+        in_time = play(full)
         win = full if full.ok else None
-        # R24/R26 reserve for the half-speed retry: its plan (re-time + verify + encode), its first simulation (the
-        # half-speed path's ticks, motion twice as long and holds unchanged, at the pass-0 per-tick time) and the work
-        # after that simulation (post_s)
-        hold = math.ceil(req.limits.hold_s * result.fps)
-        half_rows = 2 * max(len(result.arms) - 2 * hold, 0) + 2 * hold
-        half_ticks = half_rows * TICK_HZ / result.fps + (2 * HOLD_S + BLEND_S) * TICK_HZ
-        reserve = (
-            (verify_s + encode_s) + half_ticks * per_tick[0] + post_s if full.reached is not None else 0.0
-        )
-        # R27: pass 1 runs only if the time left AFTER it (its simulation and the work after it) still covers the reserve
-        while win is None and not full.done and full.p <= 1 and fits(full, reserve if half_speed else 0.0):
-            full.run(per_tick)  # passes 2+ come after the half-speed retry
-            win = full if full.ok else None
         slow = None
-        if win is None and half_speed and full.reached is not None:
-            if time.monotonic() + reserve > deadline:
+        if win is None and half_speed and in_time and not full.mismatch and full.reached is not None:
+            lim = dataclasses.replace(req.limits, v_max=req.limits.v_max / 2, a_max=req.limits.a_max / 2)
+            planned_slow = half_speed_result(req, result, lim, encoder)
+            if not planned_slow.ok:
                 log.append(
-                    {
-                        "half_speed": True,
-                        "problems": [f"time budget {budget_s} s: no time for the half-speed retry"],
-                    }
+                    {"half_speed": True, "problems": [f"half-speed plan refused: {planned_slow.reason}"]}
                 )
             else:
-                lim = dataclasses.replace(req.limits, v_max=req.limits.v_max / 2, a_max=req.limits.a_max / 2)
-                planned_slow = half_speed_result(req, result, lim, encoder)
-                if not planned_slow.ok:
-                    log.append(
-                        {"half_speed": True, "problems": [f"half-speed plan refused: {planned_slow.reason}"]}
-                    )
-                else:
-                    slow = _Attempt(req, planned_slow, lim, True, passes, encoder, log)
-                    while not slow.done and fits(slow):
-                        slow.run(per_tick)
-                    if slow.ok:
-                        win = slow
-                    elif not slow.done:
-                        log.append(
-                            {
-                                "half_speed": True,
-                                "pass": slow.p,
-                                "problems": [f"time budget {budget_s} s used up"],
-                            }
-                        )
-        while (
-            win is None and not full.done and fits(full)
-        ):  # the remaining full-speed passes, if time is left
-            full.run(per_tick)
-            win = full if full.ok else None
+                slow = _Attempt(req, planned_slow, lim, True, passes, encoder, log)
+                play(slow)
+                win = slow if slow.ok else None
         sims = [x for x in log if "reached_min_table" in x]
         last = win or (slow if sims and sims[-1]["half_speed"] else full)  # the last simulated attempt
         stats = dict(last.res.stats)
         stats.update(
-            reached_min_table=None if last.reached is None else float(last.reached.table.min()),
-            reached_max_speed=None if last.reached is None else reached_speed(last.reached),
+            reached_min_table=None if last.reached is None else float(judged(last.reached).table.min()),
+            reached_max_speed=None if last.reached is None else reached_speed(judged(last.reached)),
             passes=last.p,
             half_speed=last.half,
             half_speed_ran=slow is not None and slow.reached is not None,
@@ -549,7 +528,7 @@ def close_loop(
             gate_log=log,
         )
         if win is None:
-            why = [q for x in log for q in x["problems"] if "time budget" in q or "half-speed plan" in q]
+            why = [q for x in log for q in x["problems"] if q.startswith("time:") or "half-speed plan" in q]
             tail = sims[-1]["problems"] if sims else []
             ran = (
                 [f"half-speed retry ran: {'; '.join(x['problems'])}" for x in sims if x["half_speed"]][-1:]

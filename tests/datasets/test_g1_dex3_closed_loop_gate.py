@@ -41,6 +41,22 @@ def nominal_request(kind, arms, hands, goal, table, held_token, limits=None):
     )
 
 
+def settled_request(kind, arms, hands, goal, table, held_token, limits=None):
+    """nominal_request, then measured the way a robot state is: the gate's harness holds the held token for 2 s from the
+    nominal pose and the request takes that reached state (SONIC's standing arm offset, ~0.1 rad, moves a hand ~4.6 cm
+    from the nominal stance) and the take-over from it. The gate refuses a start the sim moves away from by more than
+    2 cm ("sim mismatch", user 12-04), so a nominal pose is no longer a valid gate input."""
+    import closed_loop_gate as cg
+    from arm_motion_planner import yaw_deg
+
+    req = nominal_request(kind, arms, hands, goal, table, held_token, limits)
+    st = cg.start(req, np.asarray(held_token, np.float32)).state()
+    state = RobotState(st["body_q"], st["hands"], req.state.hands_cmd, st["base_quat"], 0.0)
+    return dataclasses.replace(
+        req, state=state, takeover=Takeover(st["body_q"][:12].copy(), yaw_deg(st["base_quat"]))
+    )
+
+
 def assert_gate_ok(case, res, label):
     case.assertTrue(res.ok, f"{label}: {res.reason}")
     case.assertGreaterEqual(res.stats["reached_min_table"], 0.015, label)
@@ -56,7 +72,7 @@ class GateProblemTests(unittest.TestCase):
 
         n, g, p = 20, 3, 2
         r = cg.Reached(
-            np.arange(1, n + 1) / 50, np.array(["hold"] * n), np.full(n, np.nan), np.zeros((n, 14)),
+            np.arange(1, n + 1) / 50, np.array(["segment"] * n), np.full(n, np.nan), np.zeros((n, 14)),
             np.zeros((n, 14)), np.full((n, g), 0.05), np.full((n, p), 0.05), np.full(n, 8), np.zeros(n),
             np.zeros(n), ["a", "b", "c"], [("x", "y"), ("u", "v")], np.array([0.01, 0.01]), {}, {},
         )  # fmt: skip
@@ -77,6 +93,31 @@ class GateProblemTests(unittest.TestCase):
             x[idx] = np.nan
             self.assertTrue(cg.gate_problems(self.reached(**{field: x}), Limits()), field)
 
+    def test_gate_warmup_not_judged(self):
+        """User 12-04: the 2 s warm-up hold is not judged (a dip under 1.5 cm that recovers before the blend passes); a
+        warm-up end more than 2 cm from the measured pose refuses ("sim mismatch")."""
+        import closed_loop_gate as cg
+
+        phase = np.array(["hold"] * 10 + ["blend"] * 5 + ["segment"] * 5)
+        table = np.full((20, 3), 0.05)
+        table[3, 1] = 0.009  # the warm-up dip
+        arms = np.zeros((20, 14))
+        arms[2, 0] = 0.5  # a warm-up jolt: 5 rad/s
+        r = self.reached(phase=phase, table=table, arms=arms, mismatch=("left_hand_index_1_link/0", 0.019))
+        self.assertEqual(cg.gate_problems(r, Limits()), [])
+        dip = table.copy()
+        dip[12, 1] = 0.009  # the same dip in the blend is judged
+        self.assertIn(
+            "reached table", " ".join(cg.gate_problems(dataclasses.replace(r, table=dip), Limits()))
+        )
+        far = dataclasses.replace(r, mismatch=("left_hand_index_1_link/0", 0.025))
+        self.assertEqual(
+            cg.gate_problems(far, Limits()),
+            [
+                "sim mismatch: left_hand_index_1_link/0 2.5 cm from the measured pose at the warm-up end (max 2 cm)"
+            ],
+        )
+
 
 @unittest.skipUnless(HAS_SCENE, "needs $GEAR_ROOT with scene_43dof.xml")
 class GateTests(unittest.TestCase):
@@ -91,15 +132,21 @@ class GateTests(unittest.TestCase):
         cls.amp, cls.cg, cls.sts = amp, cg, sts
         cls.encoder = cg.load_encoder()
         cls.stance_token = cg.pose_token(sts.STANCE_ARMS, cls.encoder)
-        cls.table = TableBox.from_gap(0.15)  # outside the supported range (>= 0.20): the gate refuses it
+        cls.table = TableBox.from_gap(0.15)  # outside the supported range (>= 0.20)
         cls.init_arms, _ = mip.solve_init_pose(
             cls.table, [0.30, 0.20, 0.92], [0.30, -0.20, 0.92], np.zeros(14), Limits()
         )
-        cls.req = nominal_request(
+        cls.req = settled_request(
             "startup", sts.STANCE_ARMS, np.zeros(14), cls.init_arms, cls.table, cls.stance_token
         )
         cls.res = amp.plan(cls.req, cls.encoder)  # no gate
         assert cls.res.ok, cls.res.reason
+        # from the nominal stance itself (no settling): the sim's arm offset carries a finger into the table
+        cls.nominal_req = nominal_request(
+            "startup", sts.STANCE_ARMS, np.zeros(14), cls.init_arms, cls.table, cls.stance_token
+        )
+        cls.nominal_res = amp.plan(cls.nominal_req, cls.encoder)
+        assert cls.nominal_res.ok, cls.nominal_res.reason
 
     def test_simulate_matches_check(self):
         from sonic_table_startup import Clearance, play
@@ -127,44 +174,57 @@ class GateTests(unittest.TestCase):
         )  # check's lagged number: within 1 mm except at contact bounces
 
     def test_gate_refuses_reached_contact(self):
-        reached = self.cg.simulate(self.req, self.res.tokens, self.res.hands)
+        reached = self.cg.simulate(self.nominal_req, self.nominal_res.tokens, self.nominal_res.hands)
         problems = self.cg.gate_problems(reached, Limits())
         text = "; ".join(problems)
         self.assertIn("reached table", text)
         self.assertRegex(text, r"(hand|wrist|elbow|shoulder)\w*_link/\d+ at -?\d+\.\d+ cm")
 
     def test_close_loop_refusal_reports_reached_numbers(self):
-        """Gap 0.15 (outside the supported range), no corrections, no half speed: a "gate:" refusal with the numbers."""
-        out = self.cg.close_loop(self.req, self.res, passes=0, encoder=self.encoder, half_speed=False)
+        """No corrections, no half speed, a reached-table minimum no pass can meet (6 cm > the 5 cm distance cap): a "gate:"
+        refusal with the numbers."""
+        from unittest import mock
+
+        with mock.patch.object(self.cg, "REACHED_TABLE_MIN", 0.06):
+            out = self.cg.close_loop(self.req, self.res, passes=0, encoder=self.encoder, half_speed=False)
         self.assertFalse(out.ok)
         self.assertTrue(out.reason.startswith("gate: reached table"), out.reason)
-        self.assertLess(out.stats["reached_min_table"], 0.015)
+        self.assertLess(out.stats["reached_min_table"], 0.06)
         self.assertEqual(out.stats["passes"], 0)
         self.assertFalse(out.stats["half_speed"])
         self.assertFalse(out.stats["gated"])
         self.assertEqual(out.tokens.shape, (0, 64))
 
-    def test_budget_reserves_the_half_speed_retry(self):
-        """R24: a case that fails pass 0 and 1 (gap 0.15) still gets its half-speed retry inside the 20 s budget."""
-        out = self.cg.close_loop(self.req, self.res, encoder=self.encoder)
-        log = out.stats["gate_log"]
-        print("gate log:", [(x.get("half_speed"), x.get("pass"), x.get("reached_min_table")) for x in log])
-        self.assertTrue(out.stats["half_speed_ran"])
-        self.assertTrue(any(x["half_speed"] and "reached_min_table" in x for x in log))
-        self.assertTrue(out.stats["half_speed"] or "half-speed" in out.reason, out.reason)
-        self.assertLessEqual(out.stats["gate_s"], self.cg.GATE_BUDGET_S + 1.0)
+    def test_gate_fixed_passes(self):
+        """User 12-04: a fixed number of passes (full speed 0 and 1, half speed 0 and 1), not a time budget: on a slowed
+        clock (3x, as a loaded CPU) the gate runs the same simulations and gives the same verdict."""
+        from unittest import mock
 
-    def test_pass1_never_starves_the_half_speed_retry(self):
-        """R27: with a 16 s budget the old rule (reserve checked BEFORE pass 1) ran pass 1 and left no time for the
-        half-speed retry; now pass 1 is skipped because the reserve must remain AFTER it, and the retry runs."""
-        out = self.cg.close_loop(self.req, self.res, encoder=self.encoder, budget_s=16.0)
-        log = out.stats["gate_log"]
-        sims = [(x["half_speed"], x["pass"]) for x in log if "reached_min_table" in x]
-        print("16 s budget:", sims, round(out.stats["gate_s"], 1))
-        self.assertTrue(out.stats["half_speed_ran"], log)
-        first_half = next(i for i, x in enumerate(sims) if x[0])
-        self.assertNotIn((False, 1), sims[:first_half])  # no full-speed pass 1 before the retry
-        self.assertLessEqual(out.stats["gate_s"], 16.0 + 1.0)
+        cg = self.cg
+
+        def sims(out):
+            return [(x["half_speed"], x["pass"], round(x["reached_min_table"], 5)) for x in out.stats["gate_log"]
+                    if "reached_min_table" in x]  # fmt: skip
+
+        real = time.monotonic
+        t0 = real()
+        with mock.patch.object(
+            cg, "REACHED_TABLE_MIN", 0.06
+        ):  # no pass can meet it (5 cm cap): every pass runs
+            base = cg.close_loop(self.req, self.res, encoder=self.encoder, backstop_s=1000.0)
+            with mock.patch.object(cg.time, "monotonic", lambda: t0 + 3 * (real() - t0)):
+                slow = cg.close_loop(self.req, self.res, encoder=self.encoder, backstop_s=1000.0)
+        print("gate passes:", sims(base), base.ok, base.reason[:120])
+        self.assertEqual(sims(base), sims(slow))
+        self.assertEqual((base.ok, base.reason), (slow.ok, slow.reason))
+        # every pass fails: all four ran, in order
+        self.assertEqual([x[:2] for x in sims(base)], [(False, 0), (False, 1), (True, 0), (True, 1)])
+
+    def test_gate_backstop_refuses_time(self):
+        out = self.cg.close_loop(self.req, self.res, encoder=self.encoder, backstop_s=0.0)
+        self.assertFalse(out.ok)
+        self.assertIn("time: 0 s backstop", out.reason)
+        self.assertFalse(out.stats["gated"])
 
     def test_correction_reduces_hold_offset(self):
         """One correction pass (commanded += planned - reached) lowers the end-hold arm error, for a startup at 0.25."""
@@ -199,7 +259,7 @@ class GateTests(unittest.TestCase):
         cg, amp = self.cg, self.amp
         table = TableBox.from_gap(gap)
         init, _ = mip.solve_init_pose(table, [0.30, 0.20, 0.92], [0.30, -0.20, 0.92], np.zeros(14), Limits())
-        up_req = nominal_request(
+        up_req = settled_request(
             "startup", self.sts.STANCE_ARMS, np.zeros(14), init, table, self.stance_token
         )
         t0 = time.monotonic()
@@ -211,8 +271,8 @@ class GateTests(unittest.TestCase):
             self.assertEqual(
                 cg.gate_problems(reached, up_req.limits), []
             )  # the returned tokens re-simulate clean
-            down_req = cg.request_from_reached(
-                reached, up_req, "descent", self.sts.STANCE_ARMS, up.tokens[-1]
+            down_req = cg.request_from_reached(  # descent goal: the arms measured at the take-over (the streamer's)
+                reached, up_req, "descent", up_req.state.body_q[15:29], up.tokens[-1]
             )
             t0 = time.monotonic()
             down = amp.plan(down_req, self.encoder, gate=cg.close_loop)
@@ -252,7 +312,6 @@ class ServiceGateTests(unittest.TestCase):
 
         import arm_motion_service as svc
         from arm_motion_service import PlanClient
-        from sonic_roundtrip_audit import DEFAULT
         from sonic_table_startup import STANCE_ARMS
 
         with socket.socket() as s:
@@ -264,28 +323,31 @@ class ServiceGateTests(unittest.TestCase):
             if client.ping():
                 break
             time.sleep(0.2)
-        body = DEFAULT.copy()
-        body[15:29] = STANCE_ARMS
+        import closed_loop_gate as cg
+
+        token = cg.pose_token(STANCE_ARMS, cg.load_encoder())
+        settled = settled_request(
+            "hands", STANCE_ARMS, np.zeros(14), np.zeros(14), TableBox.from_gap(0.20), token
+        )
+        body = settled.state.body_q
         req = {
             "kind": "hands",
             "state": {
                 "body_q": body,
                 "hands_meas": np.zeros(14),
                 "hands_cmd": np.zeros(14),
-                "base_quat": np.array([1.0, 0, 0, 0]),
+                "base_quat": settled.state.base_quat,
                 "age_s": 0.05,
             },  # fmt: skip
             "goal": np.load(EXAMPLES / "ready_pose_261020_ep76.npz")["state"][14:],
             "table": dataclasses.asdict(TableBox.from_gap(0.20)),
-            "takeover": {"legs": body[:12], "yaw": 0.0},
+            "takeover": {"legs": body[:12], "yaw": settled.takeover.yaw},
             "limits": dataclasses.asdict(Limits()),
         }
         rep = client.plan(**req)
         self.assertFalse(rep["ok"])
         self.assertIn("held_token", rep["reason"])
-        import closed_loop_gate as cg
-
-        rep = client.plan(**req, held_token=cg.pose_token(STANCE_ARMS, cg.load_encoder()))
+        rep = client.plan(**req, held_token=token)
         self.assertIn("reached_min_table", rep["stats"], rep["reason"])
         self.assertIn("passes", rep["stats"])
         print("service hands request:", rep["ok"], rep["reason"], rep["stats"].get("reached_min_table"))

@@ -73,9 +73,10 @@ class Limits:
     max_age_s: float = 0.2
     max_tilt_deg: float = 3.0
     waist_tol: float = 0.1
-    leg_tol: float = 0.15
-    takeover_leg_tol: float = 0.1
-    takeover_yaw_deg: float = 5.0
+    leg_tol: float = 0.5  # rad from nominal: a sanity bound only (user 12-04: SONIC bends legs 0.12-0.22)
+    takeover_yaw_deg: float = 15.0  # user 12-04 (was 5): the planner turns its model by the measured yaw
+    feet_tol_m: float = 0.02  # feet planted (service): the right sole in the left sole frame vs at take-over
+    feet_tol_deg: float = 3.0
     hands_settled: float = 0.1
     wall_s: float = 2.0
     hold_s: float = 1.0
@@ -162,8 +163,9 @@ _AT_MOST_DEFAULT = (
     "max_tilt_deg",
     "waist_tol",
     "leg_tol",
-    "takeover_leg_tol",
     "takeover_yaw_deg",
+    "feet_tol_m",
+    "feet_tol_deg",
     "hands_settled",
     "wall_s",
 )
@@ -252,13 +254,12 @@ def state_problems(
     if np.abs(state.body_q[12:15] - NOMINAL_BODY[12:15]).max() > limits.waist_tol:
         out.append("waist: more than the tolerance from nominal")
     if np.abs(state.body_q[:12] - NOMINAL_BODY[:12]).max() > limits.leg_tol:
-        out.append("leg: more than the tolerance from nominal standing")
-    yaw_moved = abs(_wrap_deg(yaw_deg(state.base_quat) - takeover.yaw))
-    if (
-        np.abs(state.body_q[:12] - takeover.legs).max() > limits.takeover_leg_tol
-        or yaw_moved > limits.takeover_yaw_deg
-    ):
-        out.append("moved since take-over: re-measure the table and restart")
+        out.append(f"leg: more than {limits.leg_tol} rad from nominal standing")
+    if (yaw_moved := abs(_wrap_deg(yaw_deg(state.base_quat) - takeover.yaw))) > limits.takeover_yaw_deg:
+        out.append(
+            f"moved since take-over: yaw {yaw_moved:.1f} deg (max {limits.takeover_yaw_deg}): re-measure the table "
+            "and restart"
+        )
     if np.abs(state.hands_meas - state.hands_cmd).max() > limits.hands_settled:
         out.append("hands not settled")
     return out
@@ -347,6 +348,26 @@ class Scene:
         q[2] = -rob.sole_min_z()
         return q
 
+    def feet(self, legs) -> tuple[np.ndarray, np.ndarray]:
+        """Leg kinematics: the right sole frame (right_ankle_roll_link) in the left one: (position [3], rotation [3, 3])."""
+        mj, k, rob = self._mj, self.robot.kin, self.robot
+        k.qpos[:] = 0
+        k.qpos[3] = 1
+        k.qpos[rob.qadr[:12]] = legs
+        mj.mj_kinematics(self.m, k)
+        left, right = (
+            mj.mj_name2id(self.m, mj.mjtObj.mjOBJ_BODY, f"{s}_ankle_roll_link") for s in ("left", "right")
+        )
+        rl = k.xmat[left].reshape(3, 3)
+        return rl.T @ (k.xpos[right] - k.xpos[left]), rl.T @ k.xmat[right].reshape(3, 3)
+
+    def feet_moved(self, legs, takeover_legs) -> tuple[float, float]:
+        """(m, deg): how far the feet moved relative to each other since the take-over (feet-planted check, user 12-04).
+        Legs may bend; a step or a slipping foot changes this."""
+        (p1, r1), (p0, r0) = self.feet(legs), self.feet(takeover_legs)
+        cos = np.clip((np.trace(r0.T @ r1) - 1) / 2, -1.0, 1.0)
+        return float(np.linalg.norm(p1 - p0)), math.degrees(math.acos(cos))
+
     def geom_key(self, g: int) -> str:
         """'<body>/<n>': the n-th collision geom of its body (scene_43dof geoms have no names)."""
         b = self.m.geom_bodyid[g]
@@ -403,8 +424,9 @@ class Scene:
 
 
 def validate(req: PlanRequest, scene: Scene, allow_v_max: float = Limits.v_max) -> None:
-    """Limits (R16), kind, state_problems, table bounds, joint limits, start rule, goal table clearance (R15 per geom for
-    a hand path), per-pair self-collision (R14). Raises Refused. Every comparison is written so that NaN refuses."""
+    """Limits (R16), kind, state_problems, table bounds, feet planted since the take-over (user 12-04), joint limits,
+    start rule, goal table clearance (R15 per geom for a hand path), per-pair self-collision (R14).
+    Raises Refused. Every comparison is written so that NaN refuses."""
     lim, state, table = req.limits, req.state, req.table
     if problems := limits_problems(lim, allow_v_max):
         raise Refused("; ".join(problems))
@@ -414,6 +436,12 @@ def validate(req: PlanRequest, scene: Scene, allow_v_max: float = Limits.v_max) 
         raise Refused("; ".join(problems))
     if scene.table != table:
         raise ValueError("scene was built for a different table than the request")
+    moved_m, moved_deg = scene.feet_moved(state.body_q[:12], req.takeover.legs)
+    if not (moved_m <= lim.feet_tol_m and moved_deg <= lim.feet_tol_deg):
+        raise Refused(
+            f"feet moved since take-over: {moved_m * 100:.1f} cm, {moved_deg:.1f} deg (max {lim.feet_tol_m * 100:.0f} "
+            f"cm, {lim.feet_tol_deg:.0f} deg): re-measure the table and restart"
+        )
     goal = np.asarray(req.goal, float)
     hands_kind = req.kind == "hands"
     lo, hi = scene.hand_range.T if hands_kind else scene.arm_range.T
