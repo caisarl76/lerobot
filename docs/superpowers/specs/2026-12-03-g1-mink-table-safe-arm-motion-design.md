@@ -106,7 +106,7 @@ service, with the arms and the hands of every sample in the check.
   - On the real robot the operator measures it with the robot standing at take-over. In the sim it comes
     from the scene at the same moment.
 - `takeover`: the leg joints (12) and the base yaw recorded at the POSE switch.
-- `margin` and the speed and acceleration caps. Defaults: 3 cm, 1 rad/s, 4 rad/s².
+- `margin` and the speed and acceleration caps. Defaults: 8 cm (user 12-04; was 3 cm), 1 rad/s, 4 rad/s².
 
 **Validity range.** The planner refuses the request with a reason if any of these fail. All bounds are
 initial values, tuned by the checks:
@@ -149,7 +149,7 @@ candidate and verifies it separately.
      and never looser than the service defaults (a looser offline candidate needs an offline-only switch).
    - The start may be closer to the table, for example at a trial end. Three cases:
      - start clearance under 0.5 cm: refuse;
-     - 0.5 cm to `margin` (3 cm): allowed. The rule is per geom: each arm or hand geom keeps a running
+     - 0.5 cm to `margin` (8 cm): allowed. The rule is per geom: each arm or hand geom keeps a running
        maximum of its table distance, and until that maximum reaches `margin` the geom may not drop below it
        (minus a fixed 0.5 mm numeric tolerance, never accumulated). One geom being close never lets another
        geom come closer;
@@ -200,7 +200,7 @@ So the service checks the reached motion, not only the planned one:
    - the per-pair self-collision floors;
    - 8 foot contacts, feet moved ≤ 1 cm, tilt < 5°;
    - reached arm joint speed ≤ 1.5 rad/s.
-4. If every pass fails, try once more at half speed (stricter limits are allowed). If that fails too: refuse,
+4. If the passes fail, try once more at half speed (stricter limits are allowed); the budget is reserved for this retry before further correction passes. If that fails too: refuse,
    with the reached numbers in the reason. Gaps that are refused this way are outside the supported range.
 
 **Margin (user, 2026-12-04).** With a 3 cm planning margin nothing passed the gate: mink paths stay near the
@@ -214,7 +214,7 @@ margin a 20 cm gap passed both startup (reached 2.56 cm) and descent (4.19 cm); 
   the hard limit back at 3 cm, to bring back 10–15 cm gaps and lower init poses.
 
 The kinematic checks above stay as they are, on the planned path. The plan request carries the held token (64).
-Planning may take 10–20 s while the robot holds, so the RPC timeout is 30 s. The sim is a model of the robot:
+Planning may take 10–20 s while the robot holds, so the RPC timeout is 30 s. Replies say whether the gate ran (`gated`); the streamer plays only gated replies. The sim is a model of the robot:
 the NVIDIA-deploy sim check (Task 8) and the robot trials judge how well it predicts.
 
 ## Execution contract (streamer side)
@@ -225,7 +225,7 @@ the NVIDIA-deploy sim check (Task 8) and the robot trials judge how well it pred
   | Phase | Sender |
   |---|---|
   | operator gate (Enter) | main thread (`hold_for_operator`) |
-  | plan RPC (hand path or arm path) | `holding()` thread; the RPC runs on a worker with a 3 s timeout |
+  | plan RPC (hand path or arm path) | `holding()` thread; the RPC runs on a worker with a 30 s timeout |
   | playing a hand path (held token, hands moving) | main thread |
   | waiting for the measured hands to settle | main thread (held command) |
   | playing an arm path (blend, path, end hold) | main thread |
@@ -313,7 +313,7 @@ token boundary. Each arm-path boundary is handled and checked on its own:
   - the last frames of recorded episodes that clear the table.
 - **Refusal cases are tested too:** a start under 0.5 cm, an out-of-range waist or tilt, a stale state, and
   a robot that moved since take-over. Each must give a refusal with the right reason. A start between 0.5 cm
-  and 3 cm must be accepted with a non-decreasing clearance until 3 cm.
+  and the margin (8 cm) must be accepted with a non-decreasing clearance until the margin.
 - **Video:** recorded per gap, as for the 12-03 startup video.
 - **Send-cut experiments** (NVIDIA deploy sim only; physics must keep running on its own clock, so not the
   offline lockstep harness):
