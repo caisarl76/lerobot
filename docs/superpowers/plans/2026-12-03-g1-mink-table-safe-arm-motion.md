@@ -14,7 +14,7 @@
 
 **Tech Stack:** Python 3.12 (workstation, uv), mink 1.4.0 + daqp 0.11.2, MuJoCo 4.1.0, onnxruntime (SONIC encoder/decoder), pyzmq + msgpack, unittest/pytest. Sim deploy: `jihun/sonic-vla-sim:startupfix-20260907` on h100_174 GPU 4; plan service there in a separate `python:3.12-slim` CPU container.
 
-**Spec:** `docs/superpowers/specs/2026-12-03-g1-mink-table-safe-arm-motion-design.md` (rev 3)
+**Spec:** `docs/superpowers/specs/2026-12-03-g1-mink-table-safe-arm-motion-design.md` (rev 4 + 12-04 updates)
 
 ## Global Constraints
 
@@ -31,6 +31,7 @@
   |---|---|
   | margin | 0.08 m (user 12-04; was 0.03 m); supported gap ≥ 0.20 m; init palms ≥ 0.92 m for an 0.80 m top |
   | start clearance (per geom, R15) | < 0.005 m refuse; below the margin a geom may never drop under its running maximum − 0.0005 m until it reaches the margin; at or above it, it must stay ≥ the margin |
+  | plan mode | sim-only (`--gate-dir` required) until the real-robot exit policy is decided (whole-branch review 12-04) |
   | self-collision (per pair, R14) | every arm/hand–body and left–right pair ≥ 0.01 m, except the explicit `ALLOWED_BODY_PAIRS` (adjacent hulls overlapping at the known poses, each with its own floor) |
   | request limits (R16) | validated first; real, finite, positive, 0 < start_min ≤ margin; only equal to or stricter than the server defaults |
   | speed / acceleration caps | 1.0 rad/s / 4.0 rad/s² |
@@ -46,7 +47,7 @@
   | blend into an arm path | 0.5 s |
   | hand path duration | ≥ 1.0 s |
   | dense check | 200 Hz and ≤ 5 mm hand/fingertip travel |
-  | RPC timeout | 40 s (gate budget 24 s, ruling R27; was 30 s, 6 s) |
+  | RPC timeout | 40 s (gate: fixed passes, backstop 37 s from the start of planning) |
   | sender gap | ≤ 30 ms, one sender at a time |
   | path rate | 30 Hz |
 
@@ -55,6 +56,10 @@
 - Never send a partial or unverified motion. With `--plan-server`, never run `finish()`'s 1 s blend to the rest pose, the `--ready-pose` paths or the table path reverse.
 - Plan service port: 5591.
 - The real-robot exit policy is open. The second-Ctrl-C forced exit is checked in the sim only. No robot run until the user decides the policy from Task 8's send-cut table.
+
+> Task texts below are kept as written when each task ran; later rulings and user decisions in Global Constraints,
+> the spec and the SDD ledger supersede their numbers (e.g. Task 1's `Limits` defaults: margin 0.08, leg_tol 0.5,
+> takeover_yaw_deg 15, feet_tol 0.02 m / 3°; `--descent-speed` in Task 7 is not implemented).
 
 ## Review Focus
 

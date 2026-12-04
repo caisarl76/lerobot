@@ -113,9 +113,9 @@ initial values, tuned by the checks:
 - the state is older than 0.2 s;
 - tilt from `base_quat` is over 3°;
 - a waist joint is more than 0.1 rad from nominal;
-- a leg joint is more than 0.15 rad from nominal standing;
-- **the robot moved since take-over:** a leg joint differs by more than 0.1 rad from the take-over legs, or
-  the base yaw by more than 5°. The table pose is then unknown. The streamer says to re-measure the table and
+- a leg joint is more than 0.5 rad from nominal standing (sanity bound; see "Session check update");
+- **the robot moved since take-over:** the feet-planted check fails (below), or the base yaw differs by more
+  than 15°. The table pose is then unknown. The streamer says to re-measure the table and
   restart the session;
 - the measured hands differ by more than 0.1 rad from the held hand command (not settled);
 - any value is not finite.
@@ -124,7 +124,9 @@ initial values, tuned by the checks:
 nominal and bends the ankles 0.17–0.22 rad to balance forward arms, and that the robot turns slowly in place
 (0.3°/s holding, 2–4° per reach; maybe a sim artifact). So:
 - the leg tolerances (0.15 rad from nominal, 0.1 rad from take-over) are replaced by a **feet-planted check**:
-  the relative pose of the two feet from leg kinematics stays within 2 cm and 3° of its take-over value
+  the two feet keep their take-over relation: a rotation-invariant translation between them of at most 2 cm,
+  and a relative yaw between them of at most 3° (measured separately, so one foot turning in place is a yaw,
+  not a translation)
   (service side). Legs may bend; a sanity bound of 0.5 rad from nominal stays on the streamer side;
 - the yaw-since-take-over limit is 15° (the planner turns its model by the measured yaw); Task 8 measures
   whether the turning is real.
@@ -200,7 +202,7 @@ So the service checks the reached motion, not only the planned one:
 1. **Simulate.** Run the exact tokens and hands through the decoder+physics sim (the `check` harness), from the
    request state. The sim starts at the measured pose, holds the request's **held token** for 2 s, then plays
    the segment and a 2 s end hold. The table is placed in the take-over frame.
-2. **Correct.** For arm paths, at most 3 passes: commanded arms(t) += planned arms(t) − reached arms(t), clipped
+2. **Correct.** For arm paths, a fixed number of passes (see step 4): commanded arms(t) += planned arms(t) − reached arms(t), clipped
    to the joint limits and to the speed and acceleration caps; re-encode; simulate again. The commanded path may
    come closer to the table on paper; the reached motion is what is judged.
 3. **Gate.** Send the segment only if the simulated reached motion passes, over the whole segment and both
@@ -212,7 +214,7 @@ So the service checks the reached motion, not only the planned one:
    The 2 s warm-up hold is not judged: the gate judges from the start of the blend into the segment. If, at the
    end of the warm-up, any arm or hand geom of the sim is more than 2 cm from where it is in the measured pose,
    the gate refuses ("sim mismatch").
-4. If the passes fail, try once more at half speed (stricter limits are allowed); the number of passes is fixed (full speed: 2; half speed: 2), not a time budget, so the result does not depend on CPU load; a 35 s wall-time backstop refuses. If that fails too: refuse,
+4. If the passes fail, try once more at half speed (stricter limits are allowed); the number of passes is fixed (full speed: 2; half speed: 2), not a time budget, so the result does not depend on CPU load; a wall-time backstop (37 s from the start of planning, checked before each simulation and before the half-speed re-time) refuses before the 40 s RPC timeout. If that fails too: refuse,
    with the reached numbers in the reason. Gaps that are refused this way are outside the supported range.
 
 **Margin (user, 2026-12-04).** With a 3 cm planning margin nothing passed the gate: mink paths stay near the
@@ -226,7 +228,7 @@ margin a 20 cm gap passed both startup (reached 2.56 cm) and descent (4.19 cm); 
   the hard limit back at 3 cm, to bring back 10–15 cm gaps and lower init poses.
 
 The kinematic checks above stay as they are, on the planned path. The plan request carries the held token (64).
-Planning may take 10–20 s while the robot holds, so the RPC timeout is 40 s (gate budget 24 s). Replies say whether the gate ran (`gated`); the streamer plays only gated replies. The sim is a model of the robot:
+Planning may take 10–20 s while the robot holds, so the RPC timeout is 40 s. Replies say whether the gate ran (`gated`); the streamer plays only gated replies. The sim is a model of the robot:
 the NVIDIA-deploy sim check (Task 8) and the robot trials judge how well it predicts.
 
 ## Execution contract (streamer side)
@@ -268,7 +270,8 @@ the NVIDIA-deploy sim check (Task 8) and the robot trials judge how well it pred
     an operator gate ("Enter = plan the descent").
   - A second Ctrl-C inside the cleanup is a **forced exit**: the streamer stops sending and exits. It sends no
     stop and no PLANNER command. Its message says only what is known: "streamer stopped sending; what the
-    deploy does next needs a separate check". This is **not** the real-robot exit policy. Repeating the last
+    deploy does next needs a separate check". This is **not** the real-robot exit policy. Until that policy is
+    decided, plan mode (`--plan-server`) runs only in sim runs (`--gate-dir`); the streamer refuses it otherwise. Repeating the last
     token is not a safe stop either (a token from the middle of a descent can carry motion). The policy is
     decided after the send-cut experiments under "Verification", before any robot run.
 
