@@ -697,6 +697,9 @@ class SceneTests(unittest.TestCase):
 
         with (
             mock.patch.object(self.amp, "_solve_one", side_effect=fake_solve),
+            mock.patch.object(
+                self.amp, "_retreat", lambda scene, q, limits, deadline: q[None]
+            ),  # the solve only (R23)
             self.assertRaisesRegex(Refused, "start rule"),
         ):
             self.amp.solve_path(scene, q0, UNITREE_INIT_ARMS, Limits())
@@ -736,6 +739,27 @@ class SceneTests(unittest.TestCase):
         path = retime(np.array([arms, closer]), lim.v_max, lim.a_max, lim.hold_s)
         with self.assertRaisesRegex(Refused, "^verify: table rule"):
             self.amp.verify(scene, q0, path, np.zeros((len(path), 14)), lim)
+
+    def test_r23_retreat_from_a_start_inside_the_margin(self):
+        """R23: starts with a hand geom at 6.9-7.1 cm (margin 8 cm) retreat straight up first, then plan a descent that
+        passes verify (representative cases of the 34 constructed starts: one arm joint moved from INIT92)."""
+        for gap, joint, delta in ((0.20, 6, 0.32), (0.25, 3, 0.06), (0.30, 12, 0.12)):
+            arms = INIT92_ARMS.copy()
+            arms[joint] += delta
+            table = TableBox.from_gap(gap)
+            scene = self.amp.Scene(table)
+            d0 = scene.table_distances(scene.set_state(self.state(arms), nominal_takeover()))
+            self.assertTrue(0.069 < d0.min() < 0.0715, f"gap {gap}: start {d0.min()}")
+            res = self.amp.plan(self.request(self.state(arms), self.STANCE, table, "descent"))
+            self.assertTrue(res.ok, f"gap {gap} joint {joint}: {res.reason}")
+            self.assertGreater(res.stats["retreat_rows"], 0)
+            np.testing.assert_array_equal(res.arms[0], arms)  # starts at the real start
+            np.testing.assert_array_equal(res.arms[-1], self.STANCE)
+        # the gap-0.05 stance has a wrist under the table edge: straight up cannot clear it -> refused, not planned
+        scene = self.amp.Scene(TableBox.from_gap(0.05))
+        q0 = scene.set_state(self.state(self.STANCE), nominal_takeover())
+        with self.assertRaisesRegex(Refused, "^retreat: "):
+            self.amp.solve_path(scene, q0, INIT92_ARMS, Limits())
 
     def test_plan_refusal_is_result_not_exception(self):
         state = replace(self.state(self.STANCE), age_s=0.5)
@@ -849,11 +873,12 @@ class PathTests(unittest.TestCase):
 
     def test_stall_without_vias_refuses(self):
         try:
-            path = self.amp.solve_path(self.scenes[0.05], self.q0[0.05], INIT92_ARMS, Limits(), vias=False)
+            # the stance clears the margin at 0.20: no retreat (R23), only the solve
+            path = self.amp.solve_path(self.scenes[0.20], self.q0[0.20], INIT92_ARMS, Limits(), vias=False)
         except Refused as e:
             self.assertEqual(e.reason, "stalled")
         else:
-            self.assert_clear(0.05, path)
+            self.assert_clear(0.20, path)
 
     def test_timeout(self):
         with self.assertRaisesRegex(Refused, "timeout"):

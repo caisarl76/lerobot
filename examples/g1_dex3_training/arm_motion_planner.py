@@ -546,17 +546,24 @@ def solve_path(
     its floor instead, in both directions). If every forward attempt stalls, the same search runs from the goal to the start and is
     reversed (R17); a reversed path that breaks the R15 start rule counts as a stall. backward_first (R20, descents:
     their forward search always stalls) swaps the order. Then shortcut smoothing (R17). All of it shares limits.wall_s.
+    R23: a start with a table geom under margin + SOLVER_PAD first retreats straight up (_retreat); the search runs from
+    the retreat end and the two are joined (R15 judges the whole path in verify).
     A candidate only: plan() re-times and verifies it densely. Returns (K, nq) samples, the first q0; info (if given)
-    gets "direction" and "unsmoothed" (the path before smoothing). Raises Refused("solver" | "stalled" | "timeout" |
-    "stalled: ...")."""
+    gets "direction", "retreat_rows" and "unsmoothed" (the path before smoothing). Raises Refused("solver" | "stalled" |
+    "timeout" | "stalled: ..." | "retreat: ...")."""
     deadline = time.monotonic() + limits.wall_s
-    q0 = np.asarray(q0, float)
+    q_real = np.asarray(q0, float)
+    # R23: a start with a table geom under margin + SOLVER_PAD first retreats straight up (palms +z) above it
+    pre = q_real[None]
+    if not (scene.table_distances(q_real) >= limits.margin + SOLVER_PAD).all():
+        pre = _retreat(scene, q_real, limits, deadline)
+    q0 = pre[-1]
     # R9: the goal may sit up to LIMIT_TOL outside the range (validate allows it); clip it in
     goal = np.clip(np.asarray(goal_arms, float), *scene.arm_range.T)
     q_goal = q0.copy()
     q_goal[scene.arm_qadr] = goal
 
-    floors = table_floors(scene, q0, limits)  # R22: from the real start, for both directions
+    floors = table_floors(scene, q0, limits)  # R22: from the (retreated) start, for both directions
 
     def forward():
         return _solve_one(scene, q0, goal, limits, vias, deadline, table_floor=floors)
@@ -584,10 +591,68 @@ def solve_path(
         except Refused as e:
             if k == 1 or not e.reason.startswith("stalled"):
                 raise
+    path = np.vstack(
+        [pre[:-1], path]
+    )  # retreat (if any) then the solve; plan() verifies it as one path (R15)
     if info is not None:
         info["direction"] = direction
+        info["retreat_rows"] = len(pre) - 1
         info["unsmoothed"] = path
     return _shortcut(scene, path, limits, deadline)
+
+
+RETREAT_MAX = 0.10  # m, R23: palm travel cap of the retreat
+RETREAT_DAMPING = (
+    1e-3  # palm tasks only (no posture): damp the arm null space, as make_init_pose (daqp fails without)
+)
+
+
+def _retreat(scene: Scene, q0: np.ndarray, limits: Limits, deadline: float) -> np.ndarray:
+    """R23: from a start with table geoms under margin + SOLVER_PAD, move the palms straight up (+z in the take-over frame,
+    x and y kept) with mink under every solve_path limit and the R22 per-geom floors of the start, until every table geom
+    is >= margin + SOLVER_PAD. Returns the samples (the first is q0). Raises Refused("retreat: ...") when that is not
+    reached within RETREAT_MAX of palm travel, the solve stalls or the QP fails; Refused("timeout")."""
+    import mink
+
+    pad = limits.margin + SOLVER_PAD
+    m, mink_limits, freeze = _ik_problem(scene, q0, limits, table_floors(scene, q0, limits))
+    arm_dof = scene.robot.vadr[15:29]
+    bodies = [b for s in ("left", "right") for b in scene.robot.palm[s]]
+    cfg = mink.Configuration(m, q0.copy())
+    p0 = cfg.data.xpos[bodies].copy()
+    tasks = []
+    for b, p in zip(bodies, p0, strict=True):
+        t = mink.FrameTask(m.body(b).name, "body", position_cost=1.0, orientation_cost=0.0)
+        t.set_target(mink.SE3.from_translation(p + [0.0, 0.0, RETREAT_MAX]))
+        tasks.append(t)
+    path, best, since = [q0.copy()], -np.inf, 0
+    while True:
+        d = scene.table_distances(cfg.q)
+        if (d >= pad).all():
+            return np.array(path)
+        rise = float((cfg.data.xpos[bodies][:, 2] - p0[:, 2]).min())
+        if d.min() > best + 1e-4:
+            best, since = d.min(), 0
+        else:
+            since += 1
+        if not rise < RETREAT_MAX - 1e-3 or since >= STALL_STEPS:
+            g = int(np.argmin(d))
+            raise Refused(
+                f"retreat: {scene.table_names[g]} at {d[g] * 100:.2f} cm after {rise * 100:.1f} cm of palm rise "
+                f"(need {pad * 100:.1f} cm within {RETREAT_MAX * 100:.0f} cm)"
+            )
+        if not time.monotonic() <= deadline:
+            raise Refused("timeout")
+        try:
+            v = mink.solve_ik(
+                cfg, tasks, IK_DT, "daqp", damping=RETREAT_DAMPING, limits=mink_limits, constraints=freeze
+            )
+        except mink.NoSolutionFound as e:
+            raise Refused("retreat: solver") from e
+        q = cfg.q.copy()
+        q[scene.arm_qadr] += v[arm_dof] * IK_DT  # every non-arm entry stays exactly q0
+        cfg.update(q)
+        path.append(q)
 
 
 def _solve_one(

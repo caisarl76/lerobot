@@ -159,13 +159,8 @@ class GateTests(unittest.TestCase):
         assert_gate_ok(self, up, "startup gap 0.20")
         assert_gate_ok(self, down, "descent gap 0.20")
 
-    @unittest.expectedFailure
     def test_gated_startup_and_descent_gap25(self):
-        """Known failure (12-04, reported, needs a planner decision): the startup passes the gate, but the descent from
-        the reached state is refused "stalled". SONIC leaves the left wrist and middle finger at 7.1-7.4 cm, inside the
-        8 cm margin. With R22's per-geom floors (d_start - 0.5 mm) the backward solve reaches that start, but its
-        reversed path lets those geoms rise and fall back (up to 4.8 cm under their running maximum), which the R15
-        start rule refuses; the forward solve stalls on the other geoms at margin + pad."""
+        """R23: the reached state has hand geoms inside the margin (~7.1 cm); the descent retreats up first."""
         up, down = self.startup_then_descent(0.25)
         assert_gate_ok(self, up, "startup gap 0.25")
         assert_gate_ok(self, down, "descent gap 0.25")
