@@ -47,7 +47,7 @@ def test_ref_arena_roundtrip():
     assert np.allclose(a, [0.3532, -0.0436], atol=2e-4)
 
 
-def _record_npz(path, segments, n=300):
+def _record_npz(path, segments, n=300, quat=(1.0, 0, 0, 0)):
     """Right hand closed and welded on each (attach, release) segment; bottle lifted 10 cm while welded."""
     att, hands, low_z = np.zeros((n, 2), bool), np.zeros((n, 14)), np.zeros(n)
     for a, r in segments:
@@ -55,7 +55,7 @@ def _record_npz(path, segments, n=300):
     t = np.arange(n) * 0.02
     np.savez(path, t=t, det_t=t, det_attached=att, ctl_hands=hands, det_bottle_low_z=low_z,
              palm=np.zeros((n, 2, 3)), bottle_pos=np.full((n, 3), [0.0, 0.0, 0.05]),
-             bottle_quat=np.tile([1.0, 0, 0, 0], (n, 1)))  # fmt: skip
+             bottle_quat=np.tile(quat, (n, 1)))  # fmt: skip
     return path
 
 
@@ -72,3 +72,52 @@ def test_record_verdict_rejects_a_weld_after_the_release(tmp_path):
     # the operator opens and closes again (ep 19): a demo cut at the first release would end welded
     v = record_verdict(_record_npz(tmp_path / "b.npz", [(100, 200), (212, 280)]), 0.0, 0.03, 0.2)
     assert v["verdict"] == "reattach"
+
+
+def test_record_verdict_needs_a_release(tmp_path):
+    from ws2_sources import record_verdict
+
+    # held to the end of the episode: no handover happened
+    v = record_verdict(_record_npz(tmp_path / "c.npz", [(100, 300)]), 0.0, 0.03, 0.2)
+    assert v["verdict"] == "no_release"
+
+
+def test_record_verdict_upside_down_bottle_is_tilted(tmp_path):
+    from ws2_sources import record_verdict
+
+    v = record_verdict(_record_npz(tmp_path / "d.npz", [(100, 200)], quat=(0.0, 1.0, 0, 0)), 0.0, 0.03, 0.2)
+    assert v["tilt_deg_at_attach"] == 180.0 and v["verdict"] == "tilted"
+
+
+def _bounds(n_right=2, n_left=1, lengths=(300, 280)):
+    right = [[[0, 150], [150, n]][:n_right] for n in lengths]
+    left = [[[0, n]][:n_left] for n in lengths]
+    return {"right": right, "left": left}
+
+
+def test_load_check_accepts_two_right_one_left_ending_at_the_demo_length():
+    from ws2_sources import load_check
+
+    assert load_check(_bounds(), [300, 280]) == [True, True]
+
+
+def test_load_check_rejects_wrong_count_order_or_end():
+    from ws2_sources import load_check
+
+    assert load_check(_bounds(n_right=1), [300, 280]) == [False, False]  # one subtask on the grasping arm
+    assert load_check(_bounds(), [300, 281]) == [True, False]  # last boundary is not the demo end
+    b = _bounds()
+    b["right"][0] = [[0, 150], [140, 300]]  # not contiguous
+    assert load_check(b, [300, 280]) == [False, True]
+    assert load_check({"right": _bounds()["right"]}, [300, 280]) == [False, False]  # left arm missing
+    assert load_check(_bounds(), [300, 280, 250]) == [False, False, False]  # loader skipped a demo
+
+
+def test_gate_verdict_counts_demos_that_pass_both():
+    from ws2_sources import gate_verdict
+
+    replay = {f"demo_{i}": {"pass": i != 3} for i in range(11)}
+    load = {f"demo_{i}": True for i in range(11)}
+    assert gate_verdict(replay, load) == {"n_replay_run": 11, "n_replay_pass": 10, "n_both": 10, "pass": True}
+    load["demo_0"] = False
+    assert gate_verdict(replay, load)["pass"] is False

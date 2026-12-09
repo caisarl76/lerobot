@@ -193,7 +193,7 @@ def record_verdict(npz, support_z: float, bottle_r: float, bottle_h: float) -> d
     r = rows[a]
     dist = float(np.linalg.norm(d["palm"][r][side] - d["bottle_pos"][r]))
     w, x, y, z = d["bottle_quat"][r]
-    tilt = float(np.degrees(np.arccos(np.clip(abs(1 - 2 * (x * x + y * y)), 0, 1))))
+    tilt = float(np.degrees(np.arccos(np.clip(1 - 2 * (x * x + y * y), -1, 1))))
     lifted = np.flatnonzero(lift >= LIFT_OK_M)
     out = {"side": ("left", "right")[side], "attach_row": a, "release_row": rel,
            "lift_row": int(a + lifted[0]) if len(lifted) else None, "max_lift_m": round(float(lift.max()), 4),
@@ -204,7 +204,9 @@ def record_verdict(npz, support_z: float, bottle_r: float, bottle_h: float) -> d
         out["verdict"] = "tilted"
     elif not len(lifted):
         out["verdict"] = "no_lift"
-    elif rel is not None and att[rel:].any():  # welded again after the release: a demo cut there ends welded
+    elif rel is None:  # held to the end: no handover
+        out["verdict"] = "no_release"
+    elif att[rel:].any():  # welded again after the release: a demo cut there ends welded
         out["verdict"] = "reattach"
     else:
         out["verdict"] = "ok"
@@ -331,8 +333,33 @@ def replay_gate(sim, args, ht, isc) -> None:
             res[name] = {"episode": int(g.attrs["source_episode"]), "verdict": v["verdict"],
                          "bottle_err_max_m": round(err, 5), "pass": v["verdict"] == "ok" and err <= REPLAY_TOL_M}  # fmt: skip
             print(f"[ws2] replay {name}: {json.dumps(res[name])}", flush=True)
-    res["pass"] = all(r["pass"] for r in res.values())
-    (out_root / "replay_gate.json").write_text(json.dumps(res, indent=1))
+    out = {"n_run": len(res), "n_pass": sum(r["pass"] for r in res.values()), "demos": res}  # gate: gate_verdict
+    (out_root / "replay_gate.json").write_text(json.dumps(out, indent=1))
+
+
+def load_check(boundaries: dict, lengths: list[int], grasp_arm: str = "right") -> list[bool]:
+    """Per demo (loader order): 2 contiguous subtasks on the grasping arm, 1 on the other, each from 0 to the demo's
+    length. A missing arm or a demo count unlike the file's fails every demo."""
+    n = len(lengths)
+    if set(boundaries) != {"left", "right"} or any(len(b) != n for b in boundaries.values()):
+        return [False] * n
+    out = []
+    for i, length in enumerate(lengths):
+        ok = True
+        for arm, b in boundaries.items():
+            iv = [[int(v) for v in seg] for seg in b[i]]
+            ok &= len(iv) == (2 if arm == grasp_arm else 1)
+            ok &= iv[0][0] == 0 and iv[-1][1] == length
+            ok &= all(s < e for s, e in iv) and all(iv[k][1] == iv[k + 1][0] for k in range(len(iv) - 1))
+        out.append(bool(ok))
+    return out
+
+
+def gate_verdict(replay: dict, load: dict, min_demos: int = 10) -> dict:
+    """Plan Task 5 Step 3: PASS if at least min_demos demos pass both the replay and the load gate."""
+    both = [n for n, r in replay.items() if r["pass"] and load.get(n, False)]
+    return {"n_replay_run": len(replay), "n_replay_pass": sum(r["pass"] for r in replay.values()),
+            "n_both": len(both), "pass": len(both) >= min_demos}  # fmt: skip
 
 
 def load_gate(h5, task_yaml, embodiment_yaml) -> None:
@@ -343,9 +370,17 @@ def load_gate(h5, task_yaml, embodiment_yaml) -> None:
 
     pool = DataGenInfoPool.from_hdf5(h5, TaskDescriptor.from_yaml(task_yaml),
                                      embodiment_adapter_from_yaml(embodiment_yaml), "cpu", uses_start_signals=False)  # fmt: skip
-    b = pool.subtask_boundaries
-    ok = all(len(eps) == pool.num_datagen_infos for eps in b.values())
-    print(json.dumps({"num_datagen_infos": pool.num_datagen_infos, "boundaries": b, "pass": ok}, default=str))
+    import h5py
+
+    with h5py.File(h5) as f:
+        names = list(f["data"])  # the loader's order
+        lengths = [int(f["data"][n].attrs["num_samples"]) for n in names]
+    b = {arm: [[[int(v) for v in seg] for seg in eps] for eps in segs] for arm, segs in pool.subtask_boundaries.items()}
+    oks = load_check(b, lengths) if pool.num_datagen_infos == len(names) else [False] * len(names)
+    out = {"num_datagen_infos": pool.num_datagen_infos, "n_demos": len(names), "n_pass": sum(oks),
+           "demos": dict(zip(names, oks, strict=True)), "boundaries": b}  # fmt: skip
+    Path(h5).with_name(Path(h5).stem + "_load_gate.json").write_text(json.dumps(out, indent=1))
+    print(json.dumps({k: out[k] for k in ("num_datagen_infos", "n_demos", "n_pass")}))
 
 
 def summary(out) -> None:
@@ -370,5 +405,8 @@ if __name__ == "__main__":
         summary(sys.argv[2])
     elif cmd == "load":
         load_gate(*sys.argv[2:5])
+    elif cmd == "verdict":  # verdict REPLAY_JSON LOAD_JSON
+        r, ld = (json.loads(Path(p).read_text())["demos"] for p in sys.argv[2:4])
+        print(json.dumps(gate_verdict(r, ld)))
     else:
         arena(cmd)

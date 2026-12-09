@@ -84,3 +84,16 @@ def test_park_releases_a_weld_left_from_the_previous_trial(monkeypatch):
     assert sim.assist.attached(1)
     sim.park()  # run_trial: env.reset(), park(), then 250 settle ticks that call assist.apply()
     assert not sim.assist.attached(1)
+
+
+def test_no_attach_on_contact_with_an_open_hand():
+    g, closed, open_ = _grasp(), _hands([1.0])[0], _hands([0.0])[0]
+    g.decide([False, True], open_)  # the hand never closed: a touch is not a grasp
+    assert not g.attached(1)
+    g.decide([False, True], closed)
+    g.decide([False, True], open_)  # release
+    g.decide([False, False], open_)  # contact ends
+    g.decide([False, True], open_)  # re-contact while open: closure 0 < 50 % of the max so far (1.0)
+    assert not g.attached(1)
+    g.decide([False, True], _hands([0.6])[0])  # closing again past 50 %: a grasp
+    assert g.attached(1)

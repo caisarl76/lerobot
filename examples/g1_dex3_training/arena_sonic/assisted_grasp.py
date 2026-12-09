@@ -23,6 +23,7 @@ CLOSURE_COLS = (
     (10, 11, 12, 13),
 )  # index/middle of (left, right): dataset order and Dex3 slots alike
 RELEASE_FRAC = 0.97
+ATTACH_FRAC = 0.5  # plan: closure at least 50 % of the way from open (0) to its max so far
 
 
 def closure(hands: np.ndarray, side: int) -> np.ndarray:
@@ -76,6 +77,7 @@ class AssistedGrasp:
     def reset(self) -> None:
         self._release()
         self.blocked = [False, False]  # per hand: released, still touching
+        self.cmax = [0.0, 0.0]  # per hand: max closure sent so far (the attach needs >= ATTACH_FRAC of it)
 
     def _release(self) -> None:
         self.attached_side: int | None = None
@@ -99,9 +101,12 @@ class AssistedGrasp:
     def decide(self, touching: list[bool], hands_sent: np.ndarray) -> None:
         """Attach / release from this tick's touching flags (left, right) and the 14 hand targets sent."""
         self.blocked = [b and t for b, t in zip(self.blocked, touching, strict=True)]
+        cs = [float(closure(hands_sent, s)) for s in (0, 1)]
+        self.cmax = [max(m, c) for m, c in zip(self.cmax, cs, strict=True)]
         if self.attached_side is None:
             for side in (1, 0):  # right first: the bottle tasks are right-handed unless only the left touches
-                if touching[side] and not self.blocked[side]:
+                closing = cs[side] > 0 and cs[side] >= ATTACH_FRAC * self.cmax[side]
+                if touching[side] and closing and not self.blocked[side]:
                     p, r, _, _ = self._wrist(side)
                     op, oq = self._np(self.obj.data.root_link_pos_w), self._np(self.obj.data.root_link_quat_w)
                     self.attached_side, self.rel = side, (r.T @ _rot(oq), r.T @ (op - p))
