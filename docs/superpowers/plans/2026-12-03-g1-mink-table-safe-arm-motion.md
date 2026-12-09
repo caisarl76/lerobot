@@ -37,7 +37,7 @@
   | speed / acceleration caps | 1.0 rad/s / 4.0 rad/s² |
   | maximum state age | 0.2 s (streamer's monotonic clock) |
   | maximum tilt | 3° |
-  | waist tolerance vs nominal | 0.1 rad; legs: sanity 0.5 rad (streamer) + feet-planted check ≤ 2 cm / 3° vs take-over (service), user 12-04 |
+  | waist tolerance vs nominal | 0.1 rad; legs: sanity 0.5 rad (streamer) + feet-planted check ≤ 2 cm / 8° vs take-over (service), user 12-04, 8° user 12-09 |
   | yaw since take-over | 15° (user 12-04; was 5°) |
   | hands settled (measured vs command) | 0.1 rad |
   | change on arrival → re-plan | any arm, hand, waist or leg joint 0.05 rad; tilt 1° |
@@ -59,7 +59,7 @@
 
 > Task texts below are kept as written when each task ran; later rulings and user decisions in Global Constraints,
 > the spec and the SDD ledger supersede their numbers (e.g. Task 1's `Limits` defaults: margin 0.08, leg_tol 0.5,
-> takeover_yaw_deg 15, feet_tol 0.02 m / 3°; `--descent-speed` in Task 7 is not implemented).
+> takeover_yaw_deg 15, feet_tol 0.02 m / 8° (12-09); `--descent-speed` in Task 7 is not implemented).
 
 ## Review Focus
 

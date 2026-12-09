@@ -125,7 +125,8 @@ nominal and bends the ankles 0.17–0.22 rad to balance forward arms, and that t
 (0.3°/s holding, 2–4° per reach; maybe a sim artifact). So:
 - the leg tolerances (0.15 rad from nominal, 0.1 rad from take-over) are replaced by a **feet-planted check**:
   the two feet keep their take-over relation: a rotation-invariant translation between them of at most 2 cm,
-  and a relative yaw between them of at most 3° (measured separately, so one foot turning in place is a yaw,
+  and a relative yaw between them of at most 8° (user 12-09; was 3°: the sim showed a 4° twist after one trial,
+  judged acceptable from the video) (measured separately, so one foot turning in place is a yaw,
   not a translation)
   (service side). Legs may bend; a sanity bound of 0.5 rad from nominal stays on the streamer side;
 - the yaw-since-take-over limit is 15° (the planner turns its model by the measured yaw); Task 8 measures

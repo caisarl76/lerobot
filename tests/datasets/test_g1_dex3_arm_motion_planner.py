@@ -187,7 +187,7 @@ class StateProblemTests(unittest.TestCase):
         )
         for k, v in (
             ("feet_tol_m", 0.03),
-            ("feet_tol_deg", 4.0),
+            ("feet_tol_deg", 9.0),
             ("takeover_yaw_deg", 20.0),
             ("leg_tol", 0.6),
         ):
@@ -352,15 +352,15 @@ class SceneTests(unittest.TestCase):
         return legs
 
     def test_one_foot_turning_reads_as_yaw_not_translation(self):
-        """A foot turning 6 deg about its own ankle, no translation: < 0.5 cm of translation, 6 deg of relative yaw;
+        """A foot turning 10 deg about its own ankle, no translation: < 0.5 cm of translation, 10 deg of relative yaw;
         refused on the yaw only."""
-        legs = self.right_foot_legs(np.zeros(3), 6.0)
+        legs = self.right_foot_legs(np.zeros(3), 10.0)
         req, table = self.feet_request(legs)
         scene = self.amp.Scene(table)
         moved_m, moved_deg = scene.feet_moved(legs, self.DEFAULT[:12])
         self.assertLess(moved_m, 0.005)
-        self.assertAlmostEqual(moved_deg, 6.0, places=2)
-        with self.assertRaisesRegex(Refused, r"feet moved since take-over: relative yaw 6\.0 deg") as e:
+        self.assertAlmostEqual(moved_deg, 10.0, places=2)
+        with self.assertRaisesRegex(Refused, r"feet moved since take-over: relative yaw 10\.0 deg") as e:
             self.amp.validate(req, scene)
         self.assertNotIn("translation", e.exception.reason)
 
