@@ -245,6 +245,9 @@ trajectory. The other arm has 1 subtask with object_ref null. Every other field 
 - [ ] **Step 1: Replay gate (Arena).** For every stored demo:
 
   1. Reset the env, settle, and place the bottle at the stored `initial_state`.
+     **Ruling (2026-12-09):** the implementation repeats the `record` procedure instead: a fresh settle, then the
+     bottle at the stored `bottle_xy_ref` relative to the settled robot. The stored world state is not restored, so
+     the 1 cm check measures procedure repeatability. Result: 18/23 pass (design doc "WS2 result").
   2. Play the demo's `obs/sonic78` with `--grasp_mode assisted`.
   3. Pass = attached, the bottle lifted ≥ 5 cm before the release, and the bottle position within 1 cm of the stored
      one on every tick.

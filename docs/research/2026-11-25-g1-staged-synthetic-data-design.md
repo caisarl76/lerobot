@@ -396,7 +396,9 @@ Code: `arena_sonic/assisted_grasp.py`, `teleop_ref.py`, `ws2_sources.py`, `sourc
 `eval/ws2_record/bottle_right.hdf5`.
 
 **Assisted grasp.** The weld attaches when the hand's `HoldDetector` reports `touching` (a thumb link and an
-index/middle link each push above 0.5 N for 10 ticks): two-finger contact, never proximity alone. It releases when
+index/middle link each push above 0.5 N for 10 ticks): two-finger contact, never proximity alone. The hand must also
+be closing: its sent index/middle closure is above 0 and at least 50 % of that hand's maximum so far in the trial
+(review 3, 2026-12-09; contact with an open hand does not attach). It releases when
 the sent index/middle closure falls 3 % below its peak since the attach (the handover release). The weld is
 kinematic: after every control step the bottle's pose is written as the wrist pose times the wrist-to-bottle
 transform at the attach.
@@ -423,7 +425,8 @@ replayed open loop in token mode in `g1_sonic_handover`, after a 250-tick planne
    ±1.5 cm. A try is `ok` when:
    - the bottle is attached and its lowest point is ≥ 5 cm above the case top before the release;
    - the palm point is ≤ 6 cm from the bottle centre at the attach;
-   - the bottle tilt is ≤ 15° at the attach.
+   - the bottle tilt is ≤ 15° at the attach (signed, so an upside-down bottle counts as 180°);
+   - the weld releases before the end (`no_release` if not) and never attaches again after the release (`reattach`).
 3. The successful replays are written in the layout of AutoData's `dataset_g1_annotated.hdf5`:
    - 32-D actions with xyzw poses, `obs/datagen_info` with `target_eef_pose = eef_pose` (a token replay has no
      commanded wrist pose), and the signal `grasp_right`, true from the lift;
@@ -432,7 +435,7 @@ replayed open loop in token mode in `g1_sonic_handover`, after a 250-tick planne
 | Step     | Episodes | Result                                                                                      |
 | -------- | -------- | ------------------------------------------------------------------------------------------- |
 | `locate` | 43       | 37 kept; 5 off the case (estimated centre < 1 cm inside its edge), 1 no grasp; walking 0    |
-| `record` | 37       | **23 `ok`** (18 on the first spot, 1 / 1 / 3 on the 2nd / 3rd / 4th); 14 never `ok`         |
+| `record` | 37       | **23 `ok`** (18 on the first spot, 5 on later spots); 14 never `ok` (episode 19: `reattach`) |
 | Writer   | 23       | `bottle_right.hdf5`: 23 demos, 264-575 ticks, all right-handed (no left-hand grasp in data) |
 
 - Pelvis drift during an episode: 2.0–5.9 cm, so no episode walks. The kept bottle spots span x 0.297–0.395 m and
@@ -449,24 +452,36 @@ replayed open loop in token mode in `g1_sonic_handover`, after a 250-tick planne
   operator's open command (closure to 0 in one tick). In episode 19 the hand closes again 2 ticks later, the weld
   re-attaches 12 ticks later, and the real handover release comes about 100 ticks after that. A demo cut at the first
   release ends welded, so `record` now rejects a try with any weld after its release (`reattach`, second final review,
-  2026-12-09). Episode 19 is dropped; its neighbour spots are not tried yet (GPU containers were down on 2026-12-09).
+  2026-12-09). In the 2026-12-09 rerun episode 19 fails on all 9 spots (5 `reattach`, 4 `far_attach`). Over the 14
+  failed episodes the 126 tries are 107 `far_attach`, 13 `no_attach`, 5 `reattach` and 1 `no_lift`.
 
 **Gate (PASS: ≥ 10 demos pass both).**
 
-- AutoData's own `DataGenInfoPool.from_hdf5` (the WS0 core, `g1_ik_abs.yaml` embodiment) loads 23/23 demos. The
-  right arm has 2 subtasks each (grasp and lift ends at tick 177–404), the left arm 1.
-- Replay of the stored `obs/sonic78` with the bottle at the stored spot (run on the 24-demo file of 2026-12-04;
-  rerun on the 23-demo file pending a GPU): of the 23 kept demos, 22 are `ok` and 18 also stay within 1 cm of the
-  stored bottle path on every tick. Three drift 1.4–1.75 cm. One (episode 28) moves past the 6 cm attach line and
-  becomes `far_attach`.
-- Episode 20's replay (1.375 cm) was hit by a stale weld, not by the simulator: episode 19's replay ended welded, and
-  `run_trial` released the weld only after placing the bottle, so the parked bottle rode on the wrist through episode
-  20's settle and moved its stance (yaw 3.63° vs 1.57°). `Sim.park` now releases the weld. No `record` try was hit
-  (no parked bottle came within 10 cm of a palm in any settle).
-- Cause of the other drift: run-to-run state carried across trials in one Isaac process (`env.reset` does not clear
-  it). When the trial history matches, a replay first differs from its recording between 28 ticks before and 12 ticks
-  after the attach (first contact); demos 0, 1, 9 and 22 match on every tick. A fresh-process replay of demo 6
-  differs from the second tick (≤ 1.1 cm at the end). The stored labels are exact; the spread is the simulator's.
+Full rerun on 2026-12-09 with the review-3 code (commit 29c03cea7): grid, `record`, writer and both gates. The grid
+check gives the same numbers as before (the attach closure rule changes nothing: the teleop closure is at its peak at
+every attach). `record` keeps the same 23 episodes.
+
+- Load gate: AutoData's own `DataGenInfoPool.from_hdf5` (the WS0 core, `g1_ik_abs.yaml` embodiment) loads the file,
+  and each demo is checked: the right arm has 2 contiguous subtasks (grasp and lift ends at tick 177–404), the left
+  arm 1, both from 0 to the demo length, and the loaded demo count equals the file's. **23/23 pass**
+  (`bottle_right_load_gate.json`).
+- Replay gate: each demo's stored `obs/sonic78` is replayed and must be `ok` with the bottle within 1 cm of its
+  stored path on every tick. **18/23 pass.** 21 are `ok`; episodes 9, 21 and 26 drift 1.3–1.5 cm; episodes 28 and
+  37 move past the 6 cm attach line and become `far_attach` (37 was `ok` at 0.0 cm in the previous run).
+- Verdict: **PASS**, 18 demos pass both gates (≥ 10 needed). `ws2_sources.py verdict` writes the counts.
+- Replay initial condition (ruling, 2026-12-09): the replay repeats the `record` procedure. It runs a fresh settle,
+  then places the bottle at the stored `bottle_xy_ref` relative to the settled robot. It does not restore the stored
+  `initial_state` world state. So the 1 cm line measures how well the same procedure repeats, not an exact replay of
+  the stored world state.
+- Episode 20's previous replay (1.375 cm) was hit by a stale weld, not by the simulator: episode 19's replay ended
+  welded, and `run_trial` released the weld only after placing the bottle, so the parked bottle rode on the wrist
+  through episode 20's settle and moved its stance. `Sim.park` now releases the weld; in the rerun episode 20 replays
+  within 0.16 cm. No `record` try was hit (no parked bottle came within 10 cm of a palm in any settle).
+- Cause of the other drift: state carried across trials in one Isaac process (`env.reset` does not clear it). When
+  the trial history matches, a replay first differs from its recording between 28 ticks before and 12 ticks after
+  the attach (first contact). A fresh-process replay of demo 6 differs from the second tick (≤ 1.1 cm at the end).
+  The stored labels are exact; the spread is the simulator's. Episodes 20–38 changed by up to 2.8 cm between the two
+  full runs because the trial history before them changed.
 
 **For WS3.**
 
@@ -474,7 +489,7 @@ replayed open loop in token mode in `g1_sonic_handover`, after a 250-tick planne
 - The source demos are right-handed only, and the carry subtask is robot-relative (object_ref null).
 - `target_eef_pose` is the measured wrist pose, so AutoData's transformed targets inherit SONIC's tracking error
   from the source.
-- Expect about 1 cm of run-to-run spread at contact when comparing runs.
+- Expect 1–3 cm of run-to-run spread at contact when comparing runs; it can move a grasp across the 6 cm attach line.
 
 ## Survey (2026-11-25, four parallel searches; claims spot-checked where marked)
 
