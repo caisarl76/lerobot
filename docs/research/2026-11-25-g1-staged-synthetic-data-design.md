@@ -432,8 +432,8 @@ replayed open loop in token mode in `g1_sonic_handover`, after a 250-tick planne
 | Step     | Episodes | Result                                                                                      |
 | -------- | -------- | ------------------------------------------------------------------------------------------- |
 | `locate` | 43       | 37 kept; 5 off the case (estimated centre < 1 cm inside its edge), 1 no grasp; walking 0    |
-| `record` | 37       | **24 `ok`** (19 on the first spot, 1 / 1 / 3 on the 2nd / 3rd / 4th); 13 never `ok`         |
-| Writer   | 24       | `bottle_right.hdf5`: 24 demos, 263-575 ticks, all right-handed (no left-hand grasp in data) |
+| `record` | 37       | **23 `ok`** (18 on the first spot, 1 / 1 / 3 on the 2nd / 3rd / 4th); 14 never `ok`         |
+| Writer   | 23       | `bottle_right.hdf5`: 23 demos, 264-575 ticks, all right-handed (no left-hand grasp in data) |
 
 - Pelvis drift during an episode: 2.0–5.9 cm, so no episode walks. The kept bottle spots span x 0.297–0.395 m and
   y −0.113 to +0.133 m (reference world). Peak lift 12.1–21.5 cm, tilt at the attach ≤ 10.2°.
@@ -444,23 +444,29 @@ replayed open loop in token mode in `g1_sonic_handover`, after a 250-tick planne
 - Hand order: teleop hands are in dataset order, which `handover_trials.term_hands` maps unchanged with
   `--dex3_right_order swap`; `dataset` would swap the right index and middle. The first run used `dataset`
   (corrected after the final review). In this dataset the right index and middle commands are identical (max
-  difference 0.0), so the rerun with `swap` gave the same 24 demos.
+  difference 0.0), so the rerun with `swap` gave the same demos.
 - The weld re-attaches a hand only after its touching has ended (final-review fix). Every demo's release is the
-  operator's open command (closure to 0 in one tick). In episode 19 the hand closes again 2 ticks later, so the weld
-  re-attaches inside the 25-tick tail.
+  operator's open command (closure to 0 in one tick). In episode 19 the hand closes again 2 ticks later, the weld
+  re-attaches 12 ticks later, and the real handover release comes about 100 ticks after that. A demo cut at the first
+  release ends welded, so `record` now rejects a try with any weld after its release (`reattach`, second final review,
+  2026-12-09). Episode 19 is dropped; its neighbour spots are not tried yet (GPU containers were down on 2026-12-09).
 
 **Gate (PASS: ≥ 10 demos pass both).**
 
-- AutoData's own `DataGenInfoPool.from_hdf5` (the WS0 core, `g1_ik_abs.yaml` embodiment) loads 24/24 demos. The
+- AutoData's own `DataGenInfoPool.from_hdf5` (the WS0 core, `g1_ik_abs.yaml` embodiment) loads 23/23 demos. The
   right arm has 2 subtasks each (grasp and lift ends at tick 177–404), the left arm 1.
-- Replay of the stored `obs/sonic78` with the bottle at the stored spot: 23/24 are `ok`, and 19/24 also stay
-  within 1 cm of the stored bottle path on every tick. Four drift 1.4–1.75 cm. One (episode 28) moves past the 6 cm
-  attach line and becomes `far_attach`.
-- Cause of the drift: run-to-run state carried across trials in one Isaac process (`env.reset` does not clear it).
-  Every replay is bit-identical to its recording up to 13–16 ticks before the attach (first contact) whenever the
-  trial history matches; demos 0 and 1 ran first in both processes and match on every tick. A fresh-process replay of
-  demo 6 differs from the second tick (≤ 1.1 cm at the end). The stored labels are exact; the spread is the
-  simulator's.
+- Replay of the stored `obs/sonic78` with the bottle at the stored spot (run on the 24-demo file of 2026-12-04;
+  rerun on the 23-demo file pending a GPU): of the 23 kept demos, 22 are `ok` and 18 also stay within 1 cm of the
+  stored bottle path on every tick. Three drift 1.4–1.75 cm. One (episode 28) moves past the 6 cm attach line and
+  becomes `far_attach`.
+- Episode 20's replay (1.375 cm) was hit by a stale weld, not by the simulator: episode 19's replay ended welded, and
+  `run_trial` released the weld only after placing the bottle, so the parked bottle rode on the wrist through episode
+  20's settle and moved its stance (yaw 3.63° vs 1.57°). `Sim.park` now releases the weld. No `record` try was hit
+  (no parked bottle came within 10 cm of a palm in any settle).
+- Cause of the other drift: run-to-run state carried across trials in one Isaac process (`env.reset` does not clear
+  it). When the trial history matches, a replay first differs from its recording between 28 ticks before and 12 ticks
+  after the attach (first contact); demos 0, 1, 9 and 22 match on every tick. A fresh-process replay of demo 6
+  differs from the second tick (≤ 1.1 cm at the end). The stored labels are exact; the spread is the simulator's.
 
 **For WS3.**
 

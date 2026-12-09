@@ -162,7 +162,7 @@ MoMaGen에서 가져가는 것: 알고리즘(stance 샘플링, 이동 전에 팔
 
      비현실적인 마찰(> 1.5)에서만 유지되는 잡기는 통과하지 않는다.
 
-- [x] **WS2. sim의 G1 소스 데모.** (2026-12-04: PASS, assisted grasp 데모 24개; 설계 문서 "WS2 result") 실제 텔레옵 에피소드(bottle pick / handover)를 sim 데모로 바꾼다. `g1_sonic`으로
+- [x] **WS2. sim의 G1 소스 데모.** (2026-12-04: PASS, 2026-12-09 리뷰 수정 후 assisted grasp 데모 23개; 설계 문서 "WS2 result") 실제 텔레옵 에피소드(bottle pick / handover)를 sim 데모로 바꾼다. `g1_sonic`으로
       재생하되, 재생이 성공하는 위치에 물체를 둔다. 손끝 포즈, 물체 포즈, Dex3 관절, 관절 상태를 기록한다. 단계에
       주석을 단다(`MP_end_step` = pre-grasp, `subtask_term_step` = 들어 올림). 게이트: 저장한 데모를 재생하면 성공한다.
       주석이 WS0 핵심 코드에서 로드된다.
