@@ -45,3 +45,30 @@ def test_ref_arena_roundtrip():
     assert np.allclose(arena_to_ref(a, ref_root, root), xy)
     # the placement of the spike run: reference (0.312, -0.05) -> arena (0.3532, -0.0436)
     assert np.allclose(a, [0.3532, -0.0436], atol=2e-4)
+
+
+def _record_npz(path, segments, n=300):
+    """Right hand closed and welded on each (attach, release) segment; bottle lifted 10 cm while welded."""
+    att, hands, low_z = np.zeros((n, 2), bool), np.zeros((n, 14)), np.zeros(n)
+    for a, r in segments:
+        att[a:r, 1], hands[a:r, 10:14], low_z[a:r] = True, 1.0, 0.10
+    t = np.arange(n) * 0.02
+    np.savez(path, t=t, det_t=t, det_attached=att, ctl_hands=hands, det_bottle_low_z=low_z,
+             palm=np.zeros((n, 2, 3)), bottle_pos=np.full((n, 3), [0.0, 0.0, 0.05]),
+             bottle_quat=np.tile([1.0, 0, 0, 0], (n, 1)))  # fmt: skip
+    return path
+
+
+def test_record_verdict_ok_for_one_grasp(tmp_path):
+    from ws2_sources import record_verdict
+
+    v = record_verdict(_record_npz(tmp_path / "a.npz", [(100, 200)]), 0.0, 0.03, 0.2)
+    assert v["verdict"] == "ok" and v["attach_row"] == 100 and v["release_row"] == 200
+
+
+def test_record_verdict_rejects_a_weld_after_the_release(tmp_path):
+    from ws2_sources import record_verdict
+
+    # the operator opens and closes again (ep 19): a demo cut at the first release would end welded
+    v = record_verdict(_record_npz(tmp_path / "b.npz", [(100, 200), (212, 280)]), 0.0, 0.03, 0.2)
+    assert v["verdict"] == "reattach"

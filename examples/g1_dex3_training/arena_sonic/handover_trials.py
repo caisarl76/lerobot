@@ -290,6 +290,8 @@ class Sim:
     def park(self):
         from arena_sonic.handover import PARK_BOTTLE, PARK_CASE
 
+        if self.assist is not None:  # a weld left from the previous trial would carry the parked bottle
+            self.assist.reset()
         self._pose(self.case, PARK_CASE)
         self._pose(self.bottle, PARK_BOTTLE)
 

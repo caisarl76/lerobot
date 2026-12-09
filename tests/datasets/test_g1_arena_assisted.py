@@ -67,3 +67,20 @@ def test_no_reattach_after_release_until_contact_ends():
     g.decide([False, False], opening)  # contact ends
     g.decide([False, True], closed)  # a new grasp may attach
     assert g.attached(1)
+
+
+def test_park_releases_a_weld_left_from_the_previous_trial(monkeypatch):
+    import types
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples/g1_dex3_training"))
+    from handover_trials import Sim
+
+    monkeypatch.setitem(sys.modules, "arena_sonic.handover", types.SimpleNamespace(PARK_BOTTLE=0, PARK_CASE=0))
+    sim = object.__new__(Sim)  # no Isaac: the pose write is stubbed
+    sim.case = sim.bottle = None
+    sim._pose = lambda obj, pose: None
+    sim.assist = _grasp()
+    sim.assist.decide([False, True], _hands([1.0])[0])  # the trial ends holding the bottle
+    assert sim.assist.attached(1)
+    sim.park()  # run_trial: env.reset(), park(), then 250 settle ticks that call assist.apply()
+    assert not sim.assist.attached(1)

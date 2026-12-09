@@ -204,6 +204,8 @@ def record_verdict(npz, support_z: float, bottle_r: float, bottle_h: float) -> d
         out["verdict"] = "tilted"
     elif not len(lifted):
         out["verdict"] = "no_lift"
+    elif rel is not None and att[rel:].any():  # welded again after the release: a demo cut there ends welded
+        out["verdict"] = "reattach"
     else:
         out["verdict"] = "ok"
     return out
