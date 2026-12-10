@@ -30,7 +30,7 @@
   | Setting | Value |
   |---|---|
   | margin | 0.08 m (user 12-04; was 0.03 m); supported gap ≥ 0.20 m; init palms ≥ 0.92 m for an 0.80 m top |
-  | start clearance (per geom, R15) | < 0.005 m refuse; below the margin a geom may never drop under its running maximum − 0.0005 m until it reaches the margin; at or above it, it must stay ≥ the margin |
+  | start clearance (per geom, R15) | < 0.005 m refuse; below the margin a geom may never drop under its running maximum − 0.0005 m until it reaches the margin; at or above it, it must stay ≥ the margin; a "hands" path uses 0.002 m in place of 0.0005 m (`Limits.hand_table_tol`, user 12-10) |
   | plan mode | sim-only (`--gate-dir` required) until the real-robot exit policy is decided (whole-branch review 12-04) |
   | self-collision (per pair, R14) | every arm/hand–body and left–right pair ≥ 0.01 m, except the explicit `ALLOWED_BODY_PAIRS` (adjacent hulls overlapping at the known poses, each with its own floor) |
   | request limits (R16) | validated first; real, finite, positive, 0 < start_min ≤ margin; only equal to or stricter than the server defaults |

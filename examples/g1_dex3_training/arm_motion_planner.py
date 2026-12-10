@@ -85,6 +85,8 @@ class Limits:
     wall_s: float = 2.0
     hold_s: float = 1.0
     hand_path_s: float = 1.0
+    hand_table_tol: float = 0.002  # m, R15 drop tolerance for a "hands" path only (user 12-10: a finger may dip
+    # 2 mm while the hand opens near the table; arm paths keep TABLE_TOL)
 
 
 @dataclass
@@ -158,7 +160,7 @@ def table_problems(table: TableBox) -> list[str]:
     return out
 
 
-_POSITIVE = ("v_max", "a_max", "wall_s", "hold_s", "hand_path_s", "max_age_s")
+_POSITIVE = ("v_max", "a_max", "wall_s", "hold_s", "hand_path_s", "max_age_s", "hand_table_tol")
 _AT_LEAST_DEFAULT = ("margin", "start_min", "body_min", "hold_s", "hand_path_s")
 _AT_MOST_DEFAULT = (
     "v_max",
@@ -172,6 +174,7 @@ _AT_MOST_DEFAULT = (
     "feet_tol_deg",
     "hands_settled",
     "wall_s",
+    "hand_table_tol",
 )
 
 
@@ -506,7 +509,7 @@ def validate(req: PlanRequest, scene: Scene, allow_v_max: float = Limits.v_max) 
         hands_kind
     ):  # R15: a hand path may start inside the margin; per geom, start -> goal under the running-max rule
         if why := table_rule_violation(
-            np.stack([d_start, d_goal]), lim.margin, lim.start_min, names=scene.table_names
+            np.stack([d_start, d_goal]), lim.margin, lim.start_min, lim.hand_table_tol, scene.table_names
         ):
             raise Refused(f"goal clearance: {why}")
     elif not d_goal.min() >= lim.margin:
@@ -903,12 +906,15 @@ def retime(
     )
 
 
-def verify(scene: Scene, q0: np.ndarray, arms_t, hands_t, limits: Limits, fps: float = PATH_FPS) -> dict:
+def verify(
+    scene: Scene, q0: np.ndarray, arms_t, hands_t, limits: Limits, fps: float = PATH_FPS, tol: float = TABLE_TOL
+) -> dict:
     """THE final check of a timed path: exactly the arms and hands that will be sent, on the full-state model q0.
     Start at the measured state, joint limits (the measured start may sit outside, as validated), speed and
     acceleration caps at fps on every arm and hand joint; then, linearly interpolated at DENSE_HZ and subdivided until no
     arm/hand geom moves more than DENSE_STEP between checks: the R15 per-geom table rule (table_rule_violation) and the
-    R14 per-pair self-collision floors (Scene.self_collision) at every check, with no tolerance beyond theirs. Raises
+    R14 per-pair self-collision floors (Scene.self_collision) at every check, with no tolerance beyond theirs (tol: the R15
+    drop tolerance; a "hands" path passes limits.hand_table_tol). Raises
     Refused("verify: ..."); returns the clearances (capped VERIFY_CAP_PAD over margin / the largest floor: a value
     at the cap means "at least that") and the speed and acceleration reached."""
     x = np.c_[np.asarray(arms_t, float), np.asarray(hands_t, float)]
@@ -974,7 +980,7 @@ def verify(scene: Scene, q0: np.ndarray, arms_t, hands_t, limits: Limits, fps: f
         table[k], pairs[k] = scene.table_distances(q, table_cap), scene.pair_distances(q, pair_cap)
         if why := scene.self_collision(q, limits, pairs[k]):
             raise Refused(f"verify: self-collision at {u[k] / fps:.3f} s: {why}")
-    if why := table_rule_violation(table, limits.margin, limits.start_min, names=scene.table_names):
+    if why := table_rule_violation(table, limits.margin, limits.start_min, tol, scene.table_names):
         raise Refused(f"verify: {why}")
     return {
         "min_table": float(table.min()),
@@ -1056,7 +1062,7 @@ def plan(req: PlanRequest, encoder=None, allow_v_max: float = Limits.v_max, gate
 
         t = time.monotonic()
         if req.kind == "hands":
-            stats.update(verify(scene, q0, arms, hands, lim, PATH_FPS))
+            stats.update(verify(scene, q0, arms, hands, lim, PATH_FPS, lim.hand_table_tol))
         else:
             try:
                 arms, hands = timed(path)

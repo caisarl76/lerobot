@@ -138,3 +138,24 @@ def test_handback_blend_boundary_not_judged():
     assert c["pass"] and not [
         e for e in c["each"] if "handback" in e["boundary"] or "descent" in e["boundary"]
     ]
+
+
+def test_plan_blend_starts_at_reached_arms():
+    """After a policy hold the arm sits off the held command; the plan's blend is modelled from the reached arms."""
+    from types import SimpleNamespace
+
+    qadr = np.arange(29)
+    reached, held, row0 = np.full(14, 0.1), np.full(14, 0.4), np.full(14, 0.1)
+    rec = {"phase": [], "cmd": [], "qpos": []}
+    pub = SimpleNamespace(n=0, cmd_arms=held.copy(), robot=SimpleNamespace(qadr=qadr), rec=rec)
+    tr = sts.Commanded(pub)
+    tr.rep = {"arms": [row0], "fps": 30}
+    for phase in ("holding", "return blend", "return blend"):
+        pub.n += 1
+        q = np.zeros(29)
+        q[15:29] = reached
+        pub.rec["qpos"].append(q)
+        pub.rec["phase"].append(None)
+        pub.rec["cmd"].append(None)
+        tr(None, None, phase)
+    np.testing.assert_allclose(pub.rec["cmd"][-1], reached)  # not a step from 0.4 toward 0.1

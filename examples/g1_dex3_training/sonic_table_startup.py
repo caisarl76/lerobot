@@ -478,6 +478,10 @@ class Commanded:
         k = p.n - 1
         if self.prev != (phase, k - 1):
             self.i, self.start = 0, p.cmd_arms.copy()
+            if phase in ("startup blend", "return blend", "descent blend") and k:
+                # a plan starts at the measured arms: its blend starts at the reached arms, not at a held command
+                # the arm never reached (the policy's last command sits up to 0.3 rad off; 12-10)
+                self.start = p.rec["qpos"][k - 1][p.robot.qadr[15:29]].copy()
         self.prev, i = (phase, k), self.i
         self.i += 1
         arms = p.cmd_arms

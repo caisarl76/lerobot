@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import unittest
+from unittest import mock
 from dataclasses import replace
 from pathlib import Path
 
@@ -188,6 +189,7 @@ class StateProblemTests(unittest.TestCase):
         for k, v in (
             ("feet_tol_m", 0.03),
             ("feet_tol_deg", 9.0),
+            ("hand_table_tol", 0.003),
             ("takeover_yaw_deg", 20.0),
             ("leg_tol", 0.6),
         ):
@@ -243,6 +245,12 @@ class TableRuleTests(unittest.TestCase):
         self.assertIsNone(self.check([1.5, 2.0, 3.5, 3.0]))
         self.assertIsNotNone(self.check([1.5, 3.0, 2.99]))  # reached the margin: stays at it
         self.assertIsNotNone(self.check([0.4, 0.6]))  # under start_min
+
+    def test_hand_tolerance(self):
+        d = np.array([[1.5, 1.35]]).T / 100  # a 1.5 mm dip inside the margin
+        self.assertIsNotNone(table_rule_violation(d, 0.03, 0.005))  # the arm-path 0.5 mm tolerance
+        self.assertIsNone(table_rule_violation(d, 0.03, 0.005, Limits().hand_table_tol))  # a hand path: 2 mm
+        self.assertIsNotNone(table_rule_violation(np.array([[1.5, 1.3]]).T / 100, 0.03, 0.005, 0.002))
         self.assertIsNotNone(self.check([1.5, np.nan]))
 
     def test_per_geom(self):
@@ -679,6 +687,10 @@ class SceneTests(unittest.TestCase):
         moving = np.flatnonzero(np.abs(np.diff(res.hands, axis=0)).max(1) > 0)
         self.assertGreaterEqual((moving[-1] - moving[0] + 1) / 30, 1.0)
         self.assertGreaterEqual(res.stats["n_checked"], 200)
+        with mock.patch.object(self.amp, "table_rule_violation", wraps=table_rule_violation) as rule:
+            self.assertTrue(self.amp.plan(self.request(state, np.zeros(14), table, "hands")).ok)
+        tols = {c.args[3] for c in rule.call_args_list}
+        self.assertEqual(tols, {Limits().hand_table_tol})  # validate and verify both use the hand tolerance
 
     def test_verify_checks_between_rows(self):
         # both rows clear the table board by > margin; the straight motion between them passes through it

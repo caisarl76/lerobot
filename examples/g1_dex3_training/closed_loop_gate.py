@@ -462,7 +462,8 @@ def half_speed_result(req, result, lim, encoder):
         x = amp.retime(np.c_[result.arms, result.hands], lim.v_max, lim.a_max, lim.hold_s, result.fps, min_s)
         arms, hands = x[:, :14], x[:, 14:]
         stats = dict(result.stats)
-        stats.update(amp.verify(scene, q0, arms, hands, lim, result.fps))
+        tol = lim.hand_table_tol if req.kind == "hands" else amp.TABLE_TOL
+        stats.update(amp.verify(scene, q0, arms, hands, lim, result.fps, tol))
         tokens = np.zeros((0, 64), np.float32)
         if req.kind != "hands":
             tokens, _ = amp.encode_path(arms, hands, encoder)
