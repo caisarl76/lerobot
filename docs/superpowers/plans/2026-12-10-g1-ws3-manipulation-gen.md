@@ -66,8 +66,9 @@ result "For WS3").
   lowest right-palm height above the case top while the palm is over the case footprint (`case_clear_min_cm`). A low
   value flags a trial to look at; a high value does not rule out a wrist or elbow touching the case side, so it does not
   decide cuRobo alone.
-- WS3 output = generation success rate + control logs (no ego RGB). WS7 will re-render by replaying the stored labels
-  (the replay contract of Task 3 is what makes that valid). Cost if wrong: WS7 needs a replay pass per demo.
+- WS3 output = generation success rate + control logs (no ego RGB). WS7 collects RGB and robot state together in one
+  replay of the stored labels (frames and states aligned by construction); it does not attach replay video to the WS3
+  states, since equal labels and welds do not prove an equal head-camera or bottle pose. Cost: one replay per demo.
 
 ## Review Focus
 
@@ -296,6 +297,8 @@ git commit -m "g1 arena WS3: executor - correction stops with the hand open, lif
 **Files:**
 - Create: `examples/g1_dex3_training/arena_sonic/ws3_gen.py` (no Isaac import at module level, so the host tests can
   import `ArenaRobot`, `cause_of`, `summarize`, `replay_report`)
+- Review Focus addition: a log whose `t` repeats would make `record_verdict` read the first row at every attach;
+  `test_send_keeps_one_time_axis_and_rows_aligned` pins one 0.02 s step per row.
 - Modify: `examples/g1_dex3_training/arena_sonic/handover_trials.py` (`Sim.place_bottle(xy_ref, yaw=0.0)`: the bottle
   turned by `yaw` plus the reference-to-robot yaw that `from_ref` returns)
 - Test: `tests/datasets/test_g1_arena_ws3.py`
@@ -308,10 +311,17 @@ git commit -m "g1 arena WS3: executor - correction stops with the hand open, lif
   `ws2_sources.record_verdict(npz, support_z, bottle_r, bottle_h)`.
 - Produces:
   - `ArenaRobot(sim, env, term, ik, rec)` implementing `Robot`. `send(q29, hands14, phase, step)`, in this order:
-    `env.step([q29, hands14])`; `applied = term.label78[0, 64:]`; `sim.last_hands = applied`; `sim.assist.apply()`;
-    `sim.record(rec, phase)`; `sim.record_hold(rec, holds)`; append `label78` (full row), `ctl_token`
-    (`label78[:64]`), `ctl_hands` (`applied`), `q43` (`[q29, hands14]`, the plan input), `decoded_token`, `phase`,
-    `step`. Settle ticks go through the same `send` (phase `"settle"`, step -1).
+    `env.step([q29, hands14])`; `sim.t += 0.02` (exactly once per tick, before anything is recorded);
+    `applied = term.label78[0, 64:]`; `sim.last_hands = applied`; `sim.assist.apply()`; append the full `label78` row
+    to `label78_all`. Then, only once the bottle is placed (`place_done` called): `sim.record(rec, phase)` (it writes
+    `t` and `phase`: phase is recorded there only); `sim.record_hold(rec, holds)` (it writes `det_t` and calls
+    `assist.decide` with `applied`); append `label78`, `ctl_token` (`label78[:64]`), `ctl_hands` (`applied`), `q43`
+    (`[q29, hands14]`, the plan input), `decoded_token`, `step`. Settle ticks go through the same `send` (phase
+    `"settle"`, step -1) and reach only `label78_all`. `place_done(holds)` marks the placement and sets
+    `placed_tick = len(label78_all)`.
+  - Time axis: `label78_all` has one row per tick from the first settle tick; `rec` rows start at the first tick after
+    placement, so `rec` row i ↔ `label78_all[placed_tick + i]`. `t` rises by 0.02 s per row and `det_t[i] == t[i]`, so
+    `record_verdict`'s `searchsorted` maps each detector row to its own tick.
   - CLI (Arena): `ws3_gen.py run --sources H5 --mode D0|D1|source [--source K] --trials N --seed S --out OUT
     --embodiment g1_sonic_joint --device cpu g1_sonic_handover`; `mode source` places the bottle at source K's own
     `xy_ref`, yaw 0, and uses source K.
@@ -332,13 +342,30 @@ git commit -m "g1 arena WS3: executor - correction stops with the hand open, lif
     placement), one line in `trials.jsonl`: `trial, mode, xy_ref, yaw_deg, source, outcome, verdict, cause, stop,
     corr_cm, ik_miss, hold_ticks, case_clear_min_cm`.
 
-- [ ] **Step 1: Write the failing tests**
+- [ ] **Step 1: Write the failing tests** (`FakeSim.record` / `record_hold` append `sim.t` to `t` / `det_t` and
+  `phase` to `phase`, and call `assist.decide(sim.last_hands)`, like `Sim`)
 
 ```python
+def test_send_keeps_one_time_axis_and_rows_aligned():
+    env, term, sim = FakeEnv(lag=1), FakeTerm(), FakeSim()
+    rec = {}
+    robot = ArenaRobot(sim, env, term, ik=None, rec=rec)
+    for _ in range(3):
+        robot.send(np.zeros(29), np.zeros(14), "settle", -1)  # before placement: label78_all only
+    robot.place_done(holds=object())
+    for k in range(4):
+        robot.send(np.zeros(29), np.full(14, k), "track", k)
+    assert len(robot.label78_all) == 7 and robot.placed_tick == 3
+    assert np.allclose(np.diff(rec["t"]), 0.02) and np.allclose(rec["det_t"], rec["t"]) and len(rec["phase"]) == 4
+    assert len(rec["ctl_hands"]) == len(rec["det_t"]) == 4
+    for i in range(4):  # ctl_hands[i] is what the term applied on the tick of det_t[i]
+        assert np.allclose(rec["ctl_hands"][i], robot.label78_all[3 + i][64:])
+
 def test_send_uses_the_applied_hands_for_weld_and_log():
     env, term, sim = FakeEnv(lag=1), FakeTerm(), FakeSim()  # term.label78 hands = the hands sent one tick earlier
     rec = {}
     robot = ArenaRobot(sim, env, term, ik=None, rec=rec)
+    robot.place_done(holds=object())
     closed, opened = np.r_[np.zeros(10), np.ones(4)], np.zeros(14)
     robot.send(np.zeros(29), closed, "track", 0)
     robot.send(np.zeros(29), opened, "track", 1)  # the plan opens; the stream still applies closed
@@ -380,15 +407,18 @@ def test_replay_report_separates_label_integrity_from_reproduction():
     (warm start). `wrist`/`palm`: `sim` body poses (env frame); `lift_m`: `sim.bottle_low_z() - TABLE_TOP_Z`;
     `attached`: `sim.assist.attached(1)`; `fallen`: pelvis z < 0.5 m; `finish`: `term.finish()` then `send` the last
     command until `term.pending()` is empty, plus one tick (as `ws1_accept.one_trial.finish`).
-  - Trial: `env.reset()`, `sim.park()`, settle (`ws1_accept.SETTLE` ticks of `DEFAULT_Q29`, open hands) via `send`,
-    `place_case`, placement, `place_bottle(xy, yaw)`, read the full bottle pose, `fns.select` (or source K),
+  - Trial: `env.reset()`, `sim.park()` (case and bottle parked), settle (`ws1_accept.SETTLE` ticks of `DEFAULT_Q29`,
+    open hands) via `send`, then between two ticks `place_case` and `place_bottle(xy, yaw)`; log the full case and
+    bottle poses (position + quaternion) and `placed_tick`; `robot.place_done(holds)`; `fns.select` (or source K),
     `build_plan` from the measured wrists, `execute`, save, `record_verdict(npz, TABLE_TOP_Z, BOTTLE_R, BOTTLE_H)`,
     `cause_of`, one `trials.jsonl` line. `palm_off` = the palm point in the right wrist frame from
     `G1IK.fk(DEFAULT_Q29)` (as `ws1_accept.run`).
-  - `replay`: token mode (`g1_sonic`), same `Sim` (assisted). `env.reset()`, `sim.park()`, case at the logged pose;
-    send every row of `label78_all` in order from the first settle tick; at `placed_tick` put the bottle at the logged
-    full pose; on every tick the same order as `send` (`env.step(label)`, `sim.last_hands = label[64:]`,
-    `assist.apply()`, `record_hold`), and keep what the term received (`labels_sent`). Then `replay_report`.
+  - `replay`: token mode (`g1_sonic`), same `Sim` (assisted). `env.reset()`, `sim.park()` (case and bottle parked, as
+    in the generation); send every row of `label78_all` in order from the first settle tick; right before the
+    `env.step()` of tick `placed_tick`, restore the case and the bottle together at their logged full poses (the same
+    tick boundary as the generation); on every tick the same order as `send` (`env.step(label)`, `sim.t += 0.02`,
+    `sim.last_hands = label[64:]`, `assist.apply()`, then after placement `record` and `record_hold`), and keep what
+    the term received (`labels_sent`). Then `replay_report`.
   - `check`: `summarize` over `trials.jsonl` → `ws3_summary.json`, printed.
 
 - [ ] **Step 4: Run the tests** — all arena tests; Expected: PASS.
