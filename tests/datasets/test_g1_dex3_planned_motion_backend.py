@@ -16,7 +16,7 @@ HERE = Path(__file__).parents[2] / "examples" / "g1_dex3_training"
 sys.path.insert(0, str(HERE))
 import sonic_policy_streamer as sps  # noqa: E402
 import stream_backends as sb  # noqa: E402
-from arm_motion_planner import TableBox, Takeover  # noqa: E402
+from arm_motion_planner import FIST_HANDS, TableBox, Takeover  # noqa: E402
 from sonic_targets import NOMINAL_BODY  # noqa: E402
 
 HDR = len(b"pose") + sb.HEADER_SIZE
@@ -347,10 +347,20 @@ def test_cleanup_never_uses_unverified_moves(rig):
     cleanup = pub.log[n_before:]
     assert cleanup[0]["phase"] == "hold for operator"
     assert [c["kind"] for c in client.calls[calls_before:]] == ["hands", "descent"]
+    assert np.allclose(client.calls[calls_before]["goal"], FIST_HANDS)  # the descent starts with the fist (user 12-10)
     assert np.allclose(client.calls[-1]["goal"], be.stance_arms)
     poses = [e for e in cleanup if e["token"] is not None]
     assert poses[-1]["phase"] == "handback blend" and np.allclose(poses[-1]["token"], PLANNER)
     assert cleanup[-1]["msg"] == sb.command_message(start=True, planner=True) and not be.pose
+
+
+def test_startup_sends_init_hands_even_when_zero(rig, tmp_path):
+    client = FakeClient()
+    be, _, state = rig(client, gate_dir=tmp_path, init_hands=np.zeros(14))
+    fresh_takeover(be, state, tmp_path)
+    be.take_over(0, 1)
+    assert [c["kind"] for c in client.calls] == ["hands", "startup", "hands"]  # the startup ends with the fist
+    assert np.allclose(client.calls[2]["goal"], 0)
 
 
 def test_second_ctrl_c_in_cleanup_stops_sending(rig, capsys):

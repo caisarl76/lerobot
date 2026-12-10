@@ -35,13 +35,13 @@ from pathlib import Path
 import numpy as np
 
 try:
-    from .arm_motion_planner import PATH_FPS, Limits, RobotState, TableBox, Takeover, state_problems
+    from .arm_motion_planner import FIST_HANDS, PATH_FPS, Limits, RobotState, TableBox, Takeover, state_problems
     from .make_init_pose import load_init_pose
     from .sonic_targets import NOMINAL_BODY
     from .sonic_token_stream import ChunkResampler
     from .wbc_common import WAIST, pack_joint_message
 except ImportError:
-    from arm_motion_planner import PATH_FPS, Limits, RobotState, TableBox, Takeover, state_problems
+    from arm_motion_planner import FIST_HANDS, PATH_FPS, Limits, RobotState, TableBox, Takeover, state_problems
     from make_init_pose import load_init_pose
     from sonic_targets import NOMINAL_BODY
     from sonic_token_stream import ChunkResampler
@@ -822,27 +822,28 @@ class SonicBackend:
                 raise KeyboardInterrupt
 
     def to_init(self, kind: str) -> None:
-        """Hands open, the arm path ("startup" or "return") to the init pose with the hands open, then the init hands."""
+        """Hands open, the arm path ("startup" or "return") to the init pose, then the init hands. A startup ends with the
+        fist (user 12-10), so the init hands always follow it, also when they are zeros."""
         arms, hands = self.init
         self.plan_motion("hands", self.zero_h)
         self.plan_motion(kind, arms)
-        if np.any(hands != 0):
+        if kind == "startup" or np.any(hands != 0):
             self.plan_motion("hands", hands)
         self.at_ready = True
 
     def descend(self) -> None:
-        """Plan-mode session end and error cleanup: Enter, hands open, the planned descent to the stance measured at
-        the take-over, then the planner blend and PLANNER mode. Any exception inside (a second Ctrl-C, R2's
+        """Plan-mode session end and error cleanup: Enter, hands closed (fist), the planned descent (ends with the
+        hands open) to the stance measured at the take-over, then the planner blend and PLANNER mode. Any exception inside (a second Ctrl-C, R2's
         RuntimeError) is a forced exit: stop sending, no stop and no PLANNER command (the real-robot exit policy is
         open until the send-cut results)."""
         self.at_ready = False
         try:
             if not self.hold_for_operator(
-                "[streamer] holding: press Enter to plan the descent (hands open, arms down to the stance); Ctrl-C = "
-                "forced exit"
+                "[streamer] holding: press Enter to plan the descent (hands closed, arms down to the stance, hands open); "
+                "Ctrl-C = forced exit"
             ):
                 raise KeyboardInterrupt
-            self.plan_motion("hands", self.zero_h)
+            self.plan_motion("hands", FIST_HANDS)
             self.plan_motion("descent", self.stance_arms)
             self._hand_back()
         except BaseException:

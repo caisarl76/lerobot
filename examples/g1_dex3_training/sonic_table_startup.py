@@ -205,17 +205,15 @@ def plan(a):
     fwd = [("startup", start)]
     last = (req0, start)
     held = start.tokens[-1]
-    if np.any(init_hands != 0):
-        req = after(*last, "hands", init_hands, held)
-        last = (req, run(req))
-        fwd.append(("hands", last[1]))
+    req = after(*last, "hands", init_hands, held)  # the startup ends with the fist: always open to the init hands
+    last = (req, run(req))
+    fwd.append(("hands", last[1]))
     arms, hands, tokens, segments = concat(fwd, held=None)
     # the reverse starts where the streamer rests: the forward path's last token and hands (clipped, R9)
     rev = []
-    if np.any(hands[-1] != 0):
-        req = after(*last, "hands", zero, tokens[-1])
-        last = (req, run(req))
-        rev.append(("hands", last[1]))
+    req = after(*last, "hands", amp.FIST_HANDS, tokens[-1])  # the descent starts with the fist
+    last = (req, run(req))
+    rev.append(("hands", last[1]))
     stance_arms = req0.state.body_q[15:29]  # the streamer's descent goal: the arms measured at the take-over
     rev.append(("descent", run(after(*last, "descent", stance_arms, tokens[-1]))))
     rev_arms, rev_hands, rev_tokens, rev_segments = concat(rev, held=tokens[-1])

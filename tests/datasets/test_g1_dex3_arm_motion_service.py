@@ -27,6 +27,13 @@ def free_port():
         return s.getsockname()[1]
 
 
+# the init pose of the saved 20 cm session request (see test_g1_dex3_arm_motion_planner.INIT_LIFT_ARMS)
+INIT_LIFT_ARMS = np.array(
+    [0.028589, 0.940533, -0.246129, -0.279386, -1.543838, -0.053397, -0.002031]
+    + [0.000848, -1.023279, 0.302403, -0.236199, 1.616203, -0.064572, 0.111614]
+)
+
+
 class FakeServer:
     """REP thread: reply(req) -> dict to send back, after delay_s."""
 
@@ -226,7 +233,7 @@ class ServiceTests(unittest.TestCase):
     def test_startup_and_hands_within_timeout(self):
         t0 = time.monotonic()
         body = self.DEFAULT.copy()
-        st = self.request("startup", goal=self.STANCE)
+        st = self.request("startup", goal=INIT_LIFT_ARMS)  # a pose that clears the margin with the fist
         st["state"]["body_q"] = body
         st["takeover"]["legs"] = body[:12]
         rep = self.client.plan(**st)

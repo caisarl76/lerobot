@@ -24,6 +24,8 @@ from sonic_targets import ACTION_NAMES, NOMINAL_BODY
 TORSO_FRONT_X = 0.08  # torso mesh max x, pelvis frame (same as sonic_table_startup.TORSO_FRONT_X)
 LIMIT_TOL = 0.02  # a measured joint may sit this far past its limit (encoder noise at the stop)
 KINDS = ("startup", "return", "descent", "hands")
+# Fist (user 12-10), command order: index, middle and thumb_2 at 90 % of their closing end, thumb_0 and thumb_1 at 0.
+FIST_HANDS = 0.9 * np.array([0, 0, 1.75, -1.57, -1.75, -1.57, -1.75, 0, 0, -1.75, 1.57, 1.75, 1.57, 1.75], float)
 # R14: self-collision pairs allowed under body_min, each with its own floor = min over the measured poses - 0.002 m.
 # Straight-leg known poses: DEFAULT arms, sonic_table_startup.STANCE_ARMS, UNITREE_INIT_ARMS (hands open) and
 # ready_pose_261020_ep76 (its own hands); measured 2026-12-03 in the convex-hull scene_43dof model (cm: DEFAULT, STANCE,
@@ -79,10 +81,10 @@ class Limits:
     waist_tol: float = 0.1
     leg_tol: float = 0.5  # rad from nominal: a sanity bound only (user 12-04: SONIC bends legs 0.12-0.22)
     takeover_yaw_deg: float = 15.0  # user 12-04 (was 5): the planner turns its model by the measured yaw
-    feet_tol_m: float = 0.02  # feet planted (service, feet_change): inter-ankle translation vs at take-over
+    feet_tol_m: float = 0.04  # feet planted (service, feet_change): inter-ankle translation vs at take-over (user 12-10: 2 -> 4 cm)
     feet_tol_deg: float = 8.0  # and the relative yaw between the feet (user 12-09: 3 -> 8, the ~4 deg twist seen in sim is acceptable)
     hands_settled: float = 0.1
-    wall_s: float = 2.0
+    wall_s: float = 6.0  # user 12-10: 2 -> 6 s (the lift path takes 3-5 s)
     hold_s: float = 1.0
     hand_path_s: float = 1.0
     hand_table_tol: float = 0.01  # m, R15 for a "hands" path only (user 12-10: 2 mm, then 10 mm): a finger may dip
@@ -482,6 +484,8 @@ def validate(req: PlanRequest, scene: Scene, allow_v_max: float = Limits.v_max) 
         feet.append(f"relative yaw {moved_deg:.1f} deg (max {lim.feet_tol_deg:.0f} deg)")
     if feet:
         raise Refused(f"feet moved since take-over: {', '.join(feet)}: re-measure the table and restart")
+    if req.kind == "descent" and not np.abs(state.hands_cmd - FIST_HANDS).max() <= lim.hands_settled:
+        raise Refused("descent: hands not closed")
     goal = np.asarray(req.goal, float)
     hands_kind = req.kind == "hands"
     lo, hi = scene.hand_range.T if hands_kind else scene.arm_range.T
@@ -504,6 +508,10 @@ def validate(req: PlanRequest, scene: Scene, allow_v_max: float = Limits.v_max) 
         )
     q_goal = q_start.copy()
     q_goal[scene.hand_qadr if hands_kind else scene.arm_qadr] = goal
+    if req.kind == "startup":  # the lift path ends with the fist, the descent with open hands
+        q_goal[scene.hand_qadr] = FIST_HANDS
+    elif req.kind == "descent":
+        q_goal[scene.hand_qadr] = 0.0
     d_goal = scene.table_distances(q_goal)
     if (
         hands_kind
@@ -848,6 +856,129 @@ def _shortcut(scene: Scene, path: np.ndarray, limits: Limits, deadline: float) -
     return path
 
 
+LIFT_OUT_DY = 0.05  # m, out: palms sideways away from the hips
+LIFT_SPREAD = 0.05  # m, up: extra sideways spread when stuck
+LIFT_SPREADS = 3  # at most this many spreads
+LIFT_ABOVE = 0.08  # m, over-the-table height above the highest goal palm
+LIFT_SIDE_MARGIN = 0.18  # m, table distance kept in out and up (a geom already closer keeps its start distance)
+LIFT_BODY_MIN = 0.03  # m, arm/hand-body floor on the whole lift path (ALLOWED_BODY_PAIRS keep their own)
+FIST_SPLIT_DZ = 0.10  # m, the hands switch once both palms are this far above their start height
+FIST_SWEEP_PAD = 0.003  # m, the closing sweep must clear every floor by this much
+LIFT_TOL = 0.01  # m, a palm phase ends when every palm is this close to its target
+LIFT_POSTURE_STALL = 200  # IK steps without STALL_PROGRESS in the final posture phase: refuse
+LIFT_SWITCH_EVERY = 5  # IK steps between fist-switch tests (11 samples of the closing motion)
+
+
+def lift_path(
+    scene: Scene, q_low: np.ndarray, arms_high: np.ndarray, hands_high: np.ndarray, limits: Limits, deadline: float
+) -> tuple[np.ndarray, int]:
+    """User 12-10: the path from q_low (arms low, hands as in q_low) to arms_high (within GOAL_TOL) as (K, nq) rows, and
+    the row where the hands switch to hands_high. A fixed sequence of palm moves solved with mink (the _ik_problem
+    limits and freezing): out (LIFT_OUT_DY sideways), up (straight up to the highest goal palm + LIFT_ABOVE; spread
+    LIFT_SPREAD sideways when stuck, at most LIFT_SPREADS times), over (above the goal palms), down (onto them), then the
+    joint posture to arms_high. In out and up every geom keeps min(LIFT_SIDE_MARGIN, max(d_start - TABLE_TOL, margin +
+    SOLVER_PAD)) from the table, after that margin + SOLVER_PAD; arm/hand-body pairs keep LIFT_BODY_MIN throughout. The
+    hands close (switch) once both palms are FIST_SPLIT_DZ up and the whole closing motion at those arms clears every
+    floor + FIST_SWEEP_PAD (tested every LIFT_SWITCH_EVERY steps). No shortcut smoothing. Raises Refused("lift: ..." |
+    "timeout")."""
+    import mink
+
+    lim = dataclasses.replace(limits, body_min=LIFT_BODY_MIN)
+    arm_dof = scene.robot.vadr[15:29]
+    q_high = q_low.copy()
+    q_high[scene.arm_qadr] = arms_high
+    palm = scene.robot.palm
+    kin = scene.robot.kin
+
+    def palms(q):
+        kin.qpos[:] = q
+        scene._mj.mj_kinematics(scene.m, kin)
+        return {s: kin.xpos[palm[s]].mean(0).copy() for s in palm}
+
+    p_low, p_high = palms(q_low), palms(q_high)
+    z_top = max(p[2] for p in p_high.values()) + LIFT_ABOVE
+    d0 = scene.table_distances(q_low)
+    side = _ik_problem(
+        scene, q_low, lim, np.minimum(LIFT_SIDE_MARGIN, np.maximum(d0 - TABLE_TOL, lim.margin + SOLVER_PAD))
+    )
+    norm = _ik_problem(scene, q_low, lim)
+    m = side[0]
+    tasks = {
+        s: [mink.FrameTask(m.body(b).name, "body", position_cost=1.0, orientation_cost=0.0) for b in palm[s]]
+        for s in palm
+    }
+    lean = mink.PostureTask(m, cost=VIA_POSTURE_COST)
+    lean.set_target(q_high)
+    post = mink.PostureTask(m, cost=1.0)
+    post.set_target(q_high)
+    cfg = mink.Configuration(m, q_low.copy())
+    path, marks, switch = [q_low.copy()], [], []
+    h0 = q_low[scene.hand_qadr].copy()
+    floors = scene.pair_floors(lim) + FIST_SWEEP_PAD
+
+    def sweep_ok(q):
+        for f in np.linspace(0, 1, 11):
+            r = q.copy()
+            r[scene.hand_qadr] = h0 + f * (hands_high - h0)
+            if (scene.pair_distances(r) < floors).any() or scene.table_distances(r).min() < lim.margin + FIST_SWEEP_PAD:
+                return False
+        return True
+
+    def step(task_list, prob):
+        if time.monotonic() > deadline:
+            raise Refused("timeout")
+        v = mink.solve_ik(cfg, task_list, IK_DT, "daqp", limits=prob[1], constraints=prob[2])
+        q = cfg.q.copy()
+        q[scene.arm_qadr] += v[arm_dof] * IK_DT
+        if (
+            not switch
+            and len(path) % LIFT_SWITCH_EVERY == 0
+            and min(palms(q)[s][2] - p_low[s][2] for s in p_low) >= FIST_SPLIT_DZ
+            and sweep_ok(q)
+        ):
+            q[scene.hand_qadr] = hands_high
+            switch.append(len(path))
+        cfg.update(q)
+        path.append(q)
+
+    def go(name, target, prob):
+        for s in tasks:
+            for t in tasks[s]:
+                t.set_target(mink.SE3.from_translation(target[s]))
+        best, since = np.inf, 0
+        while True:
+            err = max(np.linalg.norm(cfg.data.xpos[palm[s]].mean(0) - target[s]) for s in tasks)
+            since = since + 1 if err >= best - STALL_PROGRESS else 0
+            if err < LIFT_TOL or since >= STALL_STEPS:
+                marks.append((name, len(path), round(float(err), 4)))
+                return err < LIFT_TOL
+            best = min(best, err)
+            step([*tasks["left"], *tasks["right"], lean], prob)
+
+    out = {"left": 1.0, "right": -1.0}
+    go("out", {s: p_low[s] + [0, LIFT_OUT_DY * out[s], 0] for s in tasks}, side)
+    here = {s: cfg.data.xpos[palm[s]].mean(0).copy() for s in tasks}
+    for k in range(LIFT_SPREADS + 1):
+        if go(f"up{k}", {s: np.array([here[s][0], here[s][1], z_top]) for s in tasks}, side):
+            break
+        here = {s: here[s] + [0, LIFT_SPREAD * out[s], 0] for s in tasks}
+    go("over", {s: np.array([p_high[s][0], p_high[s][1], z_top]) for s in tasks}, norm)
+    go("down", p_high, norm)
+    best, since = np.inf, 0
+    while (err := np.abs(cfg.q[scene.arm_qadr] - arms_high).max()) > GOAL_TOL:
+        if err < best - STALL_PROGRESS:
+            best, since = err, 0
+        else:
+            since += 1
+        if since >= LIFT_POSTURE_STALL:
+            raise Refused(f"lift: posture stalled at {err:.3f} rad; {marks}")
+        step([post], norm)
+    marks.append(("posture", len(path), 0.0))
+    if not switch:
+        raise Refused(f"lift: the hands never closed; {marks}")
+    return np.array(path), switch[0]
+
+
 PATH_FPS = 30  # Hz, the played path
 DENSE_HZ = 200  # verify: check rate
 DENSE_STEP = 0.005  # m, verify: largest arm/hand geom travel between two checks
@@ -1030,9 +1161,35 @@ def encode_path(arms, hands, encoder=None):
         return np.concatenate(list(parts)), report
 
 
+def _lift_plan(scene: Scene, q0, goal, kind: str, limits: Limits, deadline: float, stats: dict):
+    """arms and hands rows of a startup or descent (user 12-10): [arm segment, hands-only segment with the arms held,
+    arm segment], the segments retimed separately (the arms stop at the switch). Startup: open hands (as held) -> FIST_HANDS.
+    Descent: the lift path built from the goal (low, open) up to the start (fist, as held), reversed, then the exact start
+    prepended like solve_path's backward branch; fist -> open (zeros). stats["lift"]: phase marks and the switch row."""
+    hands0 = q0[scene.hand_qadr].copy()
+    q_low = q0.copy()
+    if kind == "descent":
+        q_low[scene.arm_qadr], q_low[scene.hand_qadr] = goal, 0.0
+        up, switch = lift_path(scene, q_low, np.clip(q0[scene.arm_qadr], *scene.arm_range.T), hands0, limits, deadline)
+        path = np.vstack([q0, up[::-1]])
+        k, h1, h2 = len(up) - switch, hands0, np.zeros(14)
+    else:
+        path, switch = lift_path(scene, q_low, goal, FIST_HANDS, limits, deadline)
+        k, h1, h2 = switch, hands0, FIST_HANDS
+    stats["lift"] = {"switch_row": int(switch), "rows": len(path)}
+    a0 = q0[scene.arm_qadr]  # IK steps may land 1e-16 past a limit: clip into the range, widened to the measured start
+    arm = np.clip(path[:, scene.arm_qadr], np.minimum(scene.arm_range[:, 0], a0), np.maximum(scene.arm_range[:, 1], a0))
+    rt = lambda p: retime(p, limits.v_max, limits.a_max, limits.hold_s, PATH_FPS)  # noqa: E731
+    a1, a2 = rt(arm[: k + 1]), rt(np.vstack([arm[k:], goal]))
+    hp = retime(np.array([h1, h2]), limits.v_max, limits.a_max, limits.hold_s, PATH_FPS, limits.hand_path_s)
+    arms = np.vstack([a1, np.tile(a1[-1], (len(hp), 1)), a2])
+    hands = np.vstack([np.tile(h1, (len(a1), 1)), hp, np.tile(h2, (len(a2), 1))])
+    return arms, hands
+
+
 def plan(req: PlanRequest, encoder=None, allow_v_max: float = Limits.v_max, gate=None) -> PlanResult:
-    """validate -> path (arm kinds: solve_path + the exact goal, hands held at hands_cmd; "hands": straight hands_cmd ->
-    goal over >= hand_path_s, arms held) -> retime -> verify -> encode (arm kinds) -> gate (if given:
+    """validate -> path ("return": solve_path + the exact goal, hands held at hands_cmd; "startup"/"descent": the lift
+    path with a hands-only segment (_lift_plan); "hands": straight hands_cmd -> goal over >= hand_path_s, arms held) -> retime -> verify -> encode (arm kinds) -> gate (if given:
     gate(req, result, encoder=encoder) -> PlanResult, e.g. closed_loop_gate.close_loop). Never raises: a refusal or any
     error gives ok=False and empty arrays. encoder: a SonicEncoder to reuse (built here when None and needed)."""
     t_start = time.monotonic()
@@ -1053,6 +1210,11 @@ def plan(req: PlanRequest, encoder=None, allow_v_max: float = Limits.v_max, gate
                 np.array([hands0, goal]), lim.v_max, lim.a_max, lim.hold_s, PATH_FPS, lim.hand_path_s
             )
             arms = np.tile(arms0, (len(hands), 1))
+        elif req.kind in ("startup", "descent"):
+            goal = np.clip(np.asarray(req.goal, float), *scene.arm_range.T)  # R9
+            t = time.monotonic()
+            arms, hands = _lift_plan(scene, q0, goal, req.kind, lim, t_start + lim.wall_s, stats)
+            stats["solve_s"] = time.monotonic() - t
         else:
             goal = np.clip(np.asarray(req.goal, float), *scene.arm_range.T)  # R9
             t = time.monotonic()
@@ -1070,6 +1232,8 @@ def plan(req: PlanRequest, encoder=None, allow_v_max: float = Limits.v_max, gate
         t = time.monotonic()
         if req.kind == "hands":
             stats.update(verify(scene, q0, arms, hands, lim, PATH_FPS, hand=True))
+        elif req.kind in ("startup", "descent"):
+            stats.update(verify(scene, q0, arms, hands, lim, PATH_FPS))
         else:
             try:
                 arms, hands = timed(path)

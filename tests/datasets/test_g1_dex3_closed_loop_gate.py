@@ -11,7 +11,7 @@ import pytest
 
 EXAMPLES = Path(__file__).parents[2] / "examples" / "g1_dex3_training"
 sys.path.insert(0, str(EXAMPLES))
-from arm_motion_planner import Limits, PlanRequest, RobotState, TableBox, Takeover  # noqa: E402
+from arm_motion_planner import FIST_HANDS, Limits, PlanRequest, RobotState, TableBox, Takeover  # noqa: E402
 
 HAS_SCENE = Path(
     f"{os.environ.get('GEAR_ROOT', '/nonexistent')}/gear_sonic/data/robot_model/model_data/g1/scene_43dof.xml"
@@ -60,6 +60,14 @@ def assert_gate_ok(case, res, label):
 
 class GateProblemTests(unittest.TestCase):
     """gate_problems alone (numpy only): clean numbers pass, any NaN fails closed."""
+
+    def test_feet_limit_4cm(self):
+        import closed_loop_gate as cg
+
+        self.assertEqual(cg.FEET_MOVED_MAX, 0.04)  # user 12-10
+        for moved, ok in ((0.035, True), (0.045, False)):
+            r = self.reached(feet_moved=np.full(20, moved))
+            self.assertEqual(not any("feet moved" in p for p in cg.gate_problems(r, Limits())), ok)
 
     def reached(self, **over):
         import closed_loop_gate as cg
@@ -128,7 +136,7 @@ class GateTests(unittest.TestCase):
         cls.stance_token = cg.pose_token(sts.STANCE_ARMS, cls.encoder)
         cls.table = TableBox.from_gap(0.15)  # outside the supported range (>= 0.20)
         cls.init_arms, _ = mip.solve_init_pose(
-            cls.table, [0.30, 0.20, 0.92], [0.30, -0.20, 0.92], np.zeros(14), Limits()
+            cls.table, [0.30, 0.20, 0.92], [0.30, -0.20, 0.92], FIST_HANDS, Limits()
         )
         cls.req = settled_request(
             "startup", sts.STANCE_ARMS, np.zeros(14), cls.init_arms, cls.table, cls.stance_token
@@ -139,8 +147,6 @@ class GateTests(unittest.TestCase):
         cls.nominal_req = nominal_request(
             "startup", sts.STANCE_ARMS, np.zeros(14), cls.init_arms, cls.table, cls.stance_token
         )
-        cls.nominal_res = amp.plan(cls.nominal_req, cls.encoder)
-        assert cls.nominal_res.ok, cls.nominal_res.reason
 
     def test_simulate_matches_check(self):
         from sonic_table_startup import Clearance, play
@@ -168,7 +174,11 @@ class GateTests(unittest.TestCase):
         )  # check's lagged number: within 1 mm except at contact bounces
 
     def test_gate_refuses_reached_contact(self):
-        reached = self.cg.simulate(self.nominal_req, self.nominal_res.tokens, self.nominal_res.hands)
+        # a straight stance -> init path (no lift path) runs into the table edge in the sim
+        arms = self.amp.retime(np.array([self.sts.STANCE_ARMS, self.init_arms]), 1.0, 4.0, 1.0)
+        hands = np.zeros((len(arms), 14))
+        tokens, _ = self.amp.encode_path(arms, hands, self.encoder)
+        reached = self.cg.simulate(self.nominal_req, tokens, hands)
         problems = self.cg.gate_problems(reached, Limits())
         text = "; ".join(problems)
         self.assertIn("reached table", text)
@@ -226,7 +236,7 @@ class GateTests(unittest.TestCase):
 
         cg, amp = self.cg, self.amp
         table = TableBox.from_gap(0.25)
-        init, _ = mip.solve_init_pose(table, [0.30, 0.20, 0.92], [0.30, -0.20, 0.92], np.zeros(14), Limits())
+        init, _ = mip.solve_init_pose(table, [0.30, 0.20, 0.92], [0.30, -0.20, 0.92], FIST_HANDS, Limits())
         req = nominal_request("startup", self.sts.STANCE_ARMS, np.zeros(14), init, table, self.stance_token)
         res = amp.plan(req, self.encoder)
         self.assertTrue(res.ok, res.reason)
@@ -252,7 +262,7 @@ class GateTests(unittest.TestCase):
 
         cg, amp = self.cg, self.amp
         table = TableBox.from_gap(gap)
-        init, _ = mip.solve_init_pose(table, [0.30, 0.20, 0.92], [0.30, -0.20, 0.92], np.zeros(14), Limits())
+        init, _ = mip.solve_init_pose(table, [0.30, 0.20, 0.92], [0.30, -0.20, 0.92], FIST_HANDS, Limits())
         up_req = settled_request(
             "startup", self.sts.STANCE_ARMS, np.zeros(14), init, table, self.stance_token
         )
@@ -268,6 +278,9 @@ class GateTests(unittest.TestCase):
             down_req = cg.request_from_reached(  # descent goal: the arms measured at the take-over (the streamer's)
                 reached, up_req, "descent", up_req.state.body_q[15:29], up.tokens[-1]
             )
+            down_req = dataclasses.replace(  # the startup ends with the fist, which the descent holds (user 12-10)
+                down_req, state=dataclasses.replace(down_req.state, hands_cmd=up.hands[-1])
+            )
             t0 = time.monotonic()
             down = amp.plan(down_req, self.encoder, gate=cg.close_loop)
             outcome.append((gap, "descent", down.ok, down.reason[:160], round(time.monotonic() - t0, 1)))
@@ -282,12 +295,6 @@ class GateTests(unittest.TestCase):
         assert_gate_ok(self, up, "startup gap 0.20")
         assert_gate_ok(self, down, "descent gap 0.20")
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="R14 (12-04 re-measure): the descent goal (STANCE arms on this chain's reached init-hold legs) puts "
-        "right_hand_thumb_1_link/0 to right_hip_roll_link/0 at 0.98 cm, under body_min 1.00 cm: a 5th pair not in "
-        "ALLOWED_BODY_PAIRS (not under body_min at any session-recording pose); adding it needs a user decision",
-    )
     def test_gated_startup_and_descent_gap25(self):
         """R23: the reached state has hand geoms inside the margin (~7.1 cm); the descent retreats up first."""
         up, down = self.startup_then_descent(0.25)

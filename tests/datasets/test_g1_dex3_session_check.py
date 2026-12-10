@@ -104,7 +104,7 @@ def test_speed_feet_tilt():
     tl = timeline()
     k = first("holding", first("startup"))
     tl["arms"][k + 10 :, 6] += 0.2  # 0.2 rad in one tick: 2 rad/s over 0.1 s
-    tl["feet"][k + 20] = 0.012
+    tl["feet"][k + 20] = 0.045  # over the 4 cm limit (user 12-10)
     tl["tilt"][k + 30] = 5.0
     tl["floor"][k + 40] = 7
     c = sts.session_criteria(tl)["criteria"]

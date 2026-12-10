@@ -31,7 +31,7 @@ TICK_HZ = 50
 # gate (spec, no tolerance beyond these)
 REACHED_TABLE_MIN = 0.015  # m, every arm, hand and finger geom
 FOOT_CONTACTS = 8
-FEET_MOVED_MAX = 0.01  # m
+FEET_MOVED_MAX = 0.04  # m (user 12-10: 1 -> 4 cm)
 TILT_MAX_DEG = 5.0  # strictly below
 REACHED_SPEED_MAX = 1.5  # rad/s, arm joints over SPEED_WINDOW_S windows
 SPEED_WINDOW_S = 0.1
@@ -374,11 +374,12 @@ def _reached_rows(r: Reached, n: int) -> np.ndarray:
     return np.column_stack([np.interp(np.arange(n), xp, fp[:, j]) for j in range(14)])
 
 
-def corrected(planned, cmd, reached_rows, arm_range, limits, fps):
+def corrected(planned, cmd, reached_rows, arm_range, limits, fps, hands=None):
     """One correction: target = cmd + planned - reached (per row), the correction smoothed over SMOOTH_ROWS and clipped
     into the joint range, then the pair (target, planned) re-timed together with retime (caps on both: the commanded
     path keeps the speed and acceleration caps; the planned path keeps its geometry, so the kinematic verify of the
-    planned path still holds, only its timing follows the commanded path). Returns (cmd, planned) at fps."""
+    planned path still holds, only its timing follows the commanded path). hands (a lift path's hand rows, user 12-10) are
+    re-timed with them. Returns (cmd, planned) at fps, plus the hand rows when hands is given."""
     from arm_motion_planner import retime
 
     c = cmd - reached_rows  # target - planned, with target = cmd + (planned - reached)
@@ -387,8 +388,11 @@ def corrected(planned, cmd, reached_rows, arm_range, limits, fps):
         [np.convolve(np.pad(c[:, j], pad, mode="edge"), k, "valid") for j in range(c.shape[1])]
     )
     target = np.clip(planned + c, *arm_range.T)
-    out = retime(np.c_[target, planned], limits.v_max, limits.a_max, limits.hold_s, fps)
-    return out[:, :14], out[:, 14:]
+    out = retime(
+        np.c_[target, planned] if hands is None else np.c_[target, planned, hands],
+        limits.v_max, limits.a_max, limits.hold_s, fps,
+    )  # fmt: skip
+    return (out[:, :14], out[:, 14:28]) if hands is None else (out[:, :14], out[:, 14:28], out[:, 28:])
 
 
 class _Attempt:
@@ -435,14 +439,14 @@ class _Attempt:
         if self.arm_range is None:
             self.arm_range = amp.Scene(self.req.table).arm_range
         try:
-            self.cmd, self.planned = corrected(
-                self.planned, self.cmd, rows, self.arm_range, self.lim, self.res.fps
+            self.cmd, self.planned, hands = corrected(
+                self.planned, self.cmd, rows, self.arm_range, self.lim, self.res.fps, self.hands
             )
         except amp.Refused as e:  # retime could not time the commanded path: stop correcting
             self.log[-1]["problems"] = problems + [f"correction: {e.reason}"]
             self.done = True
             return
-        self.hands = np.tile(self.hands[0], (len(self.cmd), 1))
+        self.hands = hands
         self.tokens, _ = amp.encode_path(self.cmd, self.hands, self.encoder)
         self.p += 1
         self.corrected = True
