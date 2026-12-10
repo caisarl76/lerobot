@@ -130,3 +130,20 @@ def test_grid_check_needs_a_release_on_lifted_and_heavy_spots(tmp_path):
     main(tmp_path)
     res = json.loads((tmp_path / "assisted_check.json").read_text())
     assert res["x1"]["pass"] is True and res["heavy5kg_x1"]["pass"] is True
+
+
+def test_grid_check_needs_an_observed_detach_and_no_reattach(tmp_path):
+    import json
+
+    from assisted_check import main
+
+    _spot(tmp_path, "x1", slice(2, 10), [1.0] * 9 + [0.0])  # opens on the last row: never seen detached
+    a = np.zeros((10, 2), bool)
+    a[2:7, 1], a[8:, 0] = True, True  # right released at 6 and detached, then the left hand welds
+    (tmp_path / "x2").mkdir()
+    np.savez(tmp_path / "x2" / "trial_000_sim.npz", det_attached=a,
+             det_bottle_low_z=np.where(np.arange(10) >= 3, 0.15, 0.0),
+             ctl_hands=_hands([1.0] * 6 + [0.0] * 4))  # fmt: skip
+    main(tmp_path)
+    res = json.loads((tmp_path / "assisted_check.json").read_text())
+    assert res["x1"]["pass"] is False and res["x2"]["pass"] is False

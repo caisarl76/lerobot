@@ -24,6 +24,14 @@ KNOCKED = ("x0.332_y-0.07", "x0.332_y-0.09")
 LIFT_M, DETACH_ROWS = 0.02, 2
 
 
+def detached(att: np.ndarray, rel: int | None) -> bool:
+    """A row with both hands free is seen within DETACH_ROWS of the release, and no weld comes back after it."""
+    if rel is None:
+        return False
+    free = np.flatnonzero(~att[rel : rel + DETACH_ROWS + 1].any(1))
+    return bool(len(free)) and not att[rel + int(free[0]) :].any()
+
+
 def spot(run: Path) -> dict:
     d = np.load(run / "trial_000_sim.npz", allow_pickle=True)
     if "det_attached" not in d.files:
@@ -44,7 +52,7 @@ def spot(run: Path) -> dict:
     rel = release_row(d["ctl_hands"], side, first)
     s.update(attach=first, lift=int(lifted[0]) if len(lifted) else None, release=rel,
              held_to_release=bool(a[first : rel if rel is not None else len(a)].all()),
-             detached_after_release=bool(rel is not None and not a[rel + DETACH_ROWS :].any()))  # fmt: skip
+             detached_after_release=detached(att, rel))  # fmt: skip
     return s
 
 
