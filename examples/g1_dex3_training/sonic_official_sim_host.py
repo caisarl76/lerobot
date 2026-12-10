@@ -12,6 +12,11 @@ With TRIALS=n (SIM=isaac, streamer in --trials n --gate-dir mode) the first sett
 (sim_trials.run_trials, tasks/handover_bottle.json): from trial next_trial(SESSION_DIR) up to n, and the stack ends on
 a redo. One stack per trial (TRIALS=i+1, a fresh GATE_DIR each) is the evaluation mode: the deploy's planner keeps its
 heading across a reset (test 4).
+NO_OBJECTS=1 with TRIALS=n (SIM=mujoco, the table-safe arm-motion deploy check, streamer in --trials n --plan-server
+--gate-dir mode): no bottle, no judge, no reset. The first settle writes settled.0 and ready.0; each ended.i is answered
+with verdict.i = success and ready.i+1. Rows also log the full qpos and, from the deploy's g1_debug, its token_state and
+planner_reference_active. GATE/phase (the streamer's current phase) is shown in the video; GATE/cut (a --debug-cut)
+stops the run 10 s after the cut instead of 5 s after GATE/done.
 Logs robot state every 20 ms with wall-clock time, the Dex3 gains the deploy sends (events.txt), and renders a video.
 Usage (in jihun/sonic-vla-sim, cwd gear_sonic_deploy): python sonic_official_sim_host.py OUT_DIR GATE_DIR
 """
@@ -41,11 +46,16 @@ from wbc_common import lag_stats, read_done  # noqa: E402 - after the SIM switch
 OUT, GATE = Path(sys.argv[1]), Path(sys.argv[2])
 # TRIALS > 0: judged trials (Isaac scene), streamer in --trials --gate-dir mode
 TRIALS = int(os.environ.get("TRIALS", "0"))
-SESSION_DIR = Path(os.environ["SESSION_DIR"]) if TRIALS else None
+NO_OBJECTS = os.environ.get("NO_OBJECTS") == "1"
+SESSION_DIR = Path(os.environ["SESSION_DIR"]) if TRIALS and not NO_OBJECTS else None
 SEED = int(os.environ.get("SEED", "0"))
-if TRIALS and SIM != "isaac":
-    raise SystemExit("TRIALS needs SIM=isaac (sim_scene has no reset_trial)")
-if TRIALS:  # the table comes from TABLE_GAP_CM, the bottle and the judge from the task: they must agree
+if NO_OBJECTS and not TRIALS:
+    raise SystemExit("NO_OBJECTS=1 needs TRIALS=n")
+if TRIALS and SIM != "isaac" and not NO_OBJECTS:
+    raise SystemExit("TRIALS needs SIM=isaac (sim_scene has no reset_trial), or NO_OBJECTS=1")
+if (
+    TRIALS and not NO_OBJECTS
+):  # the table comes from TABLE_GAP_CM, the bottle and the judge from the task: they must agree
     _task = Path(__file__).parent / "tasks" / "handover_bottle.json"
     _gap = json.loads(_task.read_text()).get("table_gap_cm")
     if _gap is None or os.environ.get("TABLE_GAP_CM") is None or float(os.environ["TABLE_GAP_CM"]) != _gap:
@@ -87,6 +97,47 @@ def reader():
 
 
 threading.Thread(target=reader, daemon=True).start()
+
+
+class DeployState:
+    """NO_OBJECTS: the deploy's newest g1_debug message (token_state, planner_reference_active), read without blocking."""
+
+    def __init__(self):
+        import zmq
+
+        self.sock = zmq.Context.instance().socket(zmq.SUB)
+        self.sock.setsockopt_string(zmq.SUBSCRIBE, "g1_debug")
+        self.sock.setsockopt(zmq.CONFLATE, 1)
+        self.sock.connect("tcp://localhost:5557")
+        self.msg = {}
+
+    def row(self) -> dict:
+        import msgpack
+        import numpy as np
+        import zmq
+
+        try:
+            self.msg = msgpack.unpackb(self.sock.recv(zmq.NOBLOCK)[len("g1_debug") :], raw=False)
+        except zmq.Again:
+            pass
+        except Exception:  # noqa: BLE001 - a malformed message keeps the previous one
+            pass
+        tok = np.asarray(self.msg.get("token_state") or [], float)
+        active = self.msg.get("planner_reference_active")
+        active = np.asarray(active if active is not None else [np.nan], float).ravel()
+        return {
+            "qpos": scene.d.qpos.copy(),
+            "token_state": tok if tok.shape == (64,) else np.full(64, np.nan),
+            "planner_active": float(active[0]) if active.size else np.nan,
+        }
+
+
+deploy_state = DeployState() if NO_OBJECTS else None
+if NO_OBJECTS:  # the analysis maps qpos columns by name
+    (OUT / "qpos_joints.json").write_text(
+        json.dumps([[scene.m.joint(j).name, int(scene.m.jnt_qposadr[j])] for j in range(scene.m.njnt)])
+    )
+trial_no, t_cut, phase_seen = 0, None, ""
 
 
 def seen(pattern):
@@ -146,12 +197,39 @@ try:
                 scene.place_bottle(SEED, [float(v) for v in xy], 0.0)
             scene.fall.armed = True
             (GATE / "settled").touch()
+            if NO_OBJECTS:
+                (GATE / "settled.0").touch()
+                (GATE / "ready.0").touch()
             scene.mark("settled -> streamer may hand off to POSE")
             scene.view["phase"] = "policy streaming (POSE mode)"
         if t_settled is not None and "gains_streaming" not in steps and t >= t_settled + 8:
             steps["gains_streaming"] = t
             log_hand_gains("while streaming")
-        if TRIALS and t_settled is not None:
+        if NO_OBJECTS and t_settled is not None:
+            from eval_session import read_ended
+
+            if (ended := read_ended(GATE, trial_no)) is not None:
+                tmp = GATE / f".verdict.{trial_no}.tmp"
+                tmp.write_text(
+                    json.dumps({"verdict": "success", "reason": "", "note": "NO_OBJECTS: not judged"})
+                )
+                tmp.replace(GATE / f"verdict.{trial_no}")
+                scene.mark(f"trial {trial_no}: ended '{ended}', verdict success (not judged)")
+                trial_no += 1
+                if trial_no < TRIALS:
+                    (GATE / f"ready.{trial_no}").touch()
+            if t_cut is None and (GATE / "cut").exists():
+                t_cut = t
+                scene.mark(f"streamer cut: {(GATE / 'cut').read_text().strip()}")
+            if t_cut is not None and t >= t_cut + 10:
+                reason, detail = "aborted", "debug cut: 10 s recorded after the cut"
+                break
+            if round(t / scene.dt) % 25 == 0:  # GATE/phase every 0.05 s of sim time: the video caption
+                with contextlib.suppress(OSError):
+                    phase_seen = (GATE / "phase").read_text().strip() or phase_seen
+                clear = scene.rec["table_clear"][-1] if scene.rec["table_clear"] else float("nan")
+                scene.view["phase"] = f"{phase_seen}  |  min table clearance {100 * clear:.1f} cm"
+        if TRIALS and not NO_OBJECTS and t_settled is not None:
             from sim_trials import run_trials
 
             task = json.loads((Path(__file__).parent / "tasks" / "handover_bottle.json").read_text())
@@ -177,13 +255,15 @@ try:
             t_done, episode_end = t, read_done(GATE)
             scene.mark(f"streamer done: {episode_end}")
             scene.view["phase"] = "streamer done"
-        if t_done is not None and t >= t_done + 5:  # keep 5 s of the planner hand-back on record
+        if (
+            t_done is not None and t_cut is None and t >= t_done + 5
+        ):  # keep 5 s of the planner hand-back on record
             reason, detail = (
                 ("completed", "") if episode_end == "completed" else ("aborted", f"streamer: {episode_end}")
             )
             break
         if t_settled is not None:
-            scene.record()
+            scene.record(**(deploy_state.row() if deploy_state is not None else {}))
             fell = scene.check_fall()
             if fell:
                 reason, detail = "fell", fell
