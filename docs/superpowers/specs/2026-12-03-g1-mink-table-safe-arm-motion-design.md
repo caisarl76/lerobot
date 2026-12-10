@@ -167,8 +167,9 @@ candidate and verifies it separately.
        geom come closer;
      - `margin` or more: normal.
    - Otherwise: refuse.
-   - A hand path uses the same rule for the finger geoms, with a 2 mm tolerance in place of 0.5 mm (user
-     2026-12-10: opening the hand at a trial end 5.6 cm from the table dipped a finger 0.5 mm and was refused).
+   - A hand path: no finger or hand geom may drop more than 10 mm under min(its running maximum, `margin`),
+     never under 0.5 cm (user 2026-12-10: 2 mm, then 10 mm; opening the hand at a trial end 5.6 cm from the table
+     dipped a finger 0.5 mm on 12-09 and 2.1 mm on 12-10, and a finger at 8.03 cm dipped to 8.00 cm).
 2. **Find a geometric path with mink.**
    - `PostureTask` to the goal, plus optional hand `FrameTask` via-points.
    - Limits: `ConfigurationLimit`, `VelocityLimit` and `CollisionAvoidanceLimit`. The pairs are arm and hand
