@@ -350,7 +350,8 @@ ARM_KINDS = ("startup", "return", "descent")
 # reference is not a joint pose the harness knows (the decoder output is a PD setpoint), so a commanded-arm model of it
 # (Commanded: linear to the take-over arms) gives false fails. It is still judged by clearance, contacts, feet, tilt and
 # reached speed.
-BOUNDARY_PHASES = tuple(f"{k} blend" for k in ARM_KINDS) + ("blend in",)
+PLAN_BLENDS = tuple(f"{k} blend" for k in ARM_KINDS)
+BOUNDARY_PHASES = PLAN_BLENDS + ("blend in",)
 GATE_TICKS = 50  # each operator gate (Enter) is pressed after 1 s
 WAIT_TICKS = 25  # 0.5 s on the rest pose before the first chunk (wait_tick)
 CHUNK_S = 2.0  # the scripted trial: one chunk, init pose -> end pose
@@ -478,7 +479,7 @@ class Commanded:
         k = p.n - 1
         if self.prev != (phase, k - 1):
             self.i, self.start = 0, p.cmd_arms.copy()
-            if phase in ("startup blend", "return blend", "descent blend") and k:
+            if phase in PLAN_BLENDS and k:
                 # a plan starts at the measured arms: its blend starts at the reached arms, not at a held command
                 # the arm never reached (the policy's last command sits up to 0.3 rad off; 12-10)
                 self.start = p.rec["qpos"][k - 1][p.robot.qadr[15:29]].copy()
@@ -631,7 +632,9 @@ def session_criteria(tl: dict) -> dict:
     each = []
     for k in starts:
         a0, a1 = k - 1, min(k - 1 + BOUNDARY_TICKS, n - 1)
-        err = float(np.abs((arms[a1] - arms[a0]) - (cmd[a1] - cmd[a0])).max())
+        # a plan blend starts at the reached arms (Commanded), not at the held command the arm may never have reached
+        c0 = arms[a0] if ph[k] in PLAN_BLENDS else cmd[a0]
+        err = float(np.abs((arms[a1] - arms[a0]) - (cmd[a1] - c0)).max())
         what = f"after {ph[k - 1]}" if ph[k - 1] in ARM_KINDS else str(ph[k])
         each.append(
             {**_where(ph, k), "boundary": what, "err_rad": round(err, 4) if np.isfinite(err) else None}

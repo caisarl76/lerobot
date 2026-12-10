@@ -159,3 +159,13 @@ def test_plan_blend_starts_at_reached_arms():
         pub.rec["cmd"].append(None)
         tr(None, None, phase)
     np.testing.assert_allclose(pub.rec["cmd"][-1], reached)  # not a step from 0.4 toward 0.1
+
+
+def test_plan_blend_after_unreached_hold_passes():
+    """The held command before a plan blend sits 0.3 rad off the still arm: no boundary error (the plan starts there)."""
+    tl = timeline()
+    k = first("startup blend")
+    tl["cmd"][first("holding") : k, 1] = 0.3  # held, never reached; the blend model starts at the reached arms (0)
+    assert sts.session_criteria(tl)["criteria"]["boundary_err_rad"]["pass"]
+    tl["arms"][k + 3 :, 1] = 0.2  # the arm itself jumps at the switch: still caught
+    assert not sts.session_criteria(tl)["criteria"]["boundary_err_rad"]["pass"]
