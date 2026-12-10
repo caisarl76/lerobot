@@ -1,0 +1,57 @@
+# WS2 (plan 2026-12-04): G1 + Dex3 bottle pick from the teleop source demos, right hand, assisted grasp (#66).
+# Fields not named below are copied from AutoData's autodata_examples/tasks/g1_pick_place.yaml.
+
+name: g1_sonic_bottle_right
+description: G1 picks the bottle from the case with the right hand and carries it to the handover pose.
+algo: dexmimicgen
+
+generation_policy:
+  name: g1_sonic_bottle_right
+  seed: 1
+  num_trials: 1000
+  guarantee_success: true
+  keep_failed: false
+  source_dataset_path: null
+  generation_path: null
+  task_name: null
+  use_skillgen: false
+  use_navigation_controller: false
+  select_src_per_subtask: false
+  select_src_per_arm: false
+  transform_first_robot_pose: false
+  interpolate_from_last_target_pose: true
+
+subtasks:
+  right:
+    # Approach, grasp and lift: object-relative; ends when the bottle is 5 cm up (grasp_right).
+    - object_ref: bottle
+      description: Approach, grasp and lift the bottle with the right hand.
+      subtask_term_signal: grasp_right
+      first_subtask_start_offset_range: [0, 0]
+      subtask_term_offset_range: [0, 0]
+      selection_strategy: nearest_neighbor_object
+      selection_strategy_kwargs:
+        nn_k: 3
+      action_noise: 0.003
+      num_interpolation_steps: 0
+      num_fixed_steps: 0
+      apply_noise_during_interpolation: false
+    # Carry to the handover pose: robot-relative (no object), to the end of the trajectory.
+    - object_ref: null
+      description: Carry the bottle to the handover pose.
+      subtask_term_offset_range: [0, 0]
+      selection_strategy: random
+      action_noise: 0.003
+      num_interpolation_steps: 3
+      num_fixed_steps: 0
+      apply_noise_during_interpolation: false
+
+  left:
+    - object_ref: null
+      description: Left arm stays near its rest pose.
+      subtask_term_offset_range: [0, 0]
+      selection_strategy: random
+      action_noise: 0.003
+      num_interpolation_steps: 0
+      num_fixed_steps: 0
+      apply_noise_during_interpolation: false
