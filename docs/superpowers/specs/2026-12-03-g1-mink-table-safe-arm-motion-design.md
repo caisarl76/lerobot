@@ -124,7 +124,8 @@ initial values, tuned by the checks:
 nominal and bends the ankles 0.17–0.22 rad to balance forward arms, and that the robot turns slowly in place
 (0.3°/s holding, 2–4° per reach; maybe a sim artifact). So:
 - the leg tolerances (0.15 rad from nominal, 0.1 rad from take-over) are replaced by a **feet-planted check**:
-  the two feet keep their take-over relation: a rotation-invariant translation between them of at most 2 cm,
+  the two feet keep their take-over relation: a rotation-invariant translation between them of at most 4 cm
+  (user 12-10; was 2 cm),
   and a relative yaw between them of at most 8° (user 12-09; was 3°: the sim showed a 4° twist after one trial,
   judged acceptable from the video) (measured separately, so one foot turning in place is a yaw,
   not a translation)
@@ -170,14 +171,14 @@ candidate and verifies it separately.
    - A hand path: no finger or hand geom may drop more than 10 mm under min(its running maximum, `margin`),
      never under 0.5 cm (user 2026-12-10: 2 mm, then 10 mm; opening the hand at a trial end 5.6 cm from the table
      dipped a finger 0.5 mm on 12-09 and 2.1 mm on 12-10, and a finger at 8.03 cm dipped to 8.00 cm).
-2. **Find a geometric path with mink.**
+2. **Find a geometric path with mink** (a "return"; startup and descent use the lift path, below).
    - `PostureTask` to the goal, plus optional hand `FrameTask` via-points.
    - Limits: `ConfigurationLimit`, `VelocityLimit` and `CollisionAvoidanceLimit`. The pairs are arm and hand
      geoms vs table, arm vs torso/legs, and left arm vs right arm.
    - Stop conditions:
      - success: within tolerance of the goal;
      - QP solver failure;
-     - an iteration cap, a wall-time cap (default 2 s), or no progress for N steps.
+     - an iteration cap, a wall-time cap (default 6 s; was 2 s, raised 12-10 because a lift path takes about 2–3 s), or no progress for N steps.
    - If it gets stuck, try a fixed short list of via-points: the hands spread at the sides behind the near
      edge, at some heights, then up over the top plus the margin.
    - If every attempt fails: refuse.
@@ -212,7 +213,7 @@ So the service checks the reached motion, not only the planned one:
    holds:
    - reached clearance at least 1.5 cm for every arm, hand and finger geom (no contact);
    - the per-pair self-collision floors;
-   - 8 foot contacts, feet moved ≤ 1 cm, tilt < 5°;
+   - 8 foot contacts, feet moved ≤ 4 cm (user 12-10; was 1 cm), tilt < 5°;
    - reached arm joint speed ≤ 1.5 rad/s.
    The 2 s warm-up hold is not judged: the gate judges from the start of the blend into the segment. If, at the
    end of the warm-up, any arm or hand geom of the sim is more than 2 cm from where it is in the measured pose,
@@ -233,6 +234,42 @@ margin a 20 cm gap passed both startup (reached 2.56 cm) and descent (4.19 cm); 
 The kinematic checks above stay as they are, on the planned path. The plan request carries the held token (64).
 Planning may take 10–20 s while the robot holds, so the RPC timeout is 40 s. Replies say whether the gate ran (`gated`); the streamer plays only gated replies. The sim is a model of the robot:
 the NVIDIA-deploy sim check (Task 8) and the robot trials judge how well it predicts.
+
+## Lift path for startup and descent (user, 2026-12-10)
+
+The closed-loop check at a 20 cm gap showed why the descent failed: the planned fingers rode the 8 cm margin in front
+of the table edge for about 4 s, and the whole robot turned 5–11° in place while the arms moved, which carried the
+right hand 7–9 cm forward into the edge. The user judged the turn a SONIC trait (and a hand pressing on the table can
+push it). So the path shape changes; the robot turn is not fought:
+- **Startup** (stance → init pose) is a fixed sequence of hand moves, solved with mink (palm `FrameTask`s, the same
+  limits and hard freezing as before), not a posture search:
+  1. *out*: both palms move 5 cm sideways out, same height (away from the hips);
+  2. *up*: palms go straight up to the over-the-table height; when stuck (joint limits), they spread another 5 cm
+     sideways and keep going, at most 3 times;
+  3. *over*: at that height, palms move to above the goal palms;
+  4. *down*: palms go straight down onto the goal palms;
+  5. *posture*: joint posture to the exact goal.
+  The over-the-table height is the highest goal palm + 8 cm. In *out* and *up* every arm/hand geom keeps 18 cm from
+  the table (a geom already closer at the start keeps its start distance); in *over*, *down* and *posture* the normal
+  `margin`. The whole lift path keeps arm/hand–body pairs ≥ 3 cm (the `ALLOWED_BODY_PAIRS` keep their own floors).
+  It is not shortcut-smoothed (that would cut the corner back toward the edge).
+- **Fingers closed (user).** The hands close to a fist (`FIST_HANDS`: index, middle and thumb_2 at 90 % of their
+  closing end, thumb_0 and thumb_1 at 0) on the way up: hand reach 14.5 → 11 cm. They close once both palms are
+  ≥ 10 cm above their start and the whole closing motion, at the arms of that moment, clears every self-collision
+  floor + 3 mm and the table margin + 3 mm (closing next to the hip sweeps a fingertip through it). While the hands
+  close, the arms hold still (arms and hands never change together). The startup ends with the fist; the hand path
+  that follows opens the hands to the init hands.
+- **Descent** (init pose → stance) is the startup path solved from the descent goal (stance arms, open hands) up to
+  the descent start (fist), then reversed: fist on the high part, the hands open with the arms held, then the low part
+  with open hands. Before the descent, a hand path closes the hands to `FIST_HANDS` at the init pose. The descent ends
+  with the hands open (`zeros`).
+- **Return** (trial end → init pose) keeps the posture search of "Planning and verification" step 2.
+- A lift path that cannot be built refuses ("lift: ..."). No fallback to the posture search.
+- Measured on the saved 20 cm requests (kinematic): table ≥ 8.7 cm; with the whole robot turned ±8° and moved 3 cm
+  forward, ≥ 8.9 cm (the posture-search paths: −1.9 cm, i.e. into the table). Closed loop: startup and descent pass at
+  full speed on the first pass, reached table ≥ 5 cm.
+- **Feet limits (user, 2026-12-10): 4 cm** for the gate ("feet moved") and for the service's feet-planted
+  translation (was 1 cm and 2 cm). The lift paths moved the sim feet 1.1–1.9 cm.
 
 ## Execution contract (streamer side)
 
@@ -311,7 +348,7 @@ token boundary. Each arm-path boundary is handled and checked on its own:
 - **Pass over the whole timeline** (initial values, reported as measured):
   - no table contact;
   - reached clearance of at least 1.5 cm (arms, hands and fingers);
-  - 8 foot contacts, and the feet do not move (≤ 1 cm);
+  - 8 foot contacts, and the feet do not move (≤ 4 cm, user 12-10);
   - tilt below 5°;
   - reached arm joint speed (over 0.1 s windows) at most 1.5 rad/s: the 1 rad/s cap plus 0.5 rad/s for
     tracking;

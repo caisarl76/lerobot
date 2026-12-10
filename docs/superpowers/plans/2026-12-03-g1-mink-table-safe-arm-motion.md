@@ -24,7 +24,7 @@
 - Tests live in `tests/datasets/test_g1_dex3_<module>.py`, in the existing style: `sys.path.insert` of `examples/g1_dex3_training`, unittest classes. Planner tests start with `pytest.importorskip("mink")` and skip if `$GEAR_ROOT` has no `scene_43dof.xml`. Client and backend tests need no mink.
 - Motor order: `body_q` has 29 values; legs = `body_q[0:12]`, waist = `body_q[12:15]`, arms = `body_q[15:29]` (left 7, then right 7). Hands: 14 Dex3 values, left 7 then right 7, in the streamer's command order. Measured `left_hand_q`/`right_hand_q` are already in command order (as `stream_backends.observation_state` uses them: right hand through `RIGHT_ORDER`); command slot i drives model joint `sonic_targets.ACTION_NAMES[14+i]`.
 - Take-over frame: fixed at the POSE switch. Origin on the floor under the pelvis, x forward along the pelvis yaw at that moment, z up. Table = box: `near_x`, `top_z`, `y`, `width`, `depth`, `thickness` (metres). `TableBox.from_gap(gap, top_z=0.80)` gives `near_x = 0.08 + gap` (`sonic_table_startup.TORSO_FRONT_X`).
-- Motion kinds: `startup`, `return`, `descent` = arm path, hands fixed at the held hand command. `hands` = hand path, arms held, token not re-encoded. Never both at once.
+- Motion kinds: `startup`, `return`, `descent` = arm path, hands fixed at the held hand command (Task 7c: startup and descent also close/open the hands in a hands-only segment with the arms held). `hands` = hand path, arms held, token not re-encoded. Never both at once.
 - Defaults from the spec:
 
   | Setting | Value |
@@ -37,12 +37,12 @@
   | speed / acceleration caps | 1.0 rad/s / 4.0 rad/s² |
   | maximum state age | 0.2 s (streamer's monotonic clock) |
   | maximum tilt | 3° |
-  | waist tolerance vs nominal | 0.1 rad; legs: sanity 0.5 rad (streamer) + feet-planted check ≤ 2 cm / 8° vs take-over (service), user 12-04, 8° user 12-09 |
+  | waist tolerance vs nominal | 0.1 rad; legs: sanity 0.5 rad (streamer) + feet-planted check ≤ 4 cm / 8° vs take-over (service; 4 cm user 12-10), user 12-04, 8° user 12-09 |
   | yaw since take-over | 15° (user 12-04; was 5°) |
   | hands settled (measured vs command) | 0.1 rad |
   | change on arrival → re-plan | any arm, hand, waist or leg joint 0.05 rad; tilt 1° |
   | re-plan tries | 3 |
-  | planning wall-time cap | 2 s |
+  | planning wall-time cap | 6 s (12-10; was 2 s) |
   | start and end holds | ≥ 1.0 s |
   | blend into an arm path | 0.5 s |
   | hand path duration | ≥ 1.0 s |
@@ -51,7 +51,7 @@
   | sender gap | ≤ 30 ms, one sender at a time |
   | path rate | 30 Hz |
 
-- Pass criteria (whole session, initial values): no table contact; reached clearance ≥ 1.5 cm (arms, hands, fingers); 8 foot contacts and feet moved ≤ 1 cm; tilt < 5°; reached arm joint speed over 0.1 s windows ≤ 1.5 rad/s; at each token boundary the reached-arm change over 0.2 s after the switch is within 0.05 rad of the commanded change; at the end of each hold the reached arms are within 0.10 rad of the goal.
+- Pass criteria (whole session, initial values): no table contact; reached clearance ≥ 1.5 cm (arms, hands, fingers); 8 foot contacts and feet moved ≤ 4 cm (user 12-10); tilt < 5°; reached arm joint speed over 0.1 s windows ≤ 1.5 rad/s; at each token boundary the reached-arm change over 0.2 s after the switch is within 0.05 rad of the commanded change; at the end of each hold the reached arms are within 0.10 rad of the goal.
 - 2 rad/s descent is only an offline candidate. No code path raises the speed at run time.
 - Never send a partial or unverified motion. With `--plan-server`, never run `finish()`'s 1 s blend to the rest pose, the `--ready-pose` paths or the table path reverse.
 - Plan service port: 5591.
@@ -351,6 +351,60 @@
 - [ ] **Step 2: Implement** per the spec "Session check update" and "Closed-loop gate" step 3–4. `Limits`: `leg_tol` 0.5, `takeover_yaw_deg` 15, new `feet_tol_m` 0.02, `feet_tol_deg` 3; drop `takeover_leg_tol`. R16 direction rules updated (stricter = smaller).
 - [ ] **Step 3: Rerun Task 7** (`session --gaps 0.20 0.25 0.30 0.15 --trials 3`) and its videos. Expected: every criterion passes at 0.20, 0.25 and 0.30.
 - [ ] **Step 4: Commit** `fix(g1-dex3): feet-planted check, 15 deg yaw, gate judges from the segment with fixed passes`
+
+### Task 7c: Lift path for startup and descent, fist hands, 4 cm feet limits (user decision 2026-12-10)
+
+Spec: "Lift path for startup and descent (user, 2026-12-10)". Working spike (all values measured there; port it, do not
+re-design): `/mnt/data/jihun/reboot-backup-20261209/lerobot-1d/lift1210/` - `lift2.py` (`build_up`, `fist`), `lift_plan.py`
+(`lift_plan`: the split, the hand segment, retime, verify), `gate.py` (closed-loop run). Gate result with
+`OUT_DY=0.05 FEET=0.04 ... gate.py none 0.18`: startup and descent pass at full speed, pass 0.
+
+**Files:** `arm_motion_planner.py`, `closed_loop_gate.py` (`FEET_MOVED_MAX`), `stream_backends.py` (`descend`, `to_init`),
+`sonic_table_startup.py` (offline `plan` export and the `session` harness: the same hand sequence), tests in
+`tests/datasets/test_g1_dex3_arm_motion_planner.py`, `..._closed_loop_gate.py`, `..._planned_motion_backend.py`,
+`..._session_check.py`.
+
+**Interfaces:**
+- Produces: `FIST_HANDS` (14, command order) = 0.9 x `[0, 0, 1.75, -1.57, -1.75, -1.57, -1.75, 0, 0, -1.75, 1.57, 1.75, 1.57, 1.75]`;
+  constants `LIFT_OUT_DY = 0.05`, `LIFT_SPREAD = 0.05`, `LIFT_SPREADS = 3`, `LIFT_ABOVE = 0.08`, `LIFT_SIDE_MARGIN = 0.18`,
+  `LIFT_BODY_MIN = 0.03`, `FIST_SPLIT_DZ = 0.10`, `FIST_SWEEP_PAD = 0.003`;
+  `lift_path(scene, q_low, arms_high, hands_high, limits, deadline) -> tuple[np.ndarray, int]` (rows (K, nq) from q_low
+  to arms_high within GOAL_TOL, and the row index where the hands switch to hands_high; raises `Refused("lift: ...")` /
+  `Refused("timeout")`);
+  `plan()` for kind "startup"/"descent" uses it (descent: solved from q0 with the goal arms and `zeros` hands, up to the
+  start arms with `FIST_HANDS`, reversed, then prefixed with the exact q0, like `solve_path`'s backward branch) and returns
+  `arms`/`hands` rows = [arm segment, hands-only segment (arms held; `retime` of [from, to] with `hand_path_s`), arm segment],
+  each arm segment retimed separately (they stop at the switch). No `_shortcut` on lift paths.
+  `stats["lift"]` = the phase marks (name, row, residual) and the switch row.
+- `Limits.feet_tol_m` 0.02 -> 0.04, `Limits.wall_s` 2.0 -> 6.0; `closed_loop_gate.FEET_MOVED_MAX` 0.01 -> 0.04.
+- `validate`: for startup/descent, the goal checks (table clearance, self-collision) use the hands the path ends with
+  (startup: `FIST_HANDS`; descent: `zeros`); a descent requires the held hands (`state.hands_cmd`) to be `FIST_HANDS`
+  within `hands_settled`, else refuse "descent: hands not closed".
+- Streamer/session sequence: to init with "startup": hands -> zeros, startup (ends with the fist), then **always**
+  hands -> init hands (even when they are zeros). "return" is unchanged. Descent: hands -> `FIST_HANDS`, then descent
+  (ends open). `sonic_table_startup.py` `plan` export and `session` follow the same sequence.
+
+- [ ] **Step 1: Failing tests**
+  - `test_fist_hands_in_range`: `FIST_HANDS` inside `Scene.hand_range`; a fist reaches less far than open hands.
+  - `test_lift_startup_turn_robust`: nominal startup at gap 0.20 (stance arms, the Task 7 init pose or `make_init_pose`
+    palms 0.30/±0.20/0.92): `plan()` ok; the path's min table distance with the whole robot turned +8 deg and -8 deg
+    about the pelvis and moved 3 cm forward is >= 0.06 m on every row (spike: 8.9 cm; posture search: -1.9 cm).
+  - `test_lift_hands_change_alone`: on a startup and a descent plan, no row where arms and hands both change; the hands
+    are open before the switch and `FIST_HANDS` after it (descent: the reverse); the last descent row has `zeros` hands.
+  - `test_lift_no_shortcut`: `_shortcut` is not called for startup/descent (patch it to raise).
+  - `test_descent_needs_fist`: a descent with open held hands refuses "descent: hands not closed".
+  - `test_feet_limits_4cm`: feet translation 3.5 cm accepted, 4.5 cm refused (service); gate `FEET_MOVED_MAX == 0.04`.
+  - backend / session tests: descend sends hands `FIST_HANDS` before the descent; to_init sends the init hands after a
+    startup even when they are zeros.
+- [ ] **Step 2: Implement** per the spec section and the interfaces above, porting the spike. Keep `solve_path` for
+  "return". Update the spike's per-geom side floor exactly: `min(LIFT_SIDE_MARGIN, max(d_start - TABLE_TOL, margin + SOLVER_PAD))`
+  in *out*/*up*, the plain `margin + SOLVER_PAD` floor after. Phase rule: a phase ends when every palm is within 1 cm of
+  its target or after 100 IK steps without 2 mm of progress; *posture* must reach `GOAL_TOL` (200 stalled steps =
+  refuse). The fist switch is tested every 5 IK steps (11 samples of the closing motion).
+- [ ] **Step 3: Verify** with the full suite (`run1210b/run.sh` pattern) and rerun the closed-loop gate on the saved
+  requests (`descent_debug_1210/dg/reqs/req02_startup.pkl`, `req10_descent.pkl`, the descent with the held hands set to
+  `FIST_HANDS`): both `ok` at full speed. Report plan times (must stay under `wall_s`).
+- [ ] **Step 4: Commit** `feat(g1-dex3): lift path for startup and descent with fist hands; feet limits 4 cm (user 12-10)`
 
 ### Task 8: NVIDIA deploy check in MuJoCo (3 trials per gap) and video
 
