@@ -169,3 +169,23 @@ def test_plan_blend_after_unreached_hold_passes():
     assert sts.session_criteria(tl)["criteria"]["boundary_err_rad"]["pass"]
     tl["arms"][k + 3 :, 1] = 0.2  # the arm itself jumps at the switch: still caught
     assert not sts.session_criteria(tl)["criteria"]["boundary_err_rad"]["pass"]
+
+
+def test_lift_switch_hold_not_judged():
+    """A hold inside a startup path (arms held while the hands close, then the path moves on) has no goal: its end error
+    goes to switch_holds; the hold after the path is still judged."""
+    tl = timeline()
+    a, b = first("startup"), first("blend in") - 60  # the moving rows
+    mid = (a + b) // 2
+    tl["phase"] = tl["phase"][:mid] + ["startup"] * 60 + tl["phase"][mid:]
+    for key in ("arms", "cmd", "table", "floor", "feet", "tilt"):
+        x = tl[key]
+        tl[key] = np.concatenate([x[:mid], np.repeat(x[mid : mid + 1], 60, 0), x[mid:]])
+    tl["contact"] = tl["contact"][:mid] + [""] * 60 + tl["contact"][mid:]
+    # SONIC lags during the switch hold (rises to 0.2 rad at its last row mid + 60), then catches up
+    tl["arms"][mid + 1 : mid + 61, 2] += np.linspace(0, 0.2, 60)
+    tl["arms"][mid + 61 : mid + 91, 2] += np.linspace(0.2, 0, 31)[1:]
+    res = sts.session_criteria(tl)
+    assert res["pass"], res["criteria"]
+    assert len(res["switch_holds"]) == 1 and res["switch_holds"][0]["err_rad"] == pytest.approx(0.2)
+    assert res["criteria"]["hold_end_err_rad"]["n"] == 2

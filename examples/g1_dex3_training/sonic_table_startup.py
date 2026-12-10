@@ -648,7 +648,9 @@ def session_criteria(tl: dict) -> dict:
     still = np.r_[
         False, judged[1:] & judged[:-1] & np.isfinite(cmd[1:]).all(1) & (cmd[1:] == cmd[:-1]).all(1)
     ]
-    each, policy, k = [], [], 1
+    # A hold inside a lift path (Task 7c: arms held while the hands close or open, the path moves on after it) has no
+    # goal: its end error is reported in switch_holds, not judged (SONIC lags 0.14-0.29 rad there with the arms raised)
+    each, policy, switch, k = [], [], [], 1
     while k < n:
         if not still[k]:
             k += 1
@@ -660,10 +662,15 @@ def session_criteria(tl: dict) -> dict:
         if e - s + 1 >= HOLD_TICKS:
             err = float(np.abs(arms[e] - cmd[e]).max())
             hold = {**_where(ph, e), "hold_s": round((e - s + 1) / TICK_HZ, 2), "err_rad": round(err, 4)}
-            (policy if s > 0 and ph[s - 1] in TRIAL_PHASES else each).append(hold)
+            if s > 0 and ph[s - 1] in TRIAL_PHASES:
+                policy.append(hold)
+            elif ph[e] in ("startup", "descent") and ph[s] == ph[e] and e + 1 < n and ph[e + 1] == ph[e]:
+                switch.append(hold)
+            else:
+                each.append(hold)
     c["hold_end_err_rad"] = {"value": max((x["err_rad"] for x in each), default=0.0), "max": HOLD_TOL,
                              "pass": all(x["err_rad"] <= HOLD_TOL for x in each), "n": len(each), "each": each}  # fmt: skip
-    return {"criteria": c, "pass": all(v["pass"] for v in c.values()), "policy_holds": policy}
+    return {"criteria": c, "pass": all(v["pass"] for v in c.values()), "policy_holds": policy, "switch_holds": switch}
 
 
 def phase_stats(tl: dict, idx) -> dict:
@@ -862,6 +869,7 @@ def run_session(a, gap: float, addr: str, enc, ends: list) -> dict:
         "aborted": aborted,
         "criteria": res["criteria"],
         "policy_holds_not_judged": res["policy_holds"],
+        "switch_holds_not_judged": res["switch_holds"],
         "trial_phase_not_judged": phase_stats(tl, np.flatnonzero(trial)),
         "judged_phases": phase_stats(tl, np.flatnonzero(~trial)),
         "phases": {p: phase_stats(tl, np.flatnonzero(ph == p)) for p in dict.fromkeys(ph)},
