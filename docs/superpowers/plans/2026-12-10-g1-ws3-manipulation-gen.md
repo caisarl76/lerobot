@@ -372,7 +372,7 @@ def test_replay_report_separates_label_integrity_from_reproduction():
     assert weld["labels_identical"] and not weld["weld_identical"] and not weld["pass"]
 ```
 
-- [ ] **Step 2: Run them to verify they fail** — `... -k "applied_hands or cause_of or summarize or replay_report"`;
+- [ ] **Step 2: Run them to verify they fail** — `... -k "time_axis or applied_hands or cause_of or summarize or replay_report"`;
   Expected: FAIL (no `ws3_gen`).
 
 - [ ] **Step 3: Implement `ws3_gen.py`**
