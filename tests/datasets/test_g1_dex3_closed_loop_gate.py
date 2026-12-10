@@ -11,7 +11,7 @@ import pytest
 
 EXAMPLES = Path(__file__).parents[2] / "examples" / "g1_dex3_training"
 sys.path.insert(0, str(EXAMPLES))
-from arm_motion_planner import FIST_HANDS, Limits, PlanRequest, RobotState, TableBox, Takeover  # noqa: E402
+from arm_motion_planner import Limits, PlanRequest, RobotState, TableBox, Takeover  # noqa: E402
 
 HAS_SCENE = Path(
     f"{os.environ.get('GEAR_ROOT', '/nonexistent')}/gear_sonic/data/robot_model/model_data/g1/scene_43dof.xml"
@@ -136,7 +136,7 @@ class GateTests(unittest.TestCase):
         cls.stance_token = cg.pose_token(sts.STANCE_ARMS, cls.encoder)
         cls.table = TableBox.from_gap(0.15)  # outside the supported range (>= 0.20)
         cls.init_arms, _ = mip.solve_init_pose(
-            cls.table, [0.30, 0.20, 0.92], [0.30, -0.20, 0.92], FIST_HANDS, Limits()
+            cls.table, [0.30, 0.20, 0.95], [0.30, -0.20, 0.95], np.zeros(14), Limits()
         )
         cls.req = settled_request(
             "startup", sts.STANCE_ARMS, np.zeros(14), cls.init_arms, cls.table, cls.stance_token
@@ -224,6 +224,38 @@ class GateTests(unittest.TestCase):
         # every pass fails: all four ran, in order
         self.assertEqual([x[:2] for x in sims(base)], [(False, 0), (False, 1), (True, 0), (True, 1)])
 
+    def assert_lift_structure(self, arms, hands, label):
+        """No row where the arms and the hands both change (the check of sonic_table_startup.plan's export), the hands
+        move between the same two hand sets as planned, and the arms move before and after them."""
+        arm_moves = np.abs(np.diff(arms, axis=0)).max(1) > 0
+        hand_moves = np.abs(np.diff(hands, axis=0)).max(1) > 0
+        self.assertFalse((arm_moves & hand_moves).any(), label)
+        k = np.flatnonzero(hand_moves)
+        self.assertTrue(len(k) and arm_moves[: k[0]].any() and arm_moves[k[-1] + 1 :].any(), label)
+        np.testing.assert_array_equal(hands[0], self.res.hands[0], label)
+        np.testing.assert_array_equal(hands[-1], self.res.hands[-1], label)
+
+    def test_correction_and_half_speed_keep_the_lift_structure(self):
+        """User 12-10 ruling: corrected() and half_speed_result() re-time a lift plan per segment (arms stop at the
+        switch, the hands move alone), never arms and hands together."""
+        cg, amp, req, res = self.cg, self.amp, self.req, self.res
+        n = len(res.arms)
+        reached = res.arms + 0.03 * np.sin(np.arange(n) / 7.0)[:, None]  # a reached offset that varies along the path
+        cmd, planned, hands = cg.corrected(
+            res.arms, res.arms, reached, amp.Scene(req.table).arm_range, req.limits, res.fps, res.hands
+        )
+        self.assertGreater(np.abs(cmd - planned).max(), 0.005)  # a real correction
+        self.assert_lift_structure(cmd, hands, "commanded")
+        self.assert_lift_structure(planned, hands, "planned")
+        self.assertLessEqual(np.abs(np.diff(cmd, axis=0)).max() * res.fps, req.limits.v_max)
+        lim = dataclasses.replace(req.limits, v_max=0.5, a_max=2.0)
+        slow = cg.half_speed_result(req, res, lim, self.encoder)
+        self.assertTrue(slow.ok, slow.reason)
+        self.assert_lift_structure(slow.arms, slow.hands, "half speed")
+        self.assertEqual(slow.tokens.shape, (len(slow.arms), 64))
+        self.assertGreater(len(slow.arms), 1.2 * n)
+        self.assertLessEqual(slow.stats["max_speed"], 0.5)
+
     def test_gate_backstop_refuses_time(self):
         out = self.cg.close_loop(self.req, self.res, encoder=self.encoder, backstop_s=0.0)
         self.assertFalse(out.ok)
@@ -236,7 +268,7 @@ class GateTests(unittest.TestCase):
 
         cg, amp = self.cg, self.amp
         table = TableBox.from_gap(0.25)
-        init, _ = mip.solve_init_pose(table, [0.30, 0.20, 0.92], [0.30, -0.20, 0.92], FIST_HANDS, Limits())
+        init, _ = mip.solve_init_pose(table, [0.30, 0.20, 0.95], [0.30, -0.20, 0.95], np.zeros(14), Limits())
         req = nominal_request("startup", self.sts.STANCE_ARMS, np.zeros(14), init, table, self.stance_token)
         res = amp.plan(req, self.encoder)
         self.assertTrue(res.ok, res.reason)
@@ -256,13 +288,13 @@ class GateTests(unittest.TestCase):
         self.assertLess(err1, err0)
 
     def startup_then_descent(self, gap):
-        """Gated startup to an init pose with the palms at (0.30, +-0.20, 0.92) m, then the gated descent requested from
+        """Gated startup to an init pose with the palms at (0.30, +-0.20, 0.95) m, then the gated descent requested from
         the reached sim state after the accepted startup (D2; take-over from the measured state at the path start)."""
         import make_init_pose as mip
 
         cg, amp = self.cg, self.amp
         table = TableBox.from_gap(gap)
-        init, _ = mip.solve_init_pose(table, [0.30, 0.20, 0.92], [0.30, -0.20, 0.92], FIST_HANDS, Limits())
+        init, _ = mip.solve_init_pose(table, [0.30, 0.20, 0.95], [0.30, -0.20, 0.95], np.zeros(14), Limits())
         up_req = settled_request(
             "startup", self.sts.STANCE_ARMS, np.zeros(14), init, table, self.stance_token
         )
@@ -296,7 +328,7 @@ class GateTests(unittest.TestCase):
         assert_gate_ok(self, down, "descent gap 0.20")
 
     def test_gated_startup_and_descent_gap25(self):
-        """R23: the reached state has hand geoms inside the margin (~7.1 cm); the descent retreats up first."""
+        """The reached state may have hand geoms inside the margin (~7.1 cm): the descent retreats up first, then lifts."""
         up, down = self.startup_then_descent(0.25)
         assert_gate_ok(self, up, "startup gap 0.25")
         assert_gate_ok(self, down, "descent gap 0.25")

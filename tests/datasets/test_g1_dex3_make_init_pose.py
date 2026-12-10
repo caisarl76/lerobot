@@ -70,19 +70,27 @@ class InitPoseTests(unittest.TestCase):
 
     def test_init_pose_reaches_targets(self):
         table = TableBox.from_gap(0.20)
-        # 12 cm above the top: with open hands and the 8 cm margin (+ SOLVER_PAD), 0.92 m is the lowest palm height
-        # that is reached (0.88 m is refused, next test)
-        left, right = np.array([0.30, 0.20, 0.92]), np.array([0.30, -0.20, 0.92])
+        # 15 cm above the top: clears the 8 cm margin with open hands and with the fist (0.92 m clears it with open
+        # hands only, see test_init_pose_must_clear_with_the_fist; 0.88 m is refused, next test)
+        left, right = np.array([0.30, 0.20, 0.95]), np.array([0.30, -0.20, 0.95])
         hands = np.zeros(14)
         arms, err = self.mip.solve_init_pose(table, left, right, hands, Limits())
         self.assertLessEqual(err, 0.01)
         scene, q = self.scene_q(table, arms, hands)
         self.assertGreaterEqual(scene.clearances(q)[0], Limits().margin)
         self.assertIsNone(scene.self_collision(q, Limits()))
+        fist = self.mip.check_pose(scene, arms, hands, Limits())["table_min_fist_m"]
+        self.assertGreaterEqual(fist, Limits().margin)
         scene.robot.kin.qpos[:] = q
         scene._mj.mj_kinematics(scene.m, scene.robot.kin)
         palms = scene.robot.palms(scene.robot.kin)
         self.assertLessEqual(np.linalg.norm(palms - [left, right], axis=1).max(), 0.01)
+
+    def test_init_pose_must_clear_with_the_fist(self):
+        """User 12-10: open hands at 0.92 m clear the margin (8.2 cm) but the fist does not (5.7 cm): refused."""
+        table = TableBox.from_gap(0.20)
+        with self.assertRaisesRegex(Refused, "with the fist hands: goal clearance"):
+            self.mip.solve_init_pose(table, [0.30, 0.20, 0.92], [0.30, -0.20, 0.92], np.zeros(14), Limits())
 
     def test_init_pose_refuses_target_in_table(self):
         table = TableBox.from_gap(0.20)

@@ -175,7 +175,7 @@ def rig(tmp_path, monkeypatch):
         state.backend = be
         be.make_client = lambda: client
         be.takeover = Takeover.from_msg(state.msg)
-        be.stance_arms = state.msg["body_q"][15:29].copy()
+        be.stance_arms = state.msg["body_q"][15:29] - 0.5  # the arms are away from the stance (descend plans)
         be.last_sent, be.last_hands, be.pose, be.planner = TOKEN0.copy(), CLOSED.copy(), True, PLANNER
         be.rest_token, be.rest_hands = TOKEN0.copy(), CLOSED.copy()
         monkeypatch.setattr(sb, "enter_pressed", operator(*actions))
@@ -352,6 +352,21 @@ def test_cleanup_never_uses_unverified_moves(rig):
     poses = [e for e in cleanup if e["token"] is not None]
     assert poses[-1]["phase"] == "handback blend" and np.allclose(poses[-1]["token"], PLANNER)
     assert cleanup[-1]["msg"] == sb.command_message(start=True, planner=True) and not be.pose
+
+
+def test_descend_from_the_stance_sends_no_fist_and_no_descent(rig):
+    client = FakeClient()
+    be, pub, state = rig(client, ("enter", 0.0))
+    be.stance_arms = state.msg["body_q"][15:29].copy()  # measured arms = the stance
+    be.descend()
+    assert [c["kind"] for c in client.calls] == ["hands"] and np.allclose(client.calls[0]["goal"], 0)  # held hands closed
+    assert "handback blend" in {e["phase"] for e in pub.log} and not be.pose
+    client = FakeClient()
+    be, pub, state = rig(client, ("enter", 0.0))
+    be.stance_arms = state.msg["body_q"][15:29].copy()
+    be.last_hands = np.zeros(14)  # hands already open: nothing planned at all
+    be.descend()
+    assert client.calls == [] and "handback blend" in {e["phase"] for e in pub.log}
 
 
 def test_startup_sends_init_hands_even_when_zero(rig, tmp_path):

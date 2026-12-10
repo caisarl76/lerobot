@@ -239,7 +239,7 @@ class ServiceTests(unittest.TestCase):
         rep = self.client.plan(**st)
         self.assertTrue(rep["ok"], rep["reason"])
         self.assertEqual(rep["tokens"].shape[1], 64)
-        self.assertLess(time.monotonic() - t0, 6.0)
+        self.assertLess(time.monotonic() - t0, 15.0)
 
     def test_allow_v_max_passed_to_planner(self):
         import arm_motion_service as svc

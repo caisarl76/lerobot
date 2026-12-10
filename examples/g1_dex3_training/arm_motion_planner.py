@@ -870,7 +870,13 @@ LIFT_SWITCH_EVERY = 5  # IK steps between fist-switch tests (11 samples of the c
 
 
 def lift_path(
-    scene: Scene, q_low: np.ndarray, arms_high: np.ndarray, hands_high: np.ndarray, limits: Limits, deadline: float
+    scene: Scene,
+    q_low: np.ndarray,
+    arms_high: np.ndarray,
+    hands_high: np.ndarray,
+    limits: Limits,
+    deadline: float,
+    marks: list | None = None,
 ) -> tuple[np.ndarray, int]:
     """User 12-10: the path from q_low (arms low, hands as in q_low) to arms_high (within GOAL_TOL) as (K, nq) rows, and
     the row where the hands switch to hands_high. A fixed sequence of palm moves solved with mink (the _ik_problem
@@ -879,11 +885,12 @@ def lift_path(
     joint posture to arms_high. In out and up every geom keeps min(LIFT_SIDE_MARGIN, max(d_start - TABLE_TOL, margin +
     SOLVER_PAD)) from the table, after that margin + SOLVER_PAD; arm/hand-body pairs keep LIFT_BODY_MIN throughout. The
     hands close (switch) once both palms are FIST_SPLIT_DZ up and the whole closing motion at those arms clears every
-    floor + FIST_SWEEP_PAD (tested every LIFT_SWITCH_EVERY steps). No shortcut smoothing. Raises Refused("lift: ..." |
+    floor + FIST_SWEEP_PAD (tested every LIFT_SWITCH_EVERY steps). marks (if given) is filled with the phase marks
+    (name, row, residual m). No shortcut smoothing. Raises Refused("lift: ..." |
     "timeout")."""
     import mink
 
-    lim = dataclasses.replace(limits, body_min=LIFT_BODY_MIN)
+    lim = dataclasses.replace(limits, body_min=max(limits.body_min, LIFT_BODY_MIN))
     arm_dof = scene.robot.vadr[15:29]
     q_high = q_low.copy()
     q_high[scene.arm_qadr] = arms_high
@@ -912,7 +919,8 @@ def lift_path(
     post = mink.PostureTask(m, cost=1.0)
     post.set_target(q_high)
     cfg = mink.Configuration(m, q_low.copy())
-    path, marks, switch = [q_low.copy()], [], []
+    path, switch = [q_low.copy()], []
+    marks = [] if marks is None else marks
     h0 = q_low[scene.hand_qadr].copy()
     floors = scene.pair_floors(lim) + FIST_SWEEP_PAD
 
@@ -1162,26 +1170,37 @@ def encode_path(arms, hands, encoder=None):
 
 
 def _lift_plan(scene: Scene, q0, goal, kind: str, limits: Limits, deadline: float, stats: dict):
-    """arms and hands rows of a startup or descent (user 12-10): [arm segment, hands-only segment with the arms held,
-    arm segment], the segments retimed separately (the arms stop at the switch). Startup: open hands (as held) -> FIST_HANDS.
+    """arms and hands rows of a startup or descent (user 12-10): [arm segment, hands-only segment with the arms held, arm
+    segment], the segments retimed separately (the arms stop at the switch). Startup: open hands (as held) -> FIST_HANDS.
     Descent: the lift path built from the goal (low, open) up to the start (fist, as held), reversed, then the exact start
-    prepended like solve_path's backward branch; fist -> open (zeros). stats["lift"]: phase marks and the switch row."""
+    prepended like solve_path's backward branch; fist -> open (zeros). A descent whose start has a table geom under
+    margin + SOLVER_PAD (a trial-end cleanup) first retreats straight up (_retreat, as solve_path does) and the lift path
+    runs from the retreat end; the two are joined and verified as one path. stats["lift"]: the phase marks (name, row,
+    residual; rows of the path as built, a descent upward from the goal), "switch_path_row" (the same, in the played
+    path before re-timing) and "switch_row" (the first row of the hands-only segment in the played arms/hands)."""
     hands0 = q0[scene.hand_qadr].copy()
+    marks = []
     q_low = q0.copy()
     if kind == "descent":
+        pre = q0[None]
+        if not (scene.table_distances(q0) >= limits.margin + SOLVER_PAD).all():
+            pre = _retreat(scene, q0, limits, deadline)
+        q_start = pre[-1]
         q_low[scene.arm_qadr], q_low[scene.hand_qadr] = goal, 0.0
-        up, switch = lift_path(scene, q_low, np.clip(q0[scene.arm_qadr], *scene.arm_range.T), hands0, limits, deadline)
-        path = np.vstack([q0, up[::-1]])
-        k, h1, h2 = len(up) - switch, hands0, np.zeros(14)
+        up, switch = lift_path(
+            scene, q_low, np.clip(q_start[scene.arm_qadr], *scene.arm_range.T), hands0, limits, deadline, marks
+        )
+        path = np.vstack([pre, up[::-1]])
+        k, h1, h2 = len(pre) + len(up) - 1 - switch, hands0, np.zeros(14)
     else:
-        path, switch = lift_path(scene, q_low, goal, FIST_HANDS, limits, deadline)
+        path, switch = lift_path(scene, q_low, goal, FIST_HANDS, limits, deadline, marks)
         k, h1, h2 = switch, hands0, FIST_HANDS
-    stats["lift"] = {"switch_row": int(switch), "rows": len(path)}
     a0 = q0[scene.arm_qadr]  # IK steps may land 1e-16 past a limit: clip into the range, widened to the measured start
     arm = np.clip(path[:, scene.arm_qadr], np.minimum(scene.arm_range[:, 0], a0), np.maximum(scene.arm_range[:, 1], a0))
     rt = lambda p: retime(p, limits.v_max, limits.a_max, limits.hold_s, PATH_FPS)  # noqa: E731
     a1, a2 = rt(arm[: k + 1]), rt(np.vstack([arm[k:], goal]))
     hp = retime(np.array([h1, h2]), limits.v_max, limits.a_max, limits.hold_s, PATH_FPS, limits.hand_path_s)
+    stats["lift"] = {"marks": marks, "switch_path_row": int(k), "switch_row": len(a1), "rows": len(path)}
     arms = np.vstack([a1, np.tile(a1[-1], (len(hp), 1)), a2])
     hands = np.vstack([np.tile(h1, (len(a1), 1)), hp, np.tile(h2, (len(a2), 1))])
     return arms, hands
@@ -1218,7 +1237,7 @@ def plan(req: PlanRequest, encoder=None, allow_v_max: float = Limits.v_max, gate
         else:
             goal = np.clip(np.asarray(req.goal, float), *scene.arm_range.T)  # R9
             t = time.monotonic()
-            path = solve_path(scene, q0, goal, lim, info=stats, backward_first=req.kind == "descent")
+            path = solve_path(scene, q0, goal, lim, info=stats)
             raw = stats.pop("unsmoothed")
             stats["solve_s"] = time.monotonic() - t
 

@@ -43,7 +43,7 @@ CORRECTIONS = 1  # correction passes per speed: pass 0 + pass 1 at full speed, t
 # gap 0.20, every pass run: plan 2.9 s, passes 6.6 / 7.1 / 8.1 / 9.3 s (0.4 s wall per simulated s), re-time 1.7 s:
 # the 4th pass ends at 37.2 s (predicted 36.0 s)
 BACKSTOP_S = 37.0
-HALF_RETIME_S = 2.0  # s, predicted half_speed_result time (measured 1.5-1.7 s)
+HALF_RETIME_S = 3.0  # s, predicted half_speed_result time (measured 1.5-1.7 s, a lift plan 2.5 s: 12-10)
 MISMATCH_M = 0.02  # m: an arm/hand geom this far from the measured pose at the warm-up end -> "sim mismatch"
 DECODER_THREADS = 4
 
@@ -374,12 +374,38 @@ def _reached_rows(r: Reached, n: int) -> np.ndarray:
     return np.column_stack([np.interp(np.arange(n), xp, fp[:, j]) for j in range(14)])
 
 
+def retime_lift(x, hands, limits, fps, hand_rows=None):
+    """Re-time a lift path (startup or descent, user 12-10) segment by segment, keeping its structure [arm segment,
+    hands-only segment with the arms held, arm segment]: split at the hands-only rows (first row where the hands change
+    to the row where they stop), re-time each arm segment on its own (the arms stop at the switch), keep the hands as
+    hand_rows (the planned rows k0..k1) or, when None, re-time them straight from the first to the last hands with
+    hand_path_s. x: [n, m] arm columns, constant over the hands-only rows. Returns (x, hands) at fps: no row where
+    both change."""
+    from arm_motion_planner import retime
+
+    x, hands = np.asarray(x, float), np.asarray(hands, float)
+    change = np.flatnonzero(np.abs(np.diff(hands, axis=0)).max(1) > 0)
+    k0, k1 = int(change[0]), int(change[-1]) + 1
+    a1 = retime(x[: k0 + 1], limits.v_max, limits.a_max, limits.hold_s, fps)
+    a2 = retime(x[k1:], limits.v_max, limits.a_max, limits.hold_s, fps)
+    if hand_rows is None:
+        hand_rows = retime(
+            np.array([hands[k0], hands[k1]]), limits.v_max, limits.a_max, limits.hold_s, fps, limits.hand_path_s
+        )
+    return (
+        np.vstack([a1, np.tile(a1[-1], (len(hand_rows), 1)), a2]),
+        np.vstack([np.tile(hands[k0], (len(a1), 1)), hand_rows, np.tile(hands[k1], (len(a2), 1))]),
+    )
+
+
 def corrected(planned, cmd, reached_rows, arm_range, limits, fps, hands=None):
     """One correction: target = cmd + planned - reached (per row), the correction smoothed over SMOOTH_ROWS and clipped
     into the joint range, then the pair (target, planned) re-timed together with retime (caps on both: the commanded
     path keeps the speed and acceleration caps; the planned path keeps its geometry, so the kinematic verify of the
-    planned path still holds, only its timing follows the commanded path). hands (a lift path's hand rows, user 12-10) are
-    re-timed with them. Returns (cmd, planned) at fps, plus the hand rows when hands is given."""
+    planned path still holds, only its timing follows the commanded path). hands (the planned hand rows): for a lift path
+    (hands that change) the pair is re-timed per segment (retime_lift: the commanded arms are held over the hands-only
+    rows at their value at the switch, the hand rows stay as planned); otherwise they stay constant. Returns (cmd,
+    planned) at fps, plus the hand rows when hands is given."""
     from arm_motion_planner import retime
 
     c = cmd - reached_rows  # target - planned, with target = cmd + (planned - reached)
@@ -388,11 +414,18 @@ def corrected(planned, cmd, reached_rows, arm_range, limits, fps, hands=None):
         [np.convolve(np.pad(c[:, j], pad, mode="edge"), k, "valid") for j in range(c.shape[1])]
     )
     target = np.clip(planned + c, *arm_range.T)
-    out = retime(
-        np.c_[target, planned] if hands is None else np.c_[target, planned, hands],
-        limits.v_max, limits.a_max, limits.hold_s, fps,
-    )  # fmt: skip
-    return (out[:, :14], out[:, 14:28]) if hands is None else (out[:, :14], out[:, 14:28], out[:, 28:])
+    if hands is None:
+        out = retime(np.c_[target, planned], limits.v_max, limits.a_max, limits.hold_s, fps)
+        return out[:, :14], out[:, 14:]
+    hands = np.asarray(hands, float)
+    change = np.flatnonzero(np.abs(np.diff(hands, axis=0)).max(1) > 0)
+    if not len(change):
+        out = retime(np.c_[target, planned], limits.v_max, limits.a_max, limits.hold_s, fps)
+        return out[:, :14], out[:, 14:], np.tile(hands[0], (len(out), 1))
+    k0, k1 = int(change[0]), int(change[-1]) + 1
+    target[k0 : k1 + 1] = target[k0]  # the commanded arms are held while the hands move
+    out, hand_rows = retime_lift(np.c_[target, planned], hands, limits, fps, hands[k0 : k1 + 1])
+    return out[:, :14], out[:, 14:], hand_rows
 
 
 class _Attempt:
@@ -463,8 +496,11 @@ def half_speed_result(req, result, lim, encoder):
         scene = amp.Scene(req.table)
         q0 = scene.set_state(req.state, req.takeover)
         min_s = lim.hand_path_s if req.kind == "hands" else 0.0
-        x = amp.retime(np.c_[result.arms, result.hands], lim.v_max, lim.a_max, lim.hold_s, result.fps, min_s)
-        arms, hands = x[:, :14], x[:, 14:]
+        if req.kind in ("startup", "descent"):  # per segment: the arms stop at the switch, the hands move alone
+            arms, hands = retime_lift(result.arms, result.hands, lim, result.fps)
+        else:
+            x = amp.retime(np.c_[result.arms, result.hands], lim.v_max, lim.a_max, lim.hold_s, result.fps, min_s)
+            arms, hands = x[:, :14], x[:, 14:]
         stats = dict(result.stats)
         stats.update(amp.verify(scene, q0, arms, hands, lim, result.fps, hand=req.kind == "hands"))
         tokens = np.zeros((0, 64), np.float32)
@@ -535,14 +571,14 @@ def close_loop(
         in_time = play(full)
         win = full if full.ok else None
         slow = None
-        # the half-speed path is at most ~2x as long: no re-time when its first pass cannot end in time
+        # no re-time when it cannot end in time; play(slow) then checks its first pass with the real half-speed row count
         if (
             win is None
             and half_speed
             and in_time
             and not full.mismatch
             and full.reached is not None
-            and not late(HALF_RETIME_S + rate[0] * sim_seconds(2 * len(result.hands)), True, 0)
+            and not late(HALF_RETIME_S, True, 0)
         ):
             lim = dataclasses.replace(req.limits, v_max=req.limits.v_max / 2, a_max=req.limits.a_max / 2)
             planned_slow = half_speed_result(req, result, lim, encoder)

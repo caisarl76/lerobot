@@ -14,11 +14,12 @@ OSMesa; a warning if neither works). sonic_table_startup.py plan --init-pose and
 load_init_pose (numpy only).
 
 Planning margin 8 cm (user 2026-12-04): the supported table gap is 0.20 m or more, and the palms need to be at 0.92 m
-or higher for an 0.80 m top (lower targets are refused: the hand hulls cannot keep the margin).
+or higher for an 0.80 m top (lower targets are refused: the hand hulls cannot keep the margin). The pose must clear the
+margin with the fist (FIST_HANDS) as well as with its own hands (lift path, user 12-10); 0.95 m is safer for open hands.
 
 Usage: make_init_pose.py OUT.npz --gap G [--top-z Z] --left X Y Z --right X Y Z [--hands-from READY.npz]
        make_init_pose.py OUT.npz --gap G [--top-z Z] --from-ready READY.npz
-  e.g. make_init_pose.py init_gap20.npz --gap 0.20 --left 0.30 0.20 0.92 --right 0.30 -0.20 0.92
+  e.g. make_init_pose.py init_gap20.npz --gap 0.20 --left 0.30 0.20 0.95 --right 0.30 -0.20 0.95
 """
 
 from __future__ import annotations
@@ -68,14 +69,25 @@ def _nominal(scene, arms, hands):
 
 
 def check_pose(scene, arms, hands, limits) -> dict:
-    """validate the pose as a goal (start = goal = the pose): table >= margin, self floors, joint limits. Raises
-    Refused. Returns its clearances (metres)."""
-    from arm_motion_planner import PlanRequest, validate
+    """validate the pose as a goal (start = goal = the pose): table >= margin, self floors, joint limits, with the init
+    hands and also with FIST_HANDS (the startup ends with the fist and the descent starts with it, user 12-10). Raises
+    Refused. Returns its clearances (metres) with the init hands, and table_min_fist_m with the fist."""
+    from arm_motion_planner import FIST_HANDS, PlanRequest, Refused, validate
 
     state, takeover, q = _nominal(scene, arms, hands)
     validate(PlanRequest(0, "return", state, np.asarray(arms, float), scene.table, takeover, limits), scene)
     table, body, arm_arm = scene.clearances(q)
-    return {"table_min_m": float(table), "body_min_m": float(body), "arm_arm_min_m": float(arm_arm)}
+    fist_state, _, q_fist = _nominal(scene, arms, FIST_HANDS)
+    try:
+        validate(PlanRequest(0, "startup", fist_state, np.asarray(arms, float), scene.table, takeover, limits), scene)
+    except Refused as e:
+        raise Refused(f"with the fist hands: {e.reason}") from e
+    return {
+        "table_min_m": float(table),
+        "body_min_m": float(body),
+        "arm_arm_min_m": float(arm_arm),
+        "table_min_fist_m": float(scene.clearances(q_fist)[0]),
+    }
 
 
 def solve_init_pose(
@@ -232,7 +244,7 @@ def main() -> None:
         type=float,
         nargs=3,
         metavar=("X", "Y", "Z"),
-        help="left palm target, take-over frame (z >= top + 0.12 m, e.g. 0.30 0.20 0.92)",
+        help="left palm target, take-over frame (z >= top + 0.12 m, e.g. 0.30 0.20 0.95)",
     )
     p.add_argument("--right", type=float, nargs=3, metavar=("X", "Y", "Z"), help="right palm target")
     p.add_argument(

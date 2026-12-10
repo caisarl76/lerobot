@@ -72,6 +72,7 @@ PLAN_CHANGE_RAD = 0.05  # on arrival: a body or hand joint moved this much since
 PLAN_CHANGE_TILT_DEG = 1.0
 PLAN_TRIES = 3  # plans per operator gate while the robot keeps moving
 PLAN_GATE_DIR_GATES = 3  # R2: --gate-dir runs (no operator) pass this many refusal gates, then RuntimeError
+AT_STANCE_RAD = 0.1  # descend(): every measured arm joint this close to the stance arms = already at the stance
 HANDS_SETTLE_TICKS = 100  # <= 2 s for the measured hands to reach the end of a hand path
 DEBUG_CUT_TICKS = 25
 FORCED_EXIT = (
@@ -833,9 +834,10 @@ class SonicBackend:
 
     def descend(self) -> None:
         """Plan-mode session end and error cleanup: Enter, hands closed (fist), the planned descent (ends with the
-        hands open) to the stance measured at the take-over, then the planner blend and PLANNER mode. Any exception inside (a second Ctrl-C, R2's
-        RuntimeError) is a forced exit: stop sending, no stop and no PLANNER command (the real-robot exit policy is
-        open until the send-cut results)."""
+        hands open) to the stance measured at the take-over, then the planner blend and PLANNER mode. Arms already within
+        AT_STANCE_RAD of the stance (the session ended there): no fist and no descent, only the hands to zeros if they are
+        not. Any exception inside (a second Ctrl-C, R2's RuntimeError) is a forced exit: stop sending, no stop and no
+        PLANNER command (the real-robot exit policy is open until the send-cut results)."""
         self.at_ready = False
         try:
             if not self.hold_for_operator(
@@ -843,8 +845,12 @@ class SonicBackend:
                 "Ctrl-C = forced exit"
             ):
                 raise KeyboardInterrupt
-            self.plan_motion("hands", FIST_HANDS)
-            self.plan_motion("descent", self.stance_arms)
+            snap, _ = self._measured()
+            if snap is None or np.abs(snap.body_q[15:29] - self.stance_arms).max() > AT_STANCE_RAD:
+                self.plan_motion("hands", FIST_HANDS)
+                self.plan_motion("descent", self.stance_arms)
+            elif np.any(self.last_hands != 0):  # the arms are at the stance already: no fist, no descent
+                self.plan_motion("hands", self.zero_h)
             self._hand_back()
         except BaseException:
             say(FORCED_EXIT)

@@ -139,9 +139,10 @@ def plan(a):
     state (R33): the nominal stance (legs and waist DEFAULT) held on the stance token in the gate's decoder+physics
     harness (closed_loop_gate.settle_request), take-over from that state; every later request starts from the state the
     harness reaches after playing the previous segment (closed_loop_gate.simulate, as the streamer would measure it),
-    the same take-over. Forward: arm path stance -> init arms (hands 0), then a hand path 0 -> init hands if they are
-    not 0. Reverse: a hand path init hands -> 0 (if needed), then the descent to the stance arms measured at the
-    take-over (hands 0). Hands never move during an arm path.
+    the same take-over. Forward (user 12-10): the startup lift path stance -> init arms (hands 0, ends with the fist),
+    then always a hand path fist -> init hands. Reverse: a hand path init hands -> FIST_HANDS, then the descent to the
+    stance arms measured at the take-over (ends with open hands). In a lift path the arms and hands never change in the
+    same row (arm segment, hands alone, arm segment).
     Each segment passes the closed-loop gate (closed_loop_gate.close_loop; --no-gate skips it, offline comparison only)
     from the token held before it: the startup from the stance token (stands in for the planner token), every later
     segment from the previous segment's last token (the reverse from the forward path's last token).

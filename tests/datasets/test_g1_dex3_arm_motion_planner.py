@@ -990,6 +990,42 @@ class SceneTests(unittest.TestCase):
             np.testing.assert_array_equal(res.hands[k[-1] + 1 :], np.broadcast_to(last, (len(res.hands) - k[-1] - 1, 14)))
             self.assertIn("switch_row", res.stats["lift"])
 
+    def test_lift_stats_marks_and_switch_row(self):
+        for kind in ("startup", "descent"):
+            res, _, _ = self.lift_plan(kind)
+            lift = res.stats["lift"]
+            self.assertEqual([m[0] for m in lift["marks"]][:1], ["out"])
+            self.assertEqual(lift["marks"][-1][0], "posture")
+            self.assertTrue(all(len(m) == 3 for m in lift["marks"]))  # name, row, residual
+            k = lift["switch_row"]  # the first row of the hands-only segment in the played rows
+            self.assertTrue((res.hands[: k + 1] == res.hands[0]).all() and (res.hands[k:] != res.hands[0]).any())
+            self.assertTrue((res.arms[k : k + 31] == res.arms[k]).all())  # arms held while the hands move
+
+    def test_descent_from_inside_the_margin_retreats_then_lifts(self):
+        """A trial-end start 5 cm from the table (margin 8 cm): straight up first (R23), then the lift path; the joined
+        path passes verify as one path."""
+        state = self.state(INIT_LIFT_ARMS, FIST_HANDS)
+        table = TableBox(near_x=0.28, top_z=0.83)  # gap 0.20, top 3 cm higher: the start is ~5 cm from it
+        d0 = self.amp.Scene(table).table_distances(self.amp.Scene(table).set_state(state, nominal_takeover())).min()
+        self.assertTrue(0.04 < d0 < 0.06, d0)
+        res = self.amp.plan(self.request(state, self.STANCE, table, "descent"))
+        self.assertTrue(res.ok, res.reason)
+        np.testing.assert_array_equal(res.arms[0], INIT_LIFT_ARMS)
+        np.testing.assert_array_equal(res.arms[-1], self.STANCE)
+        np.testing.assert_array_equal(res.hands[-1], np.zeros(14))
+        arm_moves = np.abs(np.diff(res.arms, axis=0)).max(1) > 0
+        hand_moves = np.abs(np.diff(res.hands, axis=0)).max(1) > 0
+        self.assertFalse((arm_moves & hand_moves).any())
+        scene = self.amp.Scene(table)
+        q0 = scene.set_state(state, nominal_takeover())
+        d = []
+        for a, h in zip(res.arms, res.hands):
+            q = q0.copy()
+            q[scene.arm_qadr], q[scene.hand_qadr] = a, h
+            d.append(scene.table_distances(q).min())
+        self.assertGreater(max(d[:60]), d[0])  # it rose first
+        self.assertGreaterEqual(min(d) , 0.005)
+
     def test_lift_no_shortcut(self):
         with mock.patch.object(self.amp, "_shortcut", side_effect=AssertionError("shortcut")):
             self.lift_plan("startup")
