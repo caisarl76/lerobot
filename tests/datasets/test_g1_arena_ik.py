@@ -75,3 +75,50 @@ class PoseFrameTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _gate_rows(targets, palm_cm=1.0):
+    return [{"side": s, "x": x, "y": y, "z": z, "converged": True, "palm_cm_env": palm_cm, "wrist_deg_env": 1.0,
+             "palm_cm_pelvis_now": palm_cm, "elbow_sim_minus_ik_rad": 0.0} for s, x, y, z in targets]  # fmt: skip
+
+
+def _check(tmp_path, rows):
+    import json
+
+    sys.path.insert(0, str(Path(__file__).parents[2] / "examples" / "g1_dex3_training"))
+    from ik_gate import check
+
+    (tmp_path / "ik_gate.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    check(tmp_path)
+    return json.loads((tmp_path / "ik_gate.json").read_text())
+
+
+def test_ik_gate_check_fails_a_partial_run(tmp_path):
+    from ik_gate import grid
+
+    g = grid()
+    one_each = [t for t in g if t[0] == "right"][:1] + [t for t in g if t[0] == "left"][:1]
+    assert _check(tmp_path, _gate_rows(one_each))["pass"] is False  # --only subset: never a gate PASS
+    assert _check(tmp_path, _gate_rows(g + g[:1]))["pass"] is False  # a target twice
+    assert _check(tmp_path, _gate_rows(g))["pass"] is True
+
+
+def test_ik_gate_check_fails_a_side_with_nothing_converged(tmp_path):
+    from ik_gate import grid
+
+    rows = _gate_rows(grid())
+    for r in rows:
+        if r["side"] == "left":
+            r["converged"] = False
+    res = _check(tmp_path, rows)
+    assert res["pass"] is False and res["left"]["pass"] is False
+
+
+def test_ik_gate_goal_has_one_row_per_env_in_a_short_last_batch():
+    sys.path.insert(0, str(Path(__file__).parents[2] / "examples" / "g1_dex3_training"))
+    from g1_ik import DEFAULT_Q29
+    from ik_gate import goal43
+
+    goal = goal43([DEFAULT_Q29 + 0.1, None, None, None])  # 4 envs, 1 target in the batch
+    assert goal.shape == (4, 43) and np.allclose(goal[0, :29], DEFAULT_Q29 + 0.1)
+    assert np.allclose(goal[1:, :29], DEFAULT_Q29) and not goal[:, 29:].any()

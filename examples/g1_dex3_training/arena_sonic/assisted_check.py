@@ -7,7 +7,7 @@ AssistedGrasp's weld state on that row. Expected:
           attach to the release (assisted_grasp.release_row on the sent hands), detached within 2 rows after it and
           never attached again;
   miss (bottle 10 cm sideways): never attached;
-  heavy (5 kg): attached and lifted >= 2 cm, the `grasped` height, which physical mode never reached at 5 kg (the
+  heavy (5 kg): attached, released as above, and lifted >= 2 cm, the `grasped` height, which physical mode never reached at 5 kg (the
           arm itself sags under 49 N: the weld writes the pose once per control step, and in the 4 substeps between
           writes the bottle loads the fingers; measured 3.1 cm);
   knocked-over spots (physical mode): reported, not gated.
@@ -44,7 +44,7 @@ def spot(run: Path) -> dict:
     rel = release_row(d["ctl_hands"], side, first)
     s.update(attach=first, lift=int(lifted[0]) if len(lifted) else None, release=rel,
              held_to_release=bool(a[first : rel if rel is not None else len(a)].all()),
-             detached_after_release=bool(rel is None or not a[rel + DETACH_ROWS :].any()))  # fmt: skip
+             detached_after_release=bool(rel is not None and not a[rel + DETACH_ROWS :].any()))  # fmt: skip
     return s
 
 
@@ -58,7 +58,8 @@ def main(root):
         elif name.startswith("miss_"):
             s["pass"] = not s["any_attached"]
         elif name.startswith("heavy"):
-            s["pass"] = s["any_attached"] and s["max_lift_cm"] >= 100 * LIFT_M
+            s["pass"] = (s["any_attached"] and s["max_lift_cm"] >= 100 * LIFT_M
+                         and s["held_to_release"] and s["detached_after_release"])  # fmt: skip
         elif name in KNOCKED:
             s["pass"] = None  # reported only
         else:

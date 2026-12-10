@@ -480,6 +480,11 @@ class SonicReplayPolicy(PolicyBase[SonicReplayPolicyCfg]):
         super().__init__(config)
         self.ref = dict(np.load(Path(config.ref_run) / "streamer.npz", allow_pickle=True))
         self.n_ticks = len(self.ref["token"])
+        from arena_sonic.handover_trials import replay_hands
+
+        self.hands = replay_hands(
+            self.ref
+        )  # in the term's order; self.ref stays as stored (written back as is)
         self.calls = 0
         keys = ["wall", "t", "body_q", "hand_q", "pelvis", "palm", "wrist_R", "torso_R"]
         if config.mode == "joint":
@@ -615,6 +620,6 @@ class SonicReplayPolicy(PolicyBase[SonicReplayPolicyCfg]):
             self.done = True
         i = int(np.clip(k, 0, self.n_ticks - 1))
         src = self.ref["joint_q29"] if self.config.mode == "joint" else self.ref["token"]
-        act = np.r_[src[i], self.ref["hands"][i]].astype(np.float32)
+        act = np.r_[src[i], self.hands[i]].astype(np.float32)
         self.calls += 1
         return torch.as_tensor(act, device=env.unwrapped.device).repeat(env.unwrapped.num_envs, 1)

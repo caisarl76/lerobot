@@ -111,6 +111,9 @@ def test_load_check_rejects_wrong_count_order_or_end():
     assert load_check(b, [300, 280]) == [False, True]
     assert load_check({"right": _bounds()["right"]}, [300, 280]) == [False, False]  # left arm missing
     assert load_check(_bounds(), [300, 280, 250]) == [False, False, False]  # loader skipped a demo
+    b = _bounds()
+    b["left"][1] = []  # no subtask at all: that demo fails, the others are still checked
+    assert load_check(b, [300, 280]) == [True, False]
 
 
 def test_gate_verdict_counts_demos_that_pass_both():

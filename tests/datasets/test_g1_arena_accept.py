@@ -77,23 +77,24 @@ def test_corr_step_returns_a_candidate_and_leaves_the_running_correction():
     assert np.allclose(p0, 0) and np.allclose(r0, np.eye(3))
 
 
-def _gate_rows(tmp_path, n, conv, tracked):
+def _gate_rows(tmp_path, conv, tracked):
+    """The whole grid once; per side the first `conv` targets converge and the first `tracked` are tracked."""
     rows = []
     for side in ik_gate.SIDES:
-        for i in range(n):
+        for i, (_, x, y, z) in enumerate(t for t in ik_gate.grid() if t[0] == side):
             ok = i < tracked
-            rows.append({"side": side, "x": 0.3, "y": 0.0, "z": 0.0, "converged": i < conv,
+            rows.append({"side": side, "x": x, "y": y, "z": z, "converged": i < conv,
                          "palm_cm_env": 1.0 if ok else 5.0, "wrist_deg_env": 1.0, "palm_cm_pelvis_now": 1.0,
                          "elbow_sim_minus_ik_rad": 0.0, "corr1_ik_ok": i != conv - 1})  # fmt: skip
     (tmp_path / "ik_gate.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
 
 
 def test_ik_gate_counts_tracked_over_all_targets(tmp_path):
-    _gate_rows(tmp_path, 100, conv=90, tracked=82)  # 82/90 converged = 91 %, but 82/100 of all targets
+    _gate_rows(tmp_path, conv=160, tracked=150)  # 150/160 converged = 94 %, but 150/175 of all targets
     ik_gate.check(tmp_path)
     res = json.loads((tmp_path / "ik_gate.json").read_text())
-    assert res["pass"] is False and res["right"]["tracked"] == 82
+    assert res["pass"] is False and res["right"]["tracked"] == 150
     assert res["right"]["corrected_ik_failed"] == 1
-    _gate_rows(tmp_path, 100, conv=95, tracked=91)
+    _gate_rows(tmp_path, conv=170, tracked=158)  # 158/175 = 90.3 %
     ik_gate.check(tmp_path)
     assert json.loads((tmp_path / "ik_gate.json").read_text())["pass"] is True

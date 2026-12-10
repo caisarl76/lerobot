@@ -333,7 +333,11 @@ def replay_gate(sim, args, ht, isc) -> None:
             res[name] = {"episode": int(g.attrs["source_episode"]), "verdict": v["verdict"],
                          "bottle_err_max_m": round(err, 5), "pass": v["verdict"] == "ok" and err <= REPLAY_TOL_M}  # fmt: skip
             print(f"[ws2] replay {name}: {json.dumps(res[name])}", flush=True)
-    out = {"n_run": len(res), "n_pass": sum(r["pass"] for r in res.values()), "demos": res}  # gate: gate_verdict
+    out = {
+        "n_run": len(res),
+        "n_pass": sum(r["pass"] for r in res.values()),
+        "demos": res,
+    }  # gate: gate_verdict
     (out_root / "replay_gate.json").write_text(json.dumps(out, indent=1))
 
 
@@ -348,7 +352,9 @@ def load_check(boundaries: dict, lengths: list[int], grasp_arm: str = "right") -
         ok = True
         for arm, b in boundaries.items():
             iv = [[int(v) for v in seg] for seg in b[i]]
-            ok &= len(iv) == (2 if arm == grasp_arm else 1)
+            if len(iv) != (2 if arm == grasp_arm else 1):
+                ok = False
+                continue
             ok &= iv[0][0] == 0 and iv[-1][1] == length
             ok &= all(s < e for s, e in iv) and all(iv[k][1] == iv[k + 1][0] for k in range(len(iv) - 1))
         out.append(bool(ok))
@@ -375,7 +381,10 @@ def load_gate(h5, task_yaml, embodiment_yaml) -> None:
     with h5py.File(h5) as f:
         names = list(f["data"])  # the loader's order
         lengths = [int(f["data"][n].attrs["num_samples"]) for n in names]
-    b = {arm: [[[int(v) for v in seg] for seg in eps] for eps in segs] for arm, segs in pool.subtask_boundaries.items()}
+    b = {
+        arm: [[[int(v) for v in seg] for seg in eps] for eps in segs]
+        for arm, segs in pool.subtask_boundaries.items()
+    }
     oks = load_check(b, lengths) if pool.num_datagen_infos == len(names) else [False] * len(names)
     out = {"num_datagen_infos": pool.num_datagen_infos, "n_demos": len(names), "n_pass": sum(oks),
            "demos": dict(zip(names, oks, strict=True)), "boundaries": b}  # fmt: skip

@@ -73,3 +73,18 @@ def test_swap_maps_dataset_hands_to_the_same_joints():
     h = np.arange(14, dtype=np.float32)
     assert np.array_equal(term_hands(h, "swap"), h)  # right index command -> right index joint
     assert np.array_equal(term_hands(h, "dataset")[7:], h[7:][[0, 1, 2, 5, 6, 3, 4]])
+
+
+def test_replay_hands_maps_a_deploy_streamer_and_keeps_sent_labels():
+    import json
+
+    from handover_trials import replay_hands
+
+    h = np.arange(28, dtype=np.float32).reshape(2, 14)
+    dataset = {"hands": h, "args": json.dumps({"dex3_right_order": "dataset"})}
+    assert np.array_equal(replay_hands(dataset)[:, 7:], h[:, 7:][:, [0, 1, 2, 5, 6, 3, 4]])
+    swap = {"hands": h, "args": json.dumps({"dex3_right_order": "swap"})}
+    assert np.array_equal(replay_hands(swap), h)
+    assert np.array_equal(
+        replay_hands({"hands": h}), h
+    )  # sent label78 (no args): already in the term's order

@@ -75,7 +75,9 @@ def test_park_releases_a_weld_left_from_the_previous_trial(monkeypatch):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples/g1_dex3_training"))
     from handover_trials import Sim
 
-    monkeypatch.setitem(sys.modules, "arena_sonic.handover", types.SimpleNamespace(PARK_BOTTLE=0, PARK_CASE=0))
+    monkeypatch.setitem(
+        sys.modules, "arena_sonic.handover", types.SimpleNamespace(PARK_BOTTLE=0, PARK_CASE=0)
+    )
     sim = object.__new__(Sim)  # no Isaac: the pose write is stubbed
     sim.case = sim.bottle = None
     sim._pose = lambda obj, pose: None
@@ -97,3 +99,34 @@ def test_no_attach_on_contact_with_an_open_hand():
     assert not g.attached(1)
     g.decide([False, True], _hands([0.6])[0])  # closing again past 50 %: a grasp
     assert g.attached(1)
+
+
+def _spot(root, name, att, closure_right, lift_m=0.15):
+    """A fake assisted grid run: right hand attached on rows `att`, bottle lifted from row 3."""
+    n = len(closure_right)
+    a = np.zeros((n, 2), bool)
+    a[att, 1] = True
+    low = np.where(np.arange(n) >= 3, lift_m, 0.0)
+    (root / name).mkdir()
+    np.savez(root / name / "trial_000_sim.npz", det_attached=a, det_bottle_low_z=low,
+             ctl_hands=_hands(closure_right))  # fmt: skip
+
+
+def test_grid_check_needs_a_release_on_lifted_and_heavy_spots(tmp_path):
+    import json
+
+    from assisted_check import main
+
+    closed, released = [1.0] * 10, [1.0] * 6 + [0.0] * 4
+    for name in ("x1", "heavy5kg_x1"):
+        _spot(tmp_path, name, slice(2, 10), closed)  # never released, welded to the end
+    main(tmp_path)
+    res = json.loads((tmp_path / "assisted_check.json").read_text())
+    assert res["x1"]["pass"] is False and res["heavy5kg_x1"]["pass"] is False
+    for name in ("x1", "heavy5kg_x1"):
+        (tmp_path / name / "trial_000_sim.npz").unlink()
+        (tmp_path / name).rmdir()
+        _spot(tmp_path, name, slice(2, 7), released)  # released at row 6, detached within 2 rows
+    main(tmp_path)
+    res = json.loads((tmp_path / "assisted_check.json").read_text())
+    assert res["x1"]["pass"] is True and res["heavy5kg_x1"]["pass"] is True

@@ -352,6 +352,17 @@ def term_hands(hands_dataset, right_order: str) -> np.ndarray:
     return np.r_[h[:7], right_slots[RIGHT_SWAP]]
 
 
+def replay_hands(ref: dict) -> np.ndarray:
+    """Hands of a reference streamer.npz in the action term's order. A deploy streamer (it has `args`) stores the
+    policy's dataset-order hands: they go out in that run's own --dex3-right-order. A streamer without `args` holds
+    sent label78 hands, already in the term's order."""
+    h = np.asarray(ref["hands"], np.float32)
+    if "args" not in ref:
+        return h
+    order = json.loads(str(ref["args"]))["dex3_right_order"]
+    return np.stack([term_hands(row, order) for row in h])
+
+
 def planner_token(path: str) -> np.ndarray:
     s = np.load(path, allow_pickle=True)
     return np.asarray(s["token"][s["phase"] == "planner token"][0], np.float32)

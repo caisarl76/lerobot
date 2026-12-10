@@ -44,6 +44,11 @@ def grid():
     return out
 
 
+def goal43(sols) -> np.ndarray:
+    """One 43-D goal row per env: the IK solution, or the default pose (unsolved target or empty env slot)."""
+    return np.stack([np.r_[s if s is not None else DEFAULT_Q29, np.zeros(14)] for s in sols])
+
+
 def rz(yaw):
     c, s = np.cos(yaw), np.sin(yaw)
     return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1.0]])
@@ -165,8 +170,7 @@ def run(args):
                     t = np.eye(4)
                     t[:3, :3], t[:3, 3] = fk[side][:3, :3], fk[f"{side}_palm"]
                     tgt_env[i] = (t, sol)
-            goal = np.stack([np.r_[s if s is not None else DEFAULT_Q29, np.zeros(14)] for s in sols]
-                            + [np.r_[DEFAULT_Q29, np.zeros(14)]] * (n - len(batch)))  # fmt: skip
+            goal = goal43(sols)
             start43 = np.tile(default43, (n, 1))
             for k in range(1, RAMP + 1):
                 step(start43 + (goal - start43) * k / RAMP)
@@ -259,26 +263,34 @@ def run(args):
 def check(out):
     rows = [json.loads(line) for line in (Path(out) / "ik_gate.jsonl").read_text().splitlines()]
     res, ok = {}, True
+    # a --only subset or a repeated target is a diagnostic run, never a gate PASS
+    complete = sorted((r["side"], r["x"], r["y"], r["z"]) for r in rows) == sorted(grid())
     for side in SIDES:
         rs = [r for r in rows if r["side"] == side]
         conv = [r for r in rs if r["converged"]]
+
+        def pct(key, nd, conv=conv):
+            return np.percentile([r[key] for r in conv], [50, 95]).round(nd).tolist() if conv else None
+
         tracked = [r for r in conv if r["palm_cm_env"] <= 3.0 and r["wrist_deg_env"] <= 10.0]
         miss = [(r["x"], r["y"], r["z"], round(r["palm_cm_env"], 1), round(r["wrist_deg_env"], 1)) for r in conv if r not in tracked]  # fmt: skip
         h = {"total": len(rs), "converged": len(conv), "tracked": len(tracked),
              "corrected_ik_failed": sum(not all(v for k, v in r.items() if k.endswith("_ik_ok")) for r in conv),
-             "palm_cm_env_p50_p95": np.percentile([r["palm_cm_env"] for r in conv], [50, 95]).round(2).tolist(),
-             "wrist_deg_env_p50_p95": np.percentile([r["wrist_deg_env"] for r in conv], [50, 95]).round(1).tolist(),
-             "palm_cm_pelvis_now_p50_p95": np.percentile([r["palm_cm_pelvis_now"] for r in conv], [50, 95]).round(2).tolist(),
+             "palm_cm_env_p50_p95": pct("palm_cm_env", 2), "wrist_deg_env_p50_p95": pct("wrist_deg_env", 1),
+             "palm_cm_pelvis_now_p50_p95": pct("palm_cm_pelvis_now", 2),
              "elbow_sim_minus_ik_rad_mean_maxabs": [round(float(np.mean([r["elbow_sim_minus_ik_rad"] for r in conv])), 3),
-                                                     round(float(np.max(np.abs([r["elbow_sim_minus_ik_rad"] for r in conv]))), 3)],
+                                                     round(float(np.max(np.abs([r["elbow_sim_minus_ik_rad"] for r in conv]))), 3)] if conv else None,
              "untracked (x,y,z,palm_cm,wrist_deg)": miss}  # fmt: skip
         h["pass"] = len(tracked) >= 0.9 * len(rs)  # over all targets: IK may not drop the hard ones
         res[side] = h
         ok &= h["pass"]
-    res["pass"] = bool(ok)
+    res["complete_grid"] = complete
+    res["pass"] = bool(ok and complete)
     (Path(out) / "ik_gate.json").write_text(json.dumps(res, indent=1))
     print(json.dumps(res, indent=1))
-    print("IK GATE PASS" if ok else "IK GATE FAIL")
+    print(
+        "IK GATE PASS" if res["pass"] else "IK GATE FAIL" + ("" if complete else " (not the whole grid once)")
+    )
 
 
 def add_args(p):
