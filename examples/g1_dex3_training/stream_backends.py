@@ -846,7 +846,12 @@ class SonicBackend:
             ):
                 raise KeyboardInterrupt
             snap, _ = self._measured()
-            if snap is None or np.abs(snap.body_q[15:29] - self.stance_arms).max() > AT_STANCE_RAD:
+            at_stance = (  # a fresh, finite state only; NaN compares False, so it means "not at the stance"
+                snap is not None
+                and 0 <= snap.age_s <= Limits.max_age_s
+                and np.abs(snap.body_q[15:29] - self.stance_arms).max() <= AT_STANCE_RAD
+            )
+            if not at_stance:
                 self.plan_motion("hands", FIST_HANDS)
                 self.plan_motion("descent", self.stance_arms)
             elif np.any(self.last_hands != 0):  # the arms are at the stance already: no fist, no descent

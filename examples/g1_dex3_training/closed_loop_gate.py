@@ -385,6 +385,9 @@ def retime_lift(x, hands, limits, fps, hand_rows=None):
 
     x, hands = np.asarray(x, float), np.asarray(hands, float)
     change = np.flatnonzero(np.abs(np.diff(hands, axis=0)).max(1) > 0)
+    if not len(change):  # the hands never change: a plain re-time
+        x = retime(x, limits.v_max, limits.a_max, limits.hold_s, fps)
+        return x, np.tile(hands[0], (len(x), 1))
     k0, k1 = int(change[0]), int(change[-1]) + 1
     a1 = retime(x[: k0 + 1], limits.v_max, limits.a_max, limits.hold_s, fps)
     a2 = retime(x[k1:], limits.v_max, limits.a_max, limits.hold_s, fps)
@@ -396,6 +399,13 @@ def retime_lift(x, hands, limits, fps, hand_rows=None):
         np.vstack([a1, np.tile(a1[-1], (len(hand_rows), 1)), a2]),
         np.vstack([np.tile(hands[k0], (len(a1), 1)), hand_rows, np.tile(hands[k1], (len(a2), 1))]),
     )
+
+
+def lift_switch_row(arms, hands) -> int:
+    """First row of the hands-only segment of a lift path's played rows (the row after the arms stop)."""
+    arm_moves = np.flatnonzero(np.abs(np.diff(arms, axis=0)).max(1) > 0)
+    first_hand = int(np.flatnonzero(np.abs(np.diff(hands, axis=0)).max(1) > 0)[0])
+    return int(arm_moves[arm_moves < first_hand][-1]) + 2
 
 
 def corrected(planned, cmd, reached_rows, arm_range, limits, fps, hands=None):
@@ -419,12 +429,12 @@ def corrected(planned, cmd, reached_rows, arm_range, limits, fps, hands=None):
         return out[:, :14], out[:, 14:]
     hands = np.asarray(hands, float)
     change = np.flatnonzero(np.abs(np.diff(hands, axis=0)).max(1) > 0)
-    if not len(change):
-        out = retime(np.c_[target, planned], limits.v_max, limits.a_max, limits.hold_s, fps)
-        return out[:, :14], out[:, 14:], np.tile(hands[0], (len(out), 1))
-    k0, k1 = int(change[0]), int(change[-1]) + 1
-    target[k0 : k1 + 1] = target[k0]  # the commanded arms are held while the hands move
-    out, hand_rows = retime_lift(np.c_[target, planned], hands, limits, fps, hands[k0 : k1 + 1])
+    rows = None
+    if len(change):
+        k0, k1 = int(change[0]), int(change[-1]) + 1
+        target[k0 : k1 + 1] = target[k0]  # the commanded arms are held while the hands move
+        rows = hands[k0 : k1 + 1]
+    out, hand_rows = retime_lift(np.c_[target, planned], hands, limits, fps, rows)
     return out[:, :14], out[:, 14:], hand_rows
 
 
@@ -503,6 +513,8 @@ def half_speed_result(req, result, lim, encoder):
             arms, hands = x[:, :14], x[:, 14:]
         stats = dict(result.stats)
         stats.update(amp.verify(scene, q0, arms, hands, lim, result.fps, hand=req.kind == "hands"))
+        if "lift" in stats:
+            stats["lift"] = {**stats["lift"], "switch_row": lift_switch_row(arms, hands)}
         tokens = np.zeros((0, 64), np.float32)
         if req.kind != "hands":
             tokens, _ = amp.encode_path(arms, hands, encoder)
@@ -623,6 +635,8 @@ def close_loop(
             scene = amp.Scene(req.table)
             q0 = scene.set_state(req.state, req.takeover)
             stats.update(amp.verify(scene, q0, win.planned, win.hands, win.lim, win.res.fps))
+            if "lift" in stats:
+                stats["lift"] = {**stats["lift"], "switch_row": lift_switch_row(win.planned, win.hands)}
             stats.update(
                 duration_s=len(win.planned) / win.res.fps,
                 n_rows=len(win.planned),

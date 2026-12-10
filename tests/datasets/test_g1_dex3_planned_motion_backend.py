@@ -369,6 +369,23 @@ def test_descend_from_the_stance_sends_no_fist_and_no_descent(rig):
     assert client.calls == [] and "handback blend" in {e["phase"] for e in pub.log}
 
 
+@pytest.mark.parametrize("bad", ["stale", "nan"])
+def test_descend_stance_check_needs_a_fresh_finite_state(rig, bad):
+    """Arms at the stance, but the state is stale or has NaN arms: not "at the stance", fist + descent are planned."""
+    be, _, state = rig(FakeClient(), ("enter", 0.0))
+    be.stance_arms = state.msg["body_q"][15:29].copy()
+    if bad == "nan":
+        body = state.msg["body_q"].copy()
+        body[15] = np.nan
+        state.msg = {**state.msg, "body_q": body}
+    else:
+        state.frozen, state.t = True, time.monotonic() - 5.0
+    planned = []
+    be.plan_motion = lambda kind, goal: planned.append(kind)
+    be.descend()
+    assert planned == ["hands", "descent"]
+
+
 def test_startup_sends_init_hands_even_when_zero(rig, tmp_path):
     client = FakeClient()
     be, _, state = rig(client, gate_dir=tmp_path, init_hands=np.zeros(14))

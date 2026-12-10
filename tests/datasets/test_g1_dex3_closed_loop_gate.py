@@ -255,6 +255,9 @@ class GateTests(unittest.TestCase):
         self.assertEqual(slow.tokens.shape, (len(slow.arms), 64))
         self.assertGreater(len(slow.arms), 1.2 * n)
         self.assertLessEqual(slow.stats["max_speed"], 0.5)
+        k = slow.stats["lift"]["switch_row"]  # updated to the re-timed rows: arms stop here, the hands then move alone
+        self.assertEqual(k, cg.lift_switch_row(slow.arms, slow.hands))
+        self.assertTrue((slow.arms[k:] == slow.arms[k]).all(axis=1)[:30].all() and (slow.hands[: k + 1] == slow.hands[0]).all())
 
     def test_gate_backstop_refuses_time(self):
         out = self.cg.close_loop(self.req, self.res, encoder=self.encoder, backstop_s=0.0)

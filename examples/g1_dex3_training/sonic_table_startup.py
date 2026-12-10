@@ -19,7 +19,7 @@ plays this precomputed path instead (legs stay at SONIC's nominal standing):
 
 Stance = the arm pose the official deploy reaches in planner mode (measured in sim, streamer logs 2026-09-24).
 Usage (GEAR_ROOT=<GR00T-WholeBodyControl checkout>, or the audit container with /gear_sonic mounted):
-  python make_init_pose.py init.npz --gap 0.20 --left 0.30 0.20 0.92 --right 0.30 -0.20 0.92
+  python make_init_pose.py init.npz --gap 0.20 --left 0.30 0.20 0.95 --right 0.30 -0.20 0.95
   python sonic_table_startup.py plan --init-pose init.npz --gap 0.20 --out startup.npz
   python sonic_table_startup.py check --startup startup.npz --gaps 0.20 0.25 0.30
   python sonic_table_startup.py session --init-pose init.npz --gaps 0.20 0.25 0.30 0.15 --trials 3 --out res.json
