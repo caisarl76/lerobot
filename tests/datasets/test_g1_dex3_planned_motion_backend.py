@@ -629,3 +629,26 @@ def test_debug_cut_on_holding(rig, monkeypatch, mode):
     else:
         assert len(holding) == 25 and len(pub.log) == 25 and pub.closed and not be.pose and t.is_alive()
         assert exited == ([0] if mode == "exit" else [])
+
+
+def test_startup_hold_token_is_held_and_sent_with_returns(rig):
+    """User 12-11: after the startup the streamer blends to the reply's gated hold token over hold_switch_s and holds it;
+    later return requests send it (the same token at the init pose all session); hands requests do not."""
+    hold = np.full(64, 3.0, np.float32)
+
+    def rep(req):
+        r = reply(req)
+        r["stats"].update(hold_token=list(req.get("hold_token", hold)), hold_switch_s=0.5)
+        return r
+
+    client = FakeClient((0.0, rep, None), (0.0, rep, None), (0.0, reply, None))
+    be, pub, _ = rig(client)
+    be.plan_motion("startup", INIT_ARMS)
+    assert "hold_token" not in client.calls[0]
+    sw = [e for e in pub.poses() if e["phase"] == "startup hold switch"]
+    assert len(sw) == 25 and np.allclose(sw[-1]["token"], hold) and np.array_equal(be.rest_token, hold)
+    assert np.array_equal(be.last_sent, hold)
+    be.plan_motion("return", INIT_ARMS)
+    assert np.array_equal(client.calls[1]["hold_token"], hold)
+    be.plan_motion("hands", np.zeros(14))
+    assert "hold_token" not in client.calls[2]
