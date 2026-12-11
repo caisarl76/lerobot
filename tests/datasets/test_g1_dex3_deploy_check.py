@@ -36,3 +36,11 @@ def test_commanded_follows_the_session_phases():
         cmd[129 + 3], chunk[0][0] + 0.2 * 3 / 50 * 30 / 60, atol=1e-9
     )  # episode at t = 0.06 s
     np.testing.assert_allclose(cmd[-1], stance)  # hand back ends on the stance
+
+
+def test_takeover_legs_reads_the_last_plan_request(tmp_path):
+    """User 12-11: the scripted trials are encoded with the take-over legs of the session's last plan request."""
+    assert sps.takeover_legs(None) is None and sps.takeover_legs(tmp_path) is None
+    log = tmp_path / "stream_log.jsonl"
+    log.write_text('{"w": 1, "p": "x"}\n{"req": "startup", "takeover_legs": [1, 2]}\n{"req": "hands", "takeover_legs": [3, 4]}\n')
+    np.testing.assert_array_equal(sps.takeover_legs(tmp_path), [3.0, 4.0])

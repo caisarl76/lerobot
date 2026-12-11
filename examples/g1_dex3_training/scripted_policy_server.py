@@ -36,17 +36,28 @@ TICK_HZ = 50
 
 
 # ---------------------------------------------------------------- serve
-def chunks(init_pose: Path, end_poses: Path) -> list[np.ndarray]:
+def chunks(init_pose: Path, end_poses: Path, legs=None) -> list[np.ndarray]:
+    """Encoded trial chunks; legs (12): encode with these legs and an upright waist (the planner's stance_lower)."""
     from make_init_pose import load_init_pose
     from sonic_roundtrip_audit import MODEL
     from sonic_table_startup import trial_chunk
-    from sonic_targets import SonicEncoder
+    from sonic_targets import NOMINAL_BODY, SonicEncoder
 
     enc = SonicEncoder(MODEL / "model_encoder.onnx", MODEL / "observation_config.yaml")
     arms0, hands0 = load_init_pose(init_pose)
     z = np.load(end_poses)
     hands = z["hands"] if "hands" in z else np.zeros_like(z["arms"])
-    return [trial_chunk(arms0, hands0, a, h, enc)[0] for a, h in zip(z["arms"], hands, strict=True)]
+    lower = None if legs is None else np.r_[legs, NOMINAL_BODY[12:15]]
+    return [trial_chunk(arms0, hands0, a, h, enc, lower)[0] for a, h in zip(z["arms"], hands, strict=True)]
+
+
+def takeover_legs(gate_dir: Path | None):
+    """The take-over legs of the session's last plan request (GATE/stream_log.jsonl), or None."""
+    log = gate_dir / "stream_log.jsonl" if gate_dir else None
+    if not (log and log.exists()):
+        return None
+    legs = [json.loads(x)["takeover_legs"] for x in log.read_text().splitlines() if '"takeover_legs"' in x]
+    return np.asarray(legs[-1], float) if legs else None
 
 
 def serve(a) -> None:
@@ -57,7 +68,7 @@ def serve(a) -> None:
     sock = zmq.Context().socket(zmq.REP)
     sock.bind(f"tcp://*:{a.port}")
     print(f"[scripted] ready on port {a.port}: {len(table)} end poses, chunk {table[0].shape}", flush=True)
-    infos = 0
+    infos, legs_used = 0, None
     while True:
         req = msgpack.unpackb(sock.recv(), raw=False)
         if req.get("op") == "info":
@@ -73,6 +84,10 @@ def serve(a) -> None:
             trial = max(
                 infos - 2, 0
             )  # info 1 = the streamer's start (then 3 warm-up chunks), info 2 + i = trial i
+            legs = takeover_legs(a.gate_dir)  # user 12-11: trial tokens with the take-over legs (sim harness)
+            if legs is not None and (legs_used is None or not np.array_equal(legs, legs_used)):
+                table, legs_used = chunks(a.init_pose, a.end_poses, legs), legs
+                print(f"[scripted] trial chunks encoded with the take-over legs", flush=True)
             c = np.ascontiguousarray(table[trial % len(table)], np.float32)
             rep = {"chunk": c.tobytes(), "shape": list(c.shape), "latency_s": 0.0}
             print(f"[scripted] chunk for trial {trial} (end pose {trial % len(table)})", flush=True)
@@ -449,6 +464,7 @@ def main():
     s.add_argument(
         "--end-poses", type=Path, required=True, help=".npz arms [K, 14] (hands [K, 14], default open)"
     )
+    s.add_argument("--gate-dir", type=Path, help="encode trials with the take-over legs read from GATE/stream_log.jsonl")
     s = sub.add_parser("analyze")
     s.add_argument("run", help="run directory with sim/ and gate/")
     s.add_argument("--init-pose", type=Path, required=True)

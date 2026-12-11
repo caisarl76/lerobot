@@ -567,15 +567,15 @@ def end_poses(gap: float, n: int) -> list:
     return out
 
 
-def trial_chunk(arms0, hands0, arms1, hands1, enc) -> tuple[np.ndarray, np.ndarray]:
+def trial_chunk(arms0, hands0, arms1, hands1, enc, lower=None) -> tuple[np.ndarray, np.ndarray]:
     """The scripted policy chunk: 30 Hz rows from the init pose to an end pose (cosine, the last 0.3 s still), encoded
-    like a planned path. Returns (chunk [N, 78] = tokens + hands, arms [N, 14])."""
+    like a planned path (lower: encode_path's, None = nominal). Returns (chunk [N, 78] = tokens + hands, arms [N, 14])."""
     import arm_motion_planner as amp
 
     n = round(CHUNK_S * FPS) + 1
     s = (0.5 - 0.5 * np.cos(np.pi * np.clip(np.arange(n) / (n - 10), 0, 1)))[:, None]
     arms, hands = arms0 + s * (arms1 - arms0), hands0 + s * (hands1 - hands0)
-    tokens, _ = amp.encode_path(arms, hands, enc)
+    tokens, _ = amp.encode_path(arms, hands, enc, lower)
     return np.c_[tokens, hands].astype(np.float32), arms
 
 
