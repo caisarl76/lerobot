@@ -362,13 +362,14 @@ def test_descend_from_the_stance_sends_no_fist_and_no_descent(rig):
     client = FakeClient()
     be, pub, state = rig(client, ("enter", 0.0))
     be.stance_arms = state.msg["body_q"][15:29].copy()  # measured arms = the stance
+    be.stance = (PLANNER, np.zeros(14, np.float32))  # taken over with open hands; they are closed now
     be.descend()
-    assert [c["kind"] for c in client.calls] == ["hands"] and np.allclose(client.calls[0]["goal"], 0)  # held hands closed
+    assert [c["kind"] for c in client.calls] == ["hands"] and np.allclose(client.calls[0]["goal"], 0)
     assert "handback blend" in {e["phase"] for e in pub.log} and not be.pose
     client = FakeClient()
     be, pub, state = rig(client, ("enter", 0.0))
     be.stance_arms = state.msg["body_q"][15:29].copy()
-    be.last_hands = np.zeros(14)  # hands already open: nothing planned at all
+    be.stance = (PLANNER, be.last_hands.copy())  # user 12-11: hands as taken over (closed): not opened, nothing planned
     be.descend()
     assert client.calls == [] and "handback blend" in {e["phase"] for e in pub.log}
 

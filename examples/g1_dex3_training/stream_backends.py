@@ -874,8 +874,8 @@ class SonicBackend:
     def descend(self) -> None:
         """Plan-mode session end and error cleanup: Enter, hands closed (fist), the planned descent (ends with the
         hands open) to the stance measured at the take-over, then the planner blend and PLANNER mode. Arms already within
-        AT_STANCE_RAD of the stance (the session ended there): no fist and no descent, only the hands to zeros if they are
-        not. Any exception inside (a second Ctrl-C, R2's RuntimeError) is a forced exit: stop sending, no stop and no
+        AT_STANCE_RAD of the stance (the session ended there): no fist and no descent, only the hands back to the take-over
+        hands if they are not. Any exception inside (a second Ctrl-C, R2's RuntimeError) is a forced exit: stop sending, no stop and no
         PLANNER command (the real-robot exit policy is open until the send-cut results)."""
         self.at_ready = False
         try:
@@ -893,8 +893,11 @@ class SonicBackend:
             if not at_stance:
                 self.plan_motion("hands", FIST_HANDS)
                 self.plan_motion("descent", self.stance_arms)
-            elif np.any(self.last_hands != 0):  # the arms are at the stance already: no fist, no descent
-                self.plan_motion("hands", self.zero_h)
+            else:  # the arms are at the stance already: no fist, no descent; the hands back to the take-over hands
+                # (user 12-11: opening them at NVIDIA's stance puts the thumbs into the hips; refused at -1.9 cm)
+                home = self.zero_h if self.stance is None else self.stance[1]
+                if np.abs(self.last_hands - home).max() > 1e-3:
+                    self.plan_motion("hands", home)
             self._hand_back()
         except BaseException:
             say(FORCED_EXIT)
