@@ -305,11 +305,18 @@ class Sim:
         self._pose(self.case, (xy[0], xy[1], isc.CASE[2] / 2), (0.0, 0.0, np.sin(dyaw / 2), np.cos(dyaw / 2)))
         return float(edge)
 
-    def place_bottle(self, xy_ref):
+    def place_bottle(self, xy_ref, yaw=None):
+        """Upright at xy_ref (reference world). yaw None: identity orientation (WS1/WS2); a yaw [rad] turns the bottle
+        by it in the reference world, so by yaw plus the reference-to-robot yaw here."""
         import isaac_scene as isc
 
-        xy, _ = self.from_ref(xy_ref)
-        self._pose(self.bottle, (xy[0], xy[1], isc.TABLE_TOP_Z + isc.BOTTLE_H / 2))
+        xy, dyaw = self.from_ref(xy_ref)
+        q = (
+            (0.0, 0.0, 0.0, 1.0)
+            if yaw is None
+            else (0.0, 0.0, np.sin((yaw + dyaw) / 2), np.cos((yaw + dyaw) / 2))
+        )
+        self._pose(self.bottle, (xy[0], xy[1], isc.TABLE_TOP_Z + isc.BOTTLE_H / 2), q)
         return xy
 
     def root_pose2d(self):

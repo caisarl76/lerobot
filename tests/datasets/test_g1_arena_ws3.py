@@ -236,3 +236,132 @@ def test_single_ik_misses_keep_the_last_solution_and_many_fail():
     assert out["outcome"] == "done" and out["ik_miss"] == 3
     r = FakeRobot(bias=[0, 0, 0], lift=0.08, attached=True, fail_steps=range(30, 30 + MAX_IK_MISS + 1))
     assert execute(_plan(), r, np.zeros(3))["outcome"] == "ik"
+
+
+# ---- Task 3: generator helpers (host side) ----------------------------------------------------------------------
+from ws3_gen import ArenaRobot, case_clear_min_cm, cause_of, replay_report, summarize  # noqa: E402
+
+
+class FakeTerm:
+    def __init__(self):
+        self.label78, self.decoded_token = np.zeros((1, 78)), np.zeros((1, 64))
+
+
+class FakeEnv:
+    """The term's label hands are the hands sent `lag` ticks earlier (the stream's delay)."""
+
+    def __init__(self, term, lag=1):
+        self.term, self.lag, self.sent = term, lag, []
+
+    def step(self, act):
+        a = np.asarray(act, np.float64)[0]
+        self.sent.append(a)
+        h = self.sent[-1 - self.lag][29:] if len(self.sent) > self.lag else np.zeros(14)
+        self.term.label78 = np.r_[a[:29], np.zeros(35), h][None]
+
+
+class FakeAssist:
+    def __init__(self):
+        self.decided, self.applied = [], 0
+
+    def decide(self, touching, hands):
+        self.decided.append(np.asarray(hands).copy())
+
+    def apply(self):
+        self.applied += 1
+
+    def attached(self, side):
+        return False
+
+
+class FakeSim:
+    """Sim's record / record_hold contract: t and phase from record, det_t and the weld decision from record_hold."""
+
+    def __init__(self):
+        self.t, self.last_hands, self.assist, self.dev = 0.0, np.zeros(14), FakeAssist(), "cpu"
+
+    def record(self, rec, phase):
+        rec.setdefault("t", []).append(self.t)
+        rec.setdefault("phase", []).append(phase)
+
+    def record_hold(self, rec, holds):
+        self.assist.decide([False, True], self.last_hands)
+        rec.setdefault("det_t", []).append(self.t)
+        rec.setdefault("det_attached", []).append([False, False])
+
+
+def test_send_keeps_one_time_axis_and_rows_aligned():
+    term = FakeTerm()
+    env, sim, rec = FakeEnv(term, lag=1), FakeSim(), {}
+    robot = ArenaRobot(sim, env, term, ik=None, rec=rec)
+    for _ in range(3):
+        robot.send(np.zeros(29), np.zeros(14), "settle", -1)  # before placement: label78_all only
+    robot.place_done(holds=object())
+    for k in range(4):
+        robot.send(np.zeros(29), np.full(14, k), "track", k)
+    assert len(robot.label78_all) == 7 and robot.placed_tick == 3
+    assert (
+        np.allclose(np.diff(rec["t"]), 0.02)
+        and np.allclose(rec["det_t"], rec["t"])
+        and len(rec["phase"]) == 4
+    )
+    assert len(rec["ctl_hands"]) == len(rec["det_t"]) == 4 and rec["step"] == [0, 1, 2, 3]
+    for i in range(4):  # ctl_hands[i] is what the term applied on the tick of det_t[i]
+        assert np.allclose(rec["ctl_hands"][i], robot.label78_all[3 + i][64:])
+
+
+def test_send_uses_the_applied_hands_for_weld_and_log():
+    term = FakeTerm()
+    env, sim, rec = FakeEnv(term, lag=1), FakeSim(), {}
+    robot = ArenaRobot(sim, env, term, ik=None, rec=rec)
+    robot.place_done(holds=object())
+    closed, opened = np.r_[np.zeros(10), np.ones(4)], np.zeros(14)
+    robot.send(np.zeros(29), closed, "track", 0)
+    robot.send(np.zeros(29), opened, "track", 1)  # the plan opens; the stream still applies closed
+    assert np.allclose(sim.assist.decided[-1], closed)  # the weld saw the applied (closed) hands
+    assert np.allclose(rec["ctl_hands"][1], closed) and np.allclose(rec["q43"][1][29:], opened)
+    assert np.allclose(rec["label78"][1][64:], closed) and sim.assist.applied == 2
+
+
+def test_cause_of_maps_outcomes_and_verdicts():
+    assert cause_of("done", "ok") == "ok"
+    assert {cause_of("done", v) for v in ("no_attach", "far_attach", "tilted")} == {"grasp"}
+    assert cause_of("done", "no_lift") == "lift_shortfall"
+    assert {cause_of("done", v) for v in ("no_release", "reattach")} == {"release"}
+    assert cause_of("tracking", None) == "tracking" and cause_of("grasp", "no_attach") == "grasp"
+
+
+def test_summarize_counts_causes_and_x_band():
+    rows = [
+        {"mode": "D0", "cause": "ok", "xy_ref": [0.33, 0], "case_clear_min_cm": 4.0},
+        {"mode": "D0", "cause": "grasp", "xy_ref": [0.45, 0], "case_clear_min_cm": 1.0},
+        {"mode": "D1", "cause": "ik", "xy_ref": [0.60, 0.1], "case_clear_min_cm": None},
+    ]
+    s = summarize(rows)
+    assert s["D0"]["n"] == 2 and s["D0"]["rate"] == 0.5 and s["D0"]["causes"] == {"ok": 1, "grasp": 1}
+    assert s["D0"]["by_x"] == {"x<=0.40": [1, 1], "x>0.40": [0, 1]} and s["D1"]["causes"] == {"ik": 1}
+    assert s["D0"]["case_clear_min_cm"][1] == pytest.approx(2.5)
+
+
+def test_replay_report_separates_label_integrity_from_reproduction():
+    lab = np.arange(20.0).reshape(5, 4)
+    log = {"label78_all": lab, "det_attached": np.array([0, 1, 1, 0, 0], bool), "low_z": np.zeros(5)}
+    ok = replay_report(log, {"labels_sent": lab.copy(), "det_attached": log["det_attached"].copy(),
+                             "low_z": np.full(5, 0.001)})  # fmt: skip
+    assert ok["pass"] and ok["strict_z"] and ok["low_z_max_diff_cm"] == pytest.approx(0.1)
+    short = replay_report(
+        log, {"labels_sent": lab[:4], "det_attached": log["det_attached"][:4], "low_z": np.zeros(4)}
+    )
+    assert not short["labels_identical"] and not short["pass"]
+    weld = replay_report(log, {"labels_sent": lab.copy(), "det_attached": np.array([0, 1, 0, 0, 0], bool),
+                               "low_z": np.zeros(5)})  # fmt: skip
+    assert weld["labels_identical"] and not weld["weld_identical"] and not weld["pass"]
+
+
+def test_case_clear_is_the_lowest_palm_over_the_case_footprint():
+    c, s = np.cos(0.1), np.sin(0.1)
+    case = [0.5, 0.0, 0.4, 0.0, 0.0, np.sin(0.05), np.cos(0.05)]  # xyz + quat xyzw, yaw 0.1 rad
+    top = 0.8
+    palms = np.array([[0.5, 0.0, top + 0.05], [0.5 + 0.1 * c, 0.1 * s, top + 0.02], [0.9, 0.0, top - 0.1]])
+    assert case_clear_min_cm(palms, case, (0.4, 0.3), top) == pytest.approx(2.0)
+    assert case_clear_min_cm(palms[2:], case, (0.4, 0.3), top) is None
