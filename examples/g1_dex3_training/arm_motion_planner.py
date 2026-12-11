@@ -126,7 +126,6 @@ class PlanRequest:
     takeover: Takeover
     limits: Limits
     held_token: np.ndarray | None = None  # 64: the token the streamer holds now (closed-loop gate start)
-    hold_token: np.ndarray | None = None  # 64: user 12-11, the deploy's own token captured at the goal (init) pose
 
 
 class Refused(Exception):  # noqa: N818 - name fixed by the plan
@@ -1207,9 +1206,6 @@ class PlanResult:
     stats: dict
 
 
-HOLD_SWITCH_S = 1.0  # s, linear token blend from an arm path's last token to the request's hold_token
-
-
 def encode_path(arms, hands, encoder=None):
     """SONIC tokens [N, 64] for a 30 Hz joint path (build_encoder_inputs, no slew limit) and the encoder report.
     encoder: a SonicEncoder to reuse (built here when None)."""
@@ -1326,11 +1322,6 @@ def plan(req: PlanRequest, encoder=None, allow_v_max: float = Limits.v_max, gate
         if req.kind != "hands":
             t = time.monotonic()
             tokens, report = encode_path(arms, hands, encoder)
-            if req.hold_token is not None and req.kind in ("startup", "return"):
-                hold = np.asarray(req.hold_token, float)
-                if hold.shape != (64,) or not np.isfinite(hold).all():
-                    raise Refused("hold_token: must be 64 finite values")
-                stats.update(hold_token=hold.tolist(), hold_switch_s=HOLD_SWITCH_S)
             stats["encode_s"] = time.monotonic() - t
             stats["encoder_clipped"] = report[
                 "clipped_values"

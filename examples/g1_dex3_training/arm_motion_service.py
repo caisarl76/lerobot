@@ -162,7 +162,6 @@ def handle(req, planner, encoder, allow_v_max: float, gate=None) -> dict:
             takeover,
             planner.Limits(**req["limits"]),
             held_token=_arr(req["held_token"], (64,), "held_token") if "held_token" in req else None,
-            hold_token=_arr(req["hold_token"], (64,), "hold_token") if "hold_token" in req else None,
         )
         if preq.held_token is None:
             raise ValueError("held_token: missing (the 64 values of the token held now)")

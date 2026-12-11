@@ -163,8 +163,8 @@ def operator(*actions):
 
 @pytest.fixture
 def rig(tmp_path, monkeypatch):
-    def make(client, *actions, init_hands=INIT_HANDS, gate_dir=None, cut=None, hold=None):
-        np.savez(tmp_path / "init.npz", arms=INIT_ARMS, hands=init_hands, **({} if hold is None else {"hold_token": hold}))
+    def make(client, *actions, init_hands=INIT_HANDS, gate_dir=None, cut=None):
+        np.savez(tmp_path / "init.npz", arms=INIT_ARMS, hands=init_hands)
         a = SimpleNamespace(
             action_space="sonic78", max_token_step=0.0, ready_pose=None, gate_dir=gate_dir, handoff_blend_s=0.1,
             end="planner", start="standing", plan_server="tcp://ws:5591", init_pose=tmp_path / "init.npz",
@@ -629,29 +629,3 @@ def test_debug_cut_on_holding(rig, monkeypatch, mode):
     else:
         assert len(holding) == 25 and len(pub.log) == 25 and pub.closed and not be.pose and t.is_alive()
         assert exited == ([0] if mode == "exit" else [])
-
-
-def test_return_blends_to_the_captured_hold_token(rig):
-    """User 12-11: an init file with the deploy's captured hold_token: arm requests to the init pose carry it, and after
-    the last row the streamer blends to the reply's gated hold token over hold_switch_s and holds it."""
-    hold = np.full(64, 3.0, np.float32)
-
-    def rep(req):
-        r = reply(req)
-        r["stats"].update(hold_token=list(req["hold_token"]), hold_switch_s=0.5)
-        return r
-
-    client = FakeClient((0.0, rep, None))
-    be, pub, _ = rig(client, hold=hold)
-    be.plan_motion("return", INIT_ARMS)
-    assert np.array_equal(client.calls[0]["hold_token"], hold)
-    sw = [e for e in pub.poses() if e["phase"] == "return hold switch"]
-    assert len(sw) == 25 and np.allclose(sw[-1]["token"], hold) and np.array_equal(be.rest_token, hold)
-    assert np.array_equal(be.last_sent, hold)
-
-
-def test_hands_request_has_no_hold_token(rig):
-    client = FakeClient()
-    be, _, _ = rig(client, hold=np.zeros(64, np.float32))
-    be.plan_motion("hands", np.zeros(14))
-    assert "hold_token" not in client.calls[0]

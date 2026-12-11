@@ -331,11 +331,6 @@ class SonicBackend:
         # arm_motion_service; init = (arms, hands) of --init-pose, the pose between trials
         init_pose = getattr(a, "init_pose", None)
         self.init = load_init_pose(init_pose) if init_pose else None
-        # user 12-11: the deploy's own token captured at the init pose (held there instead of our encoded last row)
-        z = np.load(init_pose) if init_pose else {}
-        self.init_hold = np.asarray(z["hold_token"], np.float32) if "hold_token" in z else None
-        if self.init_hold is not None and not (self.init_hold.shape == (64,) and np.isfinite(self.init_hold).all()):
-            raise ValueError(f"{init_pose}: hold_token must be 64 finite values")
         self.takeover: Takeover | None = None  # legs and yaw measured at the POSE switch (the table frame)
         self.stance_arms: np.ndarray | None = None  # arms measured at the POSE switch: the descent goal
         # plan request ids over the whole process (a fresh client per request)
@@ -768,7 +763,6 @@ class SonicBackend:
                     "takeover": {"legs": self.takeover.legs, "yaw": self.takeover.yaw},
                     "limits": dataclasses.asdict(Limits()),
                     "held_token": self.last_sent,
-                    **({"hold_token": self.init_hold} if kind in ("startup", "return") and self.init_hold is not None else {}),
                 }
             )
             if rep is None:
@@ -822,13 +816,6 @@ class SonicBackend:
             )
         self.rest_token, self.rest_hands = tokens[-1].copy(), hands[-1].copy()
         if kind != "hands":
-            hold = np.asarray((rep.get("stats") or {}).get("hold_token", []), np.float32)
-            if hold.shape == (64,) and np.isfinite(hold).all():  # user 12-11: blend to the gated hold token, hold it
-                n = round(float(rep["stats"].get("hold_switch_s", 1.0)) * 50)
-                for i in ticks(n):
-                    w = (i + 1) / n
-                    self.send((1 - w) * tokens[-1] + w * hold, hands[-1], f"{kind} hold switch")
-                self.rest_token = hold.copy()
             return None
         for _ in ticks(HANDS_SETTLE_TICKS):
             self.send(tokens[-1], hands[-1], "hands settle")
