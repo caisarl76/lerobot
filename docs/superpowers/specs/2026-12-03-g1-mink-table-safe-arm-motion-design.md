@@ -170,9 +170,9 @@ candidate and verifies it separately.
        geom come closer;
      - `margin` or more: normal.
    - Otherwise: refuse.
-   - A hand path: no finger or hand geom may drop more than 30 mm under min(its running maximum, `margin`)
-     (so a 5 cm floor at the 8 cm margin), never under 0.5 cm (user 2026-12-10: 2 mm, then 10 mm; user 12-11: 30 mm,
-     after opening the hands at the init pose at 15 cm dipped a thumb to 6.32 cm; opening the hand at a trial end 5.6 cm from the table
+   - A hand path: no finger or hand geom may drop more than 10 mm under min(its running maximum, `margin`)
+     unless it stays at 5 cm or more (`hand_floor`, user 12-11, after opening the hands at the init pose at 15 cm
+     dipped a thumb to 6.32 cm under the old 7 cm), never under 0.5 cm (user 2026-12-10: 2 mm, then 10 mm; opening the hand at a trial end 5.6 cm from the table
      dipped a finger 0.5 mm on 12-09 and 2.1 mm on 12-10, and a finger at 8.03 cm dipped to 8.00 cm).
 2. **Find a geometric path with mink** (a "return"; startup and descent use the lift path, below).
    - `PostureTask` to the goal, plus optional hand `FrameTask` via-points.
