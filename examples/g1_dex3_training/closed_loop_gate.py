@@ -80,7 +80,7 @@ class Reached:
     tilt: np.ndarray  # [T] deg
     table_names: list
     pair_names: list
-    floors: np.ndarray  # [P] R14 floors
+    floors: np.ndarray  # [P] the path's self floors (arm_motion_planner.path_floors)
     end_state: dict  # the reached state after the end hold: body_q [29], base_quat [4], hands [14] (measured)
     path_start: dict  # legs [12] and yaw (deg) when the path starts (after the start hold and the blend)
     # (geom, m): the arm/hand geom farthest from its place in the measured pose at the warm-up end
@@ -107,11 +107,15 @@ class Sim:
 
     def __init__(self, req, finger_pd: bool = True):
         import mujoco
-        from arm_motion_planner import Scene
+        from arm_motion_planner import Scene, path_floors, request_ends
 
         self.mj, self.req, self.finger_pd = mujoco, req, finger_pd
         self.scene = scene = Scene(req.table)
         rob = scene.robot
+        # user 12-11: the plan's per-pair path floors (from the request's start and goal), not the plain R14 floors;
+        # before the placement below (set_state writes the model's data)
+        self.floors = path_floors(scene, req.limits, *request_ends(req, scene))
+        self.pair_cap = float(scene.pair_floors(req.limits).max()) + 0.01
         q0 = scene.set_state(req.state, req.takeover)  # measured pose, pelvis on the floor
         q0[scene.hand_qadr] = (
             req.state.hands_meas
@@ -124,8 +128,6 @@ class Sim:
         _warm(self.dec, rob)
         self.fingers = FingerPD(scene.m, scene.hand_qadr)
         self.foot0 = rob.d.geom_xpos[rob.foot_geoms].copy()
-        self.floors = scene.pair_floors(req.limits)
-        self.pair_cap = float(self.floors.max()) + 0.01
         self.rec = {
             k: [] for k in ("phase", "row", "arms", "hands", "table", "pairs", "floor", "feet", "tilt")
         }
@@ -318,7 +320,7 @@ def judged(r: Reached) -> Reached:
 
 def gate_problems(r: Reached, limits) -> list[str]:
     """Spec gate over every tick after the warm-up hold (phase "hold" is not judged): reached table clearance >= 1.5 cm
-    per geom, R14 self floors, 8 foot contacts, feet moved <= 1 cm, tilt < 5 deg, reached arm joint speed <= 1.5 rad/s
+    per geom, the path's self floors (path_floors), 8 foot contacts, feet moved <= 1 cm, tilt < 5 deg, reached arm joint speed <= 1.5 rad/s
     over 0.1 s windows; and the warm-up end within MISMATCH_M of the measured pose. NaN fails."""
     out = []
     if not r.mismatch[1] <= MISMATCH_M:

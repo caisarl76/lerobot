@@ -173,6 +173,17 @@ class GateTests(unittest.TestCase):
             quiet.mean(), 0.98
         )  # check's lagged number: within 1 mm except at contact bounces
 
+    def test_reached_self_check_uses_the_path_floors(self):
+        """User 12-11: the gate judges the reached path against the plan's per-pair path floors (start and goal of the
+        request), not the plain R14 floors. Waist pitched 0.15 rad more (as the deploy): pairs come under their R14 floors."""
+        body = self.req.state.body_q.copy()
+        body[14] += 0.15
+        req = dataclasses.replace(self.req, state=dataclasses.replace(self.req.state, body_q=body))
+        floors = self.cg.Sim(req).floors
+        scene = self.amp.Scene(req.table)
+        np.testing.assert_array_equal(floors, self.amp.path_floors(scene, req.limits, *self.amp.request_ends(req, scene)))
+        self.assertTrue((floors < scene.pair_floors(req.limits)).any())
+
     def test_gate_refuses_reached_contact(self):
         # a straight stance -> init path (no lift path) runs into the table edge in the sim
         arms = self.amp.retime(np.array([self.sts.STANCE_ARMS, self.init_arms]), 1.0, 4.0, 1.0)

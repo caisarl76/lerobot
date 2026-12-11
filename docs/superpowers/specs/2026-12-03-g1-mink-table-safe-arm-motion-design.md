@@ -160,6 +160,9 @@ candidate and verifies it separately.
    - Self-collision is checked per geom pair: every arm/hand–body pair and every left–right arm pair keeps at
      least 1 cm, except an explicit list of adjacent-hull pairs that overlap in the model at the known poses
      (each with its own floor). The path search and the dense check use the same per-pair rule.
+   - Per path (user 12-11): a pair under that floor at the path's start or goal gets min(start, goal) − 1 mm on that
+     path, never under 0 (a pair under 1 mm at either end is refused); a pair above its floor at both ends keeps it.
+     Validate, mink, the shortcut, verify and the gate's reached check all use these path floors.
    - The request's limits are checked first: real finite numbers, positive caps, 0 < start minimum ≤ margin,
      and never looser than the service defaults (a looser offline candidate needs an offline-only switch).
    - The start may be closer to the table, for example at a trial end. Three cases:
@@ -255,7 +258,8 @@ push it). So the path shape changes; the robot turn is not fought:
   5. *posture*: joint posture to the exact goal.
   The over-the-table height is the highest goal palm + 8 cm. In *out* and *up* every arm/hand geom keeps 18 cm from
   the table (a geom already closer at the start keeps its start distance); in *over*, *down* and *posture* the normal
-  `margin`. The whole lift path keeps arm/hand–body pairs ≥ 3 cm (the `ALLOWED_BODY_PAIRS` keep their own floors).
+  `margin`. The whole lift path keeps arm/hand–body pairs ≥ 3 cm (the `ALLOWED_BODY_PAIRS` keep their own floors; per
+  path as in step 1, a pair under it at the path's ends keeps min(ends) − 1 mm).
   It is not shortcut-smoothed (that would cut the corner back toward the edge).
 - **Fingers closed (user).** The hands close to a fist (`FIST_HANDS`: index, middle and thumb_2 at 90 % of their
   closing end, thumb_0 and thumb_1 at 0) on the way up: hand reach 14.5 → 11 cm. They close once both palms are

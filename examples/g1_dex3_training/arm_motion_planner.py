@@ -446,11 +446,13 @@ class Scene:
         tighten it), else limits.body_min."""
         return np.array([ALLOWED_BODY_PAIRS.get(n, limits.body_min) for n in self.pair_names])
 
-    def self_collision(self, qpos: np.ndarray, limits: Limits, d: np.ndarray | None = None) -> str | None:
+    def self_collision(
+        self, qpos: np.ndarray, limits: Limits, d: np.ndarray | None = None, floors: np.ndarray | None = None
+    ) -> str | None:
         """The pair deepest under its floor, as a message, or None. NaN counts as under. d: pair_distances(qpos), if
-        the caller already has it."""
+        the caller already has it. floors: the path's floors (path_floors); None = pair_floors(limits)."""
         d = self.pair_distances(qpos) if d is None else d
-        floors = self.pair_floors(limits)
+        floors = self.pair_floors(limits) if floors is None else floors
         short = np.where(np.isnan(d), np.inf, floors - d)
         i = int(np.argmax(short))
         if not short[i] > 0:
@@ -464,9 +466,35 @@ class Scene:
         return self.table_distances(qpos).min(), pairs[~self.left_right].min(), pairs[self.left_right].min()
 
 
+SELF_SLACK = 0.001  # m, user 12-11: a pair under its R14 floor at a path end may come this much closer on the path
+
+
+def path_floors(scene: Scene, limits: Limits, q_start: np.ndarray, q_goal: np.ndarray) -> np.ndarray:
+    """User 12-11: the per-pair self floors of one path. A pair at or above its R14 floor (pair_floors) at both ends
+    keeps it; else min(d_start, d_goal) - SELF_SLACK, never under 0: a pair under SELF_SLACK at an end gets SELF_SLACK,
+    so that end is refused (no penetration). NaN gets SELF_SLACK (refused)."""
+    r14 = scene.pair_floors(limits)
+    cap = r14.max() + 0.01  # a capped distance is above every floor: such a pair keeps R14
+    m = np.minimum(scene.pair_distances(q_start, cap), scene.pair_distances(q_goal, cap))
+    return np.where(m >= r14, r14, np.where(m >= SELF_SLACK, m - SELF_SLACK, SELF_SLACK))
+
+
+def request_ends(req: PlanRequest, scene: Scene) -> tuple[np.ndarray, np.ndarray]:
+    """(q_start, q_goal) of a request, full qpos, as validate judges them: the measured state (hands = hands_cmd), and
+    the goal arms (hands for "hands"); a startup ends with FIST_HANDS, a descent with open hands."""
+    q_start = scene.set_state(req.state, req.takeover)
+    q_goal = q_start.copy()
+    q_goal[scene.hand_qadr if req.kind == "hands" else scene.arm_qadr] = req.goal
+    if req.kind == "startup":  # the lift path ends with the fist, the descent with open hands
+        q_goal[scene.hand_qadr] = FIST_HANDS
+    elif req.kind == "descent":
+        q_goal[scene.hand_qadr] = 0.0
+    return q_start, q_goal
+
+
 def validate(req: PlanRequest, scene: Scene, allow_v_max: float = Limits.v_max) -> None:
     """Limits (R16), kind, state_problems, table bounds, feet planted since the take-over (user 12-04), joint limits,
-    start rule, goal table clearance (R15 per geom for a hand path), per-pair self-collision (R14).
+    start rule, goal table clearance (R15 per geom for a hand path), per-pair self-collision (R14, path_floors).
     Raises Refused. Every comparison is written so that NaN refuses."""
     lim, state, table = req.limits, req.state, req.table
     if problems := limits_problems(lim, allow_v_max):
@@ -502,19 +530,13 @@ def validate(req: PlanRequest, scene: Scene, allow_v_max: float = Limits.v_max) 
     ):
         if not ((vals >= lo_ - LIMIT_TOL) & (vals <= hi_ + LIMIT_TOL)).all():
             raise Refused(f"joint limit: {name} outside the joint range")
-    q_start = scene.set_state(state, req.takeover)
+    q_start, q_goal = request_ends(req, scene)
     d_start = scene.table_distances(q_start)
     start = d_start.min()
     if not start >= lim.start_min:
         raise Refused(
             f"start clearance: {start * 100:.2f} cm to the table (min {lim.start_min * 100:.1f} cm)"
         )
-    q_goal = q_start.copy()
-    q_goal[scene.hand_qadr if hands_kind else scene.arm_qadr] = goal
-    if req.kind == "startup":  # the lift path ends with the fist, the descent with open hands
-        q_goal[scene.hand_qadr] = FIST_HANDS
-    elif req.kind == "descent":
-        q_goal[scene.hand_qadr] = 0.0
     d_goal = scene.table_distances(q_goal)
     if (
         hands_kind
@@ -527,8 +549,9 @@ def validate(req: PlanRequest, scene: Scene, allow_v_max: float = Limits.v_max) 
         raise Refused(
             f"goal clearance: {d_goal.min() * 100:.2f} cm to the table (need {lim.margin * 100:.1f} cm)"
         )
+    floors = path_floors(scene, lim, q_start, q_goal)
     for name, q in (("start", q_start), ("goal", q_goal)):
-        if why := scene.self_collision(q, lim):
+        if why := scene.self_collision(q, lim, floors=floors):
             raise Refused(f"{name} self-collision: {why}")
 
 
@@ -564,10 +587,16 @@ def table_floors(scene: Scene, q_start: np.ndarray, limits: Limits) -> np.ndarra
     return np.where(d < pad, np.maximum(np.minimum(pad, d - TABLE_TOL), limits.start_min), pad)
 
 
-def _ik_problem(scene: Scene, q0: np.ndarray, limits: Limits, table_floor: np.ndarray | None = None):
+def _ik_problem(
+    scene: Scene,
+    q0: np.ndarray,
+    limits: Limits,
+    table_floor: np.ndarray | None = None,
+    floors: np.ndarray | None = None,
+):
     """The mink model, limits and constraints solve_path uses: (model, limits, [DofFreezingTask on every non-arm dof]).
     table_floor: per table geom minimum distance (table_floors, the R23 retreat only); None = margin + SOLVER_PAD for
-    every geom (the search)."""
+    every geom (the search). floors: per self pair (path_floors); None = pair_floors(limits)."""
     import mink
 
     arm_dof = scene.robot.vadr[15:29]
@@ -584,7 +613,7 @@ def _ik_problem(scene: Scene, q0: np.ndarray, limits: Limits, table_floor: np.nd
             m, pairs, minimum_distance_from_collisions=d_min, collision_detection_distance=d_min + 0.05
         )
 
-    floors = scene.pair_floors(limits)
+    floors = scene.pair_floors(limits) if floors is None else floors
     pad = limits.margin + SOLVER_PAD
     tf = np.full(len(scene.table_geoms), pad) if table_floor is None else np.asarray(table_floor, float)
     full = [g for g, f in zip(scene.table_geoms, tf, strict=True) if f == pad]
@@ -598,7 +627,7 @@ def _ik_problem(scene: Scene, q0: np.ndarray, limits: Limits, table_floor: np.nd
             for g, f in zip(scene.table_geoms, tf, strict=True)
             if f != pad
         ),
-        # R14: one limit per floor group (body_min for all but the ALLOWED_BODY_PAIRS)
+        # R14: one limit per floor group (body_min for all but the ALLOWED_BODY_PAIRS and the pairs path_floors relaxed)
         *(
             avoid(
                 [([a], [b]) for (a, b), f in zip(scene.self_pairs, floors, strict=True) if f == floor],
@@ -634,24 +663,27 @@ def solve_path(
     "timeout" | "stalled: ..." | "retreat: ...")."""
     deadline = time.monotonic() + limits.wall_s
     q_real = np.asarray(q0, float)
+    # R9: the goal may sit up to LIMIT_TOL outside the range (validate allows it); clip it in
+    goal = np.clip(np.asarray(goal_arms, float), *scene.arm_range.T)
+    q_end = q_real.copy()
+    q_end[scene.arm_qadr] = goal
+    floors = path_floors(scene, limits, q_real, q_end)  # user 12-11: from the real start and goal, the whole path
     # R23: a start with a table geom under margin + SOLVER_PAD first retreats straight up (palms +z) above it
     pre = q_real[None]
     if not (scene.table_distances(q_real) >= limits.margin + SOLVER_PAD).all():
-        pre = _retreat(scene, q_real, limits, deadline)
+        pre = _retreat(scene, q_real, limits, deadline, floors=floors)
     q0 = pre[-1]
-    # R9: the goal may sit up to LIMIT_TOL outside the range (validate allows it); clip it in
-    goal = np.clip(np.asarray(goal_arms, float), *scene.arm_range.T)
     q_goal = q0.copy()
     q_goal[scene.arm_qadr] = goal
 
     # the search starts at or above margin + SOLVER_PAD on every geom: plain floors (R22 floors act in the retreat only)
     def forward():
-        return _solve_one(scene, q0, goal, limits, vias, deadline)
+        return _solve_one(scene, q0, goal, limits, vias, deadline, floors=floors)
 
     def backward():
         start = np.clip(q0[scene.arm_qadr], *scene.arm_range.T)
         # reversed, it ends within GOAL_TOL of the start: begin at the exact start (verified like the rest later)
-        path = np.vstack([q0, _solve_one(scene, q_goal, start, limits, vias, deadline)[::-1]])
+        path = np.vstack([q0, _solve_one(scene, q_goal, start, limits, vias, deadline, floors=floors)[::-1]])
         d = np.array([scene.table_distances(q) for q in path])
         if why := table_rule_violation(d, limits.margin, limits.start_min, names=scene.table_names):
             raise Refused(f"stalled: the backward path breaks the start rule: {why}")
@@ -676,7 +708,7 @@ def solve_path(
         info["direction"] = direction
         info["retreat_rows"] = len(pre) - 1
         info["unsmoothed"] = path
-    return _shortcut(scene, path, limits, deadline)
+    return _shortcut(scene, path, limits, deadline, floors=floors)
 
 
 RETREAT_MAX = 0.10  # m, R23: palm travel cap of the retreat
@@ -685,15 +717,18 @@ RETREAT_DAMPING = (
 )
 
 
-def _retreat(scene: Scene, q0: np.ndarray, limits: Limits, deadline: float) -> np.ndarray:
+def _retreat(
+    scene: Scene, q0: np.ndarray, limits: Limits, deadline: float, floors: np.ndarray | None = None
+) -> np.ndarray:
     """R23: from a start with table geoms under margin + SOLVER_PAD, move the palms straight up (+z in the take-over frame,
     x and y kept) with mink under every solve_path limit and the R22 per-geom floors of the start, until every table geom
     is >= margin + SOLVER_PAD. Returns the samples (the first is q0). Raises Refused("retreat: ...") when that is not
-    reached within RETREAT_MAX of palm travel, the solve stalls or the QP fails; Refused("timeout")."""
+    reached within RETREAT_MAX of palm travel, the solve stalls or the QP fails; Refused("timeout"). floors: the path's
+    self floors (path_floors); None = pair_floors(limits)."""
     import mink
 
     pad = limits.margin + SOLVER_PAD
-    m, mink_limits, freeze = _ik_problem(scene, q0, limits, table_floors(scene, q0, limits))
+    m, mink_limits, freeze = _ik_problem(scene, q0, limits, table_floors(scene, q0, limits), floors)
     arm_dof = scene.robot.vadr[15:29]
     bodies = [b for s in ("left", "right") for b in scene.robot.palm[s]]
     cfg = mink.Configuration(m, q0.copy())
@@ -740,15 +775,16 @@ def _solve_one(
     limits: Limits,
     vias: bool,
     deadline: float,
+    floors: np.ndarray | None = None,
 ) -> np.ndarray:
-    """One mink search q0 -> goal (14 arm values, in range): plain, then each via set. Raises Refused("solver" |
-    "stalled" | "timeout")."""
+    """One mink search q0 -> goal (14 arm values, in range): plain, then each via set; floors as _ik_problem. Raises
+    Refused("solver" | "stalled" | "timeout")."""
     import mink
 
     q_goal = q0.copy()
     q_goal[scene.arm_qadr] = goal
     arm_dof = scene.robot.vadr[15:29]
-    m, mink_limits, freeze = _ik_problem(scene, q0, limits)
+    m, mink_limits, freeze = _ik_problem(scene, q0, limits, floors=floors)
     posture = mink.PostureTask(m, cost=1.0)
     posture.set_target(q_goal)
     # keeps the redundant arm dofs near the goal while a palm via-point leads
@@ -817,11 +853,14 @@ SHORTCUT_STEP = (
 )
 
 
-def _shortcut(scene: Scene, path: np.ndarray, limits: Limits, deadline: float) -> np.ndarray:
+def _shortcut(
+    scene: Scene, path: np.ndarray, limits: Limits, deadline: float, floors: np.ndarray | None = None
+) -> np.ndarray:
     """R17 shortcut smoothing: try replacing path[i..j] by the straight joint segment (the whole path first, then random
     pairs, seeded) and keep it only if its samples, SHORTCUT_STEP apart, pass: joint limits (widened to the start, as in
     the solve), the R15 table rule at margin + SOLVER_PAD on the segment (given the running maximum before it), the R15
-    rule at margin over the whole new path, and the R14 per-pair floors. Stops after SHORTCUT_TRIES or at the deadline
+    rule at margin over the whole new path, and the per-pair floors (floors: path_floors; None = R14). Stops after
+    SHORTCUT_TRIES or at the deadline
     and returns the path so far (never a partial path: every kept piece passed)."""
     rng = np.random.default_rng(0)
     lo = np.minimum(scene.arm_range[:, 0], path[0, scene.arm_qadr])
@@ -853,7 +892,7 @@ def _shortcut(scene: Scene, path: np.ndarray, limits: Limits, deadline: float) -
             np.vstack([d[: i + 1].max(0), d_seg]), limits.margin + SOLVER_PAD, limits.start_min
         ) or table_rule_violation(new_d, limits.margin, limits.start_min):
             continue
-        if any(scene.self_collision(q, limits, scene.pair_distances(q, pair_cap)) for q in seg):
+        if any(scene.self_collision(q, limits, scene.pair_distances(q, pair_cap), floors) for q in seg):
             continue
         path, d = np.vstack([path[: i + 1], seg, path[j:]]), new_d
     return path
@@ -886,7 +925,8 @@ def lift_path(
     limits and freezing): out (LIFT_OUT_DY sideways), up (straight up to the highest goal palm + LIFT_ABOVE; spread
     LIFT_SPREAD sideways when stuck, at most LIFT_SPREADS times), over (above the goal palms), down (onto them), then the
     joint posture to arms_high. In out and up every geom keeps min(LIFT_SIDE_MARGIN, max(d_start - TABLE_TOL, margin +
-    SOLVER_PAD)) from the table, after that margin + SOLVER_PAD; arm/hand-body pairs keep LIFT_BODY_MIN throughout. The
+    SOLVER_PAD)) from the table, after that margin + SOLVER_PAD; arm/hand-body pairs keep LIFT_BODY_MIN throughout
+    (path_floors of the lift path's ends: a pair under it at q_low or the end keeps min(ends) - SELF_SLACK). The
     hands close (switch) once both palms are FIST_SPLIT_DZ up and the whole closing motion at those arms clears every
     floor + FIST_SWEEP_PAD (tested every LIFT_SWITCH_EVERY steps). marks (if given) is filled with the phase marks
     (name, row, residual m). No shortcut smoothing. Raises Refused("lift: ..." |
@@ -908,10 +948,13 @@ def lift_path(
     p_low, p_high = palms(q_low), palms(q_high)
     z_top = max(p[2] for p in p_high.values()) + LIFT_ABOVE
     d0 = scene.table_distances(q_low)
+    q_end = q_high.copy()
+    q_end[scene.hand_qadr] = hands_high
+    floors = path_floors(scene, lim, q_low, q_end)  # user 12-11: from the lift path's own ends, on LIFT_BODY_MIN
     side = _ik_problem(
-        scene, q_low, lim, np.minimum(LIFT_SIDE_MARGIN, np.maximum(d0 - TABLE_TOL, lim.margin + SOLVER_PAD))
+        scene, q_low, lim, np.minimum(LIFT_SIDE_MARGIN, np.maximum(d0 - TABLE_TOL, lim.margin + SOLVER_PAD)), floors
     )
-    norm = _ik_problem(scene, q_low, lim)
+    norm = _ik_problem(scene, q_low, lim, floors=floors)
     m = side[0]
     tasks = {
         s: [mink.FrameTask(m.body(b).name, "body", position_cost=1.0, orientation_cost=0.0) for b in palm[s]]
@@ -925,7 +968,7 @@ def lift_path(
     path, switch = [q_low.copy()], []
     marks = [] if marks is None else marks
     h0 = q_low[scene.hand_qadr].copy()
-    floors = scene.pair_floors(lim) + FIST_SWEEP_PAD
+    floors = floors + FIST_SWEEP_PAD
 
     def sweep_ok(q):
         for f in np.linspace(0, 1, 11):
@@ -1061,7 +1104,8 @@ def verify(
     Start at the measured state, joint limits (the measured start may sit outside, as validated), speed and
     acceleration caps at fps on every arm and hand joint; then, linearly interpolated at DENSE_HZ and subdivided until no
     arm/hand geom moves more than DENSE_STEP between checks: the R15 per-geom table rule (table_rule_violation) and the
-    R14 per-pair self-collision floors (Scene.self_collision) at every check, with no tolerance beyond theirs (hand: a "hands"
+    per-pair self-collision floors (path_floors of q0 and the last row) at every check, with no tolerance beyond
+    theirs (hand: a "hands"
     path, R15 per hand_rule). Raises
     Refused("verify: ..."); returns the clearances (capped VERIFY_CAP_PAD over margin / the largest floor: a value
     at the cap means "at least that") and the speed and acceleration reached."""
@@ -1122,11 +1166,12 @@ def verify(
     # distances capped just above every threshold: the table rule and the floors give the same verdicts as uncapped
     table_cap = limits.margin + VERIFY_CAP_PAD
     pair_cap = scene.pair_floors(limits).max() + VERIFY_CAP_PAD
+    floors = path_floors(scene, limits, q0, configs(np.array([n - 1.0]))[0])  # user 12-11
     table = np.empty((len(qs), len(scene.table_geoms)))
     pairs = np.empty((len(qs), len(scene.self_pairs)))
     for k, q in enumerate(qs):
         table[k], pairs[k] = scene.table_distances(q, table_cap), scene.pair_distances(q, pair_cap)
-        if why := scene.self_collision(q, limits, pairs[k]):
+        if why := scene.self_collision(q, limits, pairs[k], floors):
             raise Refused(f"verify: self-collision at {u[k] / fps:.3f} s: {why}")
     rule = hand_rule(limits) if hand else (limits.margin, limits.start_min, TABLE_TOL)
     if why := table_rule_violation(table, *rule, names=scene.table_names):

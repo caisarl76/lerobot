@@ -64,6 +64,17 @@ BENT_LEGS_WAIST = {
                         0.520732, -0.155352, -0.021575, -0.007376, -0.005872, 0.002453],
 }  # fmt: skip
 
+# NVIDIA deploy stance (Task 8b, s2_gap20 first request, 12-11): legs bent, waist pitched 0.154 rad, hands closed as
+# measured at the POSE switch. right_hand_thumb_1 ~ right_hip_roll is ~0.3 cm here, under its 1 cm R14 floor.
+DEPLOY_BODY = np.array([
+    -0.025299, 0.100456, 0.013609, 0.339557, -0.246501, -0.076669, 0.000987, -0.053513, -0.313794, 0.292118,
+    -0.218290, -0.003487, -0.007883, 0.022097, 0.153538, -0.055459, 0.331266, -0.735350, 0.972391, -0.279448,
+    -0.083649, 0.144934, -0.091956, -0.306454, 0.738581, 1.009673, 0.294506, 0.020818, -0.252483,
+])  # fmt: skip
+DEPLOY_QUAT = np.array([0.999364, -0.009953, -0.031601, -0.013189])
+DEPLOY_HANDS = np.array([0.0, 0.01, 1.73, -1.53, -1.72, -1.53, -1.73, -0.01, -0.04, -1.72, 1.53, 1.73, 1.53, 1.72])
+THUMB_HIP = ("right_hand_thumb_1_link/0", "right_hip_roll_link/0")
+
 HAS_SCENE = Path(
     f"{os.environ.get('GEAR_ROOT', '/nonexistent')}/gear_sonic/data/robot_model/model_data/g1/scene_43dof.xml"
 ).exists()
@@ -561,7 +572,9 @@ class SceneTests(unittest.TestCase):
         floors = scene.pair_floors(Limits())
         self.assertTrue((dg[listed] >= floors[listed]).all())  # every listed pair stays above its floor
         i = int(np.argmin(np.where(np.isin(np.arange(len(dg)), listed), np.inf, dg)))
-        self.assertTrue(0 < dg[i] < 0.01, dg[i])  # the old -2 cm penetration rule would have passed it
+        self.assertTrue(0 < dg[i] < 0.01, dg[i])
+        self.validate(self.state(self.STANCE), goal, table)  # user 12-11: per-path floor min(start, goal) - 1 mm
+        goal[1] -= 0.07  # about -0.6 cm: the old -2 cm penetration rule would have passed it; under 1 mm is refused
         with self.assertRaisesRegex(Refused, "goal self-collision: left_shoulder_yaw_link/0 to torso_link/0"):
             self.validate(self.state(self.STANCE), goal, table)
 
@@ -782,7 +795,7 @@ class SceneTests(unittest.TestCase):
     def test_plan_falls_back_to_unsmoothed_path(self):
         from unittest import mock
 
-        def bad_shortcut(scene, path, limits, deadline):
+        def bad_shortcut(scene, path, limits, deadline, **kw):
             return path[[0, -1]]  # straight start -> goal: through the margin at the table edge at gap 0.20
 
         req = self.request(self.state(self.STANCE), INIT92_ARMS, TableBox.from_gap(0.20), "return")
@@ -848,7 +861,7 @@ class SceneTests(unittest.TestCase):
         with (
             mock.patch.object(self.amp, "_solve_one", side_effect=fake_solve),
             mock.patch.object(
-                self.amp, "_retreat", lambda scene, q, limits, deadline: q[None]
+                self.amp, "_retreat", lambda scene, q, limits, deadline, **kw: q[None]
             ),  # the solve only (R23)
             self.assertRaisesRegex(Refused, "start rule"),
         ):
@@ -1053,6 +1066,75 @@ class SceneTests(unittest.TestCase):
                 with self.assertRaisesRegex(Refused, "feet moved since take-over"):
                     self.amp.validate(req, self.amp.Scene(table))
         self.assertEqual((Limits().feet_tol_m, Limits().wall_s), (0.04, 6.0))
+
+    # --- per-path self floors (user 12-11) ---
+
+    def deploy_request(self, kind, goal, body=DEPLOY_BODY, gap=0.20):
+        state = make_state(body, hands_cmd=DEPLOY_HANDS, quat=DEPLOY_QUAT)
+        takeover = Takeover(np.asarray(body[:12], float), yaw_deg(DEPLOY_QUAT))
+        return PlanRequest(1, kind, state, np.asarray(goal, float), TableBox.from_gap(gap), takeover, Limits())
+
+    def test_path_floors_accept_the_deploy_stance(self):
+        """A pair under its R14 floor at the path start or goal gets min(start, goal) - 1 mm on that path. From the
+        deploy stance (thumb_1 ~ hip roll at ~0.3 cm) a hand path (both thumb_1 joints +0.3 rad) and a return path
+        (closed hands held; gap 0.30: at 0.20 the closed hands at the init pose are 7.97 cm from the table) plan, and no
+        row brings the pair under 0.2 cm."""
+        thumbs = DEPLOY_HANDS.copy()
+        thumbs[[1, 8]] += 0.3
+        req = self.deploy_request("hands", thumbs)
+        scene = self.amp.Scene(req.table)
+        q0 = scene.set_state(req.state, req.takeover)
+        i = scene.pair_names.index(THUMB_HIP)
+        d0 = scene.pair_distances(q0)[i]
+        self.assertTrue(0.002 < d0 < 0.004, d0)
+        self.assertEqual(scene.pair_floors(Limits())[i], 0.01)
+        for r in (req, self.deploy_request("return", INIT_LIFT_ARMS, gap=0.30)):
+            res = self.amp.plan(r)
+            self.assertTrue(res.ok, f"{r.kind}: {res.reason}")
+            for a, h in zip(res.arms, res.hands, strict=True):
+                q = q0.copy()
+                q[scene.arm_qadr], q[scene.hand_qadr] = a, h
+                self.assertGreaterEqual(scene.pair_distances(q)[i], 0.002, r.kind)
+
+    def test_path_floor_stays_r14_for_a_pair_clear_at_both_ends(self):
+        """A pair at ~3 cm at the start and the goal keeps its 1 cm floor: a path that dips it to ~0.5 cm is refused."""
+        scene = self.amp.Scene(TableBox.from_gap(0.50))
+        i = scene.pair_names.index(("left_shoulder_yaw_link/0", "torso_link/0"))
+
+        def arms_at(d):  # left shoulder roll toward the torso until the pair is at d (bisection)
+            lo, hi = 0.0, 0.4
+            for _ in range(40):
+                arms = self.STANCE.copy()
+                arms[1] -= (lo + hi) / 2
+                got = scene.pair_distances(scene.set_state(self.state(arms), nominal_takeover()))[i]
+                lo, hi = ((lo + hi) / 2, hi) if got > d else (lo, (lo + hi) / 2)
+            return arms
+
+        end, dip = arms_at(0.03), arms_at(0.005)
+        q0 = scene.set_state(self.state(end), nominal_takeover())
+        self.assertAlmostEqual(scene.pair_distances(q0)[i], 0.03, delta=1e-4)
+        self.assertEqual(self.amp.path_floors(scene, Limits(), q0, q0)[i], 0.01)
+        path = retime(np.array([end, dip, end]), 1.0, 4.0, 1.0)
+        with self.assertRaisesRegex(
+            Refused, r"^verify: self-collision .*left_shoulder_yaw_link/0 to torso_link/0 at 0\.\d+ cm \(floor 1\.00 cm\)"
+        ):
+            self.amp.verify(scene, q0, path, np.zeros((len(path), 14)), Limits())
+
+    def test_start_pair_under_1mm_refused(self):
+        """A pair under 1 mm at the start is refused as a start self-collision (the deploy waist pitched further)."""
+        scene = self.amp.Scene(TableBox.from_gap(0.20))
+        i = scene.pair_names.index(THUMB_HIP)
+        lo, hi = DEPLOY_BODY[14], DEPLOY_BODY[14] + 0.1
+        for _ in range(40):  # waist pitch with the pair at 0.05 cm
+            body = DEPLOY_BODY.copy()
+            body[14] = (lo + hi) / 2
+            req = self.deploy_request("hands", FIST_HANDS, body)
+            got = scene.pair_distances(scene.set_state(req.state, req.takeover))[i]
+            lo, hi = ((lo + hi) / 2, hi) if got > 0.0005 else (lo, (lo + hi) / 2)
+        with self.assertRaisesRegex(
+            Refused, r"^start self-collision: right_hand_thumb_1_link/0 to right_hip_roll_link/0 at 0\.05 cm \(floor 0\.10 cm\)"
+        ):
+            self.amp.validate(req, scene)
 
 
 @unittest.skipUnless(HAS_SCENE, "GEAR_ROOT has no scene_43dof.xml")
