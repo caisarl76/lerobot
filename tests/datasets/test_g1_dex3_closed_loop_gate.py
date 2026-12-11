@@ -184,6 +184,15 @@ class GateTests(unittest.TestCase):
         np.testing.assert_array_equal(floors, self.amp.path_floors(scene, req.limits, *self.amp.request_ends(req, scene)))
         self.assertTrue((floors < scene.pair_floors(req.limits)).any())
 
+    def test_simulate_judges_the_hold_switch(self):
+        """User 12-11: with a hold token the reached motion has a judged 1 s "switch" (last token -> hold token), and the
+        end hold plays the hold token."""
+        tokens, hands = np.asarray(self.res.tokens, np.float32), np.asarray(self.res.hands, float)
+        r = self.cg.simulate(self.req, tokens, hands, hold=tokens[0])
+        self.assertEqual(int((r.phase == "switch").sum()), round(self.amp.HOLD_SWITCH_S * self.cg.TICK_HZ))
+        self.assertIn("switch", set(self.cg.judged(r).phase))
+        self.assertEqual(int((r.phase == "end").sum()), round(self.cg.HOLD_S * self.cg.TICK_HZ))
+
     def test_gate_refuses_reached_contact(self):
         # a straight stance -> init path (no lift path) runs into the table edge in the sim
         arms = self.amp.retime(np.array([self.sts.STANCE_ARMS, self.init_arms]), 1.0, 4.0, 1.0)
