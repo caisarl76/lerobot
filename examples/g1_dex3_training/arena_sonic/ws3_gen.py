@@ -189,6 +189,12 @@ def _arena_parser():
     p.add_argument("--mode", choices=("D0", "D1", "source"), default="D0")
     p.add_argument("--source", type=int, default=0, help="run --mode source: the demo index")
     p.add_argument("--trials", type=int, default=1)
+    p.add_argument(
+        "--first",
+        type=int,
+        default=0,
+        help="run: index of the first trial (one trial per process: --trials 1)",
+    )
     p.add_argument("--log", help="replay: a run's trial_NNN.npz")
     return p
 
@@ -246,10 +252,13 @@ def run(argv) -> None:
         )
         fk0 = ik.fk(DEFAULT_Q29)
         palm_off = fk0["right"][:3, :3].T @ (fk0["right_palm"] - fk0["right"][:3, 3])
-        srcs, fns, rng = load_sources(Path(args.sources)), autodata_fns(), np.random.default_rng(args.seed)
+        srcs, fns = load_sources(Path(args.sources)), autodata_fns()
         out = Path(args.out)
         out.mkdir(parents=True, exist_ok=True)
-        for trial in range(args.trials):
+        for trial in range(args.first, args.first + args.trials):
+            rng = np.random.default_rng(
+                [args.seed, trial]
+            )  # same placement whether the trial runs alone or in a batch
             if args.mode == "source":
                 x, y, yaw = (*srcs[args.source].xy_ref, 0.0)
             else:
