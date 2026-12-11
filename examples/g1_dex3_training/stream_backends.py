@@ -816,6 +816,13 @@ class SonicBackend:
             )
         self.rest_token, self.rest_hands = tokens[-1].copy(), hands[-1].copy()
         if kind != "hands":
+            hold = np.asarray((rep.get("stats") or {}).get("hold_token", []), np.float32)
+            if hold.shape == (64,) and np.isfinite(hold).all():  # user 12-11 option 1: blend to the gated hold token
+                n = round(float(rep["stats"].get("hold_switch_s", 1.0)) * 50)
+                for i in ticks(n):
+                    w = (i + 1) / n
+                    self.send((1 - w) * tokens[-1] + w * hold, hands[-1], f"{kind} hold switch")
+                self.rest_token = hold.copy()
             return None
         for _ in ticks(HANDS_SETTLE_TICKS):
             self.send(tokens[-1], hands[-1], "hands settle")
