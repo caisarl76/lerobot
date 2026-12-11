@@ -111,9 +111,11 @@ service, with the arms and the hands of every sample in the check.
 **Validity range.** The planner refuses the request with a reason if any of these fail. All bounds are
 initial values, tuned by the checks:
 - the state is older than 0.2 s;
-- tilt from `base_quat` is over 3°;
-- a waist joint is more than 0.1 rad from nominal;
-- a leg joint is more than 0.5 rad from nominal standing (sanity bound; see "Session check update");
+- tilt from `base_quat` is over 5° (user 12-11; was 3°);
+- a waist joint is more than 0.2 rad from nominal (user 12-11; was 0.1 rad);
+- a leg joint is more than 0.6 rad from nominal standing (sanity bound, user 12-11; was 0.5 rad; see "Session check update").
+  NVIDIA's deploy stands in planner mode with the waist pitched 0.14–0.155 rad, tilt up to 3.6° and a leg up to
+  0.53 rad from nominal (Task 8, 12-10); the user chose to raise the nominal bounds, not to compare with the take-over;
 - **the robot moved since take-over:** the feet-planted check fails (below), or the base yaw differs by more
   than 15°. The table pose is then unknown. The streamer says to re-measure the table and
   restart the session;
@@ -129,7 +131,7 @@ nominal and bends the ankles 0.17–0.22 rad to balance forward arms, and that t
   and a relative yaw between them of at most 8° (user 12-09; was 3°: the sim showed a 4° twist after one trial,
   judged acceptable from the video) (measured separately, so one foot turning in place is a yaw,
   not a translation)
-  (service side). Legs may bend; a sanity bound of 0.5 rad from nominal stays on the streamer side;
+  (service side). Legs may bend; a sanity bound of 0.6 rad from nominal (user 12-11) stays on the streamer side;
 - the yaw-since-take-over limit is 15° (the planner turns its model by the measured yaw); Task 8 measures
   whether the turning is real.
 
@@ -168,8 +170,9 @@ candidate and verifies it separately.
        geom come closer;
      - `margin` or more: normal.
    - Otherwise: refuse.
-   - A hand path: no finger or hand geom may drop more than 10 mm under min(its running maximum, `margin`),
-     never under 0.5 cm (user 2026-12-10: 2 mm, then 10 mm; opening the hand at a trial end 5.6 cm from the table
+   - A hand path: no finger or hand geom may drop more than 30 mm under min(its running maximum, `margin`)
+     (so a 5 cm floor at the 8 cm margin), never under 0.5 cm (user 2026-12-10: 2 mm, then 10 mm; user 12-11: 30 mm,
+     after opening the hands at the init pose at 15 cm dipped a thumb to 6.32 cm; opening the hand at a trial end 5.6 cm from the table
      dipped a finger 0.5 mm on 12-09 and 2.1 mm on 12-10, and a finger at 8.03 cm dipped to 8.00 cm).
 2. **Find a geometric path with mink** (a "return"; startup and descent use the lift path, below).
    - `PostureTask` to the goal, plus optional hand `FrameTask` via-points.
@@ -226,7 +229,8 @@ table for 9–10 s (the old grid planner: 1.4–2 s), and the pelvis turn plus t
 margin a 20 cm gap passed both startup (reached 2.56 cm) and descent (4.19 cm); 15 cm did not. So:
 - the planning margin is 8 cm (the default, and the loosest a request may ask for);
 - the supported table gap is 20 cm or more for now; 15 cm and below are run and reported only;
-- init poses need the palms at 0.92 m or higher for an 80 cm top (make_init_pose refuses lower);
+- init poses need the palms at 0.95 m or higher for an 80 cm top (make_init_pose checks the pose with the init hands
+  and with the fist; at 0.92 m the fist reaches 5.7 cm and is refused);
 - the take-over legs and yaw always come from the measured state at the POSE switch (also offline);
 - follow-up (not this plan): path shaping that crosses the edge high and fast with a soft 8–10 cm clearance,
   the hard limit back at 3 cm, to bring back 10–15 cm gaps and lower init poses.

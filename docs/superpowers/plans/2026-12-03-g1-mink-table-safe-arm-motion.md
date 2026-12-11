@@ -29,15 +29,15 @@
 
   | Setting | Value |
   |---|---|
-  | margin | 0.08 m (user 12-04; was 0.03 m); supported gap ≥ 0.20 m; init palms ≥ 0.92 m for an 0.80 m top |
-  | start clearance (per geom, R15) | < 0.005 m refuse; below the margin a geom may never drop under its running maximum − 0.0005 m until it reaches the margin; at or above it, it must stay ≥ the margin; a "hands" path may drop 0.01 m under min(running max, margin) (`Limits.hand_table_tol`, `hand_rule`, user 12-10) |
+  | margin | 0.08 m (user 12-04; was 0.03 m); supported gap ≥ 0.20 m; init palms ≥ 0.95 m for an 0.80 m top (fist checked too, 12-10) |
+  | start clearance (per geom, R15) | < 0.005 m refuse; below the margin a geom may never drop under its running maximum − 0.0005 m until it reaches the margin; at or above it, it must stay ≥ the margin; a "hands" path may drop 0.03 m under min(running max, margin), a 5 cm floor (`Limits.hand_table_tol`, `hand_rule`; user 12-10 0.01 m, 12-11 0.03 m) |
   | plan mode | sim-only (`--gate-dir` required) until the real-robot exit policy is decided (whole-branch review 12-04) |
   | self-collision (per pair, R14) | every arm/hand–body and left–right pair ≥ 0.01 m, except the explicit `ALLOWED_BODY_PAIRS` (adjacent hulls overlapping at the known poses, each with its own floor) |
   | request limits (R16) | validated first; real, finite, positive, 0 < start_min ≤ margin; only equal to or stricter than the server defaults |
   | speed / acceleration caps | 1.0 rad/s / 4.0 rad/s² |
   | maximum state age | 0.2 s (streamer's monotonic clock) |
-  | maximum tilt | 3° |
-  | waist tolerance vs nominal | 0.1 rad; legs: sanity 0.5 rad (streamer) + feet-planted check ≤ 4 cm / 8° vs take-over (service; 4 cm user 12-10), user 12-04, 8° user 12-09 |
+  | maximum tilt | 5° (user 12-11; was 3°: NVIDIA's planner stance stands at up to 3.6°) |
+  | waist tolerance vs nominal | 0.2 rad (user 12-11; was 0.1: NVIDIA's planner stance 0.14–0.155); legs: sanity 0.6 rad (streamer; 12-11, was 0.5) + feet-planted check ≤ 4 cm / 8° vs take-over (service; 4 cm user 12-10), user 12-04, 8° user 12-09 |
   | yaw since take-over | 15° (user 12-04; was 5°) |
   | hands settled (measured vs command) | 0.1 rad |
   | change on arrival → re-plan | any arm, hand, waist or leg joint 0.05 rad; tilt 1° |
