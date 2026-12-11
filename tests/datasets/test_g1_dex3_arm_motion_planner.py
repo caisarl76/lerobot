@@ -198,7 +198,8 @@ class StateProblemTests(unittest.TestCase):
         for k, v in (
             ("feet_tol_m", 0.05),
             ("feet_tol_deg", 9.0),
-            ("hand_table_tol", 0.031),
+            ("hand_table_tol", 0.011),
+            ("hand_floor", 0.04),
             ("takeover_yaw_deg", 20.0),
             ("leg_tol", 0.7),
         ):
@@ -258,10 +259,10 @@ class TableRuleTests(unittest.TestCase):
     def test_hand_rule(self):
         from arm_motion_planner import hand_rule
 
-        lim = Limits()  # margin 8 cm, hand tolerance 3 cm: floor 5 cm (user 12-11)
+        lim = Limits()  # margin 8 cm, hand tolerance 1 cm, floor 5 cm (user 12-11): never stricter than the 1 cm rule
         for cm, ok in (
-            ([5.6, 5.05], True), ([5.6, 4.95], False), ([4.5, 1.6], True), ([4.5, 1.4], False), ([8.03, 5.1], True),
-            ([9.0, 4.9], False),
+            ([5.6, 4.7], True), ([5.6, 4.6], False), ([8.03, 7.1], True), ([9.0, 6.9], True), ([9.0, 5.0], True),
+            ([9.0, 4.99], False), ([5.66, 4.99], True), ([3.0, 2.1], True), ([3.0, 1.9], False),
         ):
             d = np.array([cm]).T / 100
             self.assertIsNotNone(table_rule_violation(d, lim.margin, lim.start_min))  # an arm path: refused
@@ -706,7 +707,7 @@ class SceneTests(unittest.TestCase):
         self.assertGreaterEqual(res.stats["n_checked"], 200)
         with mock.patch.object(self.amp, "table_rule_violation", wraps=table_rule_violation) as rule:
             self.assertTrue(self.amp.plan(self.request(state, np.zeros(14), table, "hands")).ok)
-        rules = {c.args[1:4] for c in rule.call_args_list}
+        rules = {c.args[1:5] for c in rule.call_args_list}
         self.assertEqual(rules, {self.amp.hand_rule(Limits())})  # validate and verify both use the hand rule
 
     def test_verify_checks_between_rows(self):

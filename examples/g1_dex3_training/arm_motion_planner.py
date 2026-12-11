@@ -87,8 +87,9 @@ class Limits:
     wall_s: float = 6.0  # user 12-10: 2 -> 6 s (the lift path takes 3-5 s)
     hold_s: float = 1.0
     hand_path_s: float = 1.0
-    hand_table_tol: float = 0.03  # m, R15 for a "hands" path only (user 12-10: 2 mm, then 10 mm; 12-11: 30 mm, floor 5 cm): a finger may dip
+    hand_table_tol: float = 0.01  # m, R15 for a "hands" path only (user 12-10: 2 mm, then 10 mm): a finger may dip
     # this far under min(running max, margin) while the hand opens near the table; arm paths keep TABLE_TOL
+    hand_floor: float = 0.05  # m, user 12-11: on a "hands" path a geom at or above this is always allowed (was 7 cm)
 
 
 @dataclass
@@ -162,8 +163,8 @@ def table_problems(table: TableBox) -> list[str]:
     return out
 
 
-_POSITIVE = ("v_max", "a_max", "wall_s", "hold_s", "hand_path_s", "max_age_s", "hand_table_tol")
-_AT_LEAST_DEFAULT = ("margin", "start_min", "body_min", "hold_s", "hand_path_s")
+_POSITIVE = ("v_max", "a_max", "wall_s", "hold_s", "hand_path_s", "max_age_s", "hand_table_tol", "hand_floor")
+_AT_LEAST_DEFAULT = ("margin", "start_min", "body_min", "hold_s", "hand_path_s", "hand_floor")
 _AT_MOST_DEFAULT = (
     "v_max",
     "a_max",
@@ -217,14 +218,15 @@ def limits_problems(raw: Limits | dict, allow_v_max: float = Limits.v_max) -> li
 
 
 def table_rule_violation(
-    d: np.ndarray, margin: float, start_min: float, tol: float = 0.0005, names=None
+    d: np.ndarray, margin: float, start_min: float, tol: float = 0.0005, floor: float = np.inf, names=None
 ) -> str | None:
     """R15 table rule per geom over a time series d[t, g] of table distances (metres). A geom at or above margin so far
     (running maximum) must stay >= margin; below that it may not drop by tol or more under its running maximum; always
-    >= start_min. Returns a message naming the first violating geom, or None. NaN violates."""
+    >= start_min. A geom at or above floor passes either way (hand paths only). Returns a message naming the first
+    violating geom, or None. NaN violates."""
     d = np.atleast_2d(np.asarray(d, float))
     run = np.maximum.accumulate(d, axis=0)
-    ok = np.where(run >= margin, d >= margin, d > run - tol + 1e-9) & (
+    ok = (np.where(run >= margin, d >= margin, d > run - tol + 1e-9) | (d >= floor)) & (
         d >= start_min
     )  # 1e-9: a drop of exactly tol fails
     if ok.all():
@@ -233,7 +235,8 @@ def table_rule_violation(
     name = names[g] if names is not None else f"geom {g}"
     return (
         f"table rule: {name} at {d[t, g] * 100:.2f} cm at sample {t} "
-        f"(running max {run[t, g] * 100:.2f} cm, margin {margin * 100:.1f} cm, min {start_min * 100:.1f} cm)"
+        f"(running max {run[t, g] * 100:.2f} cm, margin {margin * 100:.1f} cm, min {start_min * 100:.1f} cm"
+        + (f", floor {floor * 100:.1f} cm)" if np.isfinite(floor) else ")")
     )
 
 
@@ -517,7 +520,7 @@ def validate(req: PlanRequest, scene: Scene, allow_v_max: float = Limits.v_max) 
         hands_kind
     ):  # R15: a hand path may start inside the margin; per geom, start -> goal under the running-max rule
         if why := table_rule_violation(
-            np.stack([d_start, d_goal]), *hand_rule(lim), scene.table_names
+            np.stack([d_start, d_goal]), *hand_rule(lim), names=scene.table_names
         ):
             raise Refused(f"goal clearance: {why}")
     elif not d_goal.min() >= lim.margin:
@@ -1045,10 +1048,10 @@ def retime(
     )
 
 
-def hand_rule(lim: Limits) -> tuple[float, float, float]:
-    """(margin, start_min, tol) of the R15 rule for a "hands" path: no geom drops more than hand_table_tol under
-    min(its running max, margin), never under start_min."""
-    return lim.margin - lim.hand_table_tol, lim.start_min, lim.hand_table_tol
+def hand_rule(lim: Limits) -> tuple[float, float, float, float]:
+    """(margin, start_min, tol, floor) of the R15 rule for a "hands" path: no geom drops more than hand_table_tol under
+    min(its running max, margin) unless it stays >= hand_floor (user 12-11), never under start_min."""
+    return lim.margin - lim.hand_table_tol, lim.start_min, lim.hand_table_tol, lim.hand_floor
 
 
 def verify(
@@ -1126,7 +1129,7 @@ def verify(
         if why := scene.self_collision(q, limits, pairs[k]):
             raise Refused(f"verify: self-collision at {u[k] / fps:.3f} s: {why}")
     rule = hand_rule(limits) if hand else (limits.margin, limits.start_min, TABLE_TOL)
-    if why := table_rule_violation(table, *rule, scene.table_names):
+    if why := table_rule_violation(table, *rule, names=scene.table_names):
         raise Refused(f"verify: {why}")
     return {
         "min_table": float(table.min()),
