@@ -14,7 +14,8 @@ closed-loop MuJoCo sim of SONIC (the "gate"), and sends SONIC tokens. The stream
 ## State (2026-12-11)
 
 - Offline whole sessions (SONIC decoder in closed loop, real streamer backend): see "Offline session results".
-- NVIDIA deploy in MuJoCo (Task 8): see "Deploy-sim results".
+- NVIDIA deploy in MuJoCo (Task 8): the startup plans, passes the gate and plays at 25 cm; no session completes,
+  because the robot turns in place while it holds a token (open). See "Deploy-sim results".
 - Real-robot exit policy (what the deploy does when the stream stops): **open**. It is decided from the send-cut table.
   No robot run before that decision. Plan mode is sim-only: `--plan-server` needs `--gate-dir`.
 
@@ -87,7 +88,42 @@ still judges their table and self clearance.
 
 ## Deploy-sim results (Task 8)
 
-TASK8_SECTION
+NVIDIA's official deploy (`g1_deploy_onnx_ref`, SONIC v1.1) in MuJoCo on h100_174 (containers `jihun-mink-sim-174-gpu4`
+and `jihun-mink-plan-174`, GPU 4), the real streamer and the gated plan service, scripted trials, no objects. Data:
+`task8/<run>/` on h100_174 (`~/jihun/sonic-initpose-sim/`) and the workstation copy
+(`/mnt/data/jihun/reboot-backup-20261209/lerobot-1d/task8/`). **No deploy-sim session has completed yet.**
+
+What the deploy sim showed (all at 25 cm unless named):
+
+| run | code | how far it got | stopped by |
+|---|---|---|---|
+| s2_gap20/25/30/15 (12-10) | 12-11 limits | first plan | start self-collision: NVIDIA's stance puts the closed hands on the hip_roll links |
+| c_gap25 | per-path floors, take-over hand wait, startup with held hands (C) | first plan | gate dip (left middle_0–hip 0.78 < 1.00 cm), then a touching index–hip pair under the 1 mm floor |
+| c2_gap25 | + hand–hip start contact (start − 1 mm, ≥ −0.5 cm) | **startup gated and played** (closest table 11.9 cm, tilt ≤ 3.4°, 8 contacts) | feet relative yaw 10° > 8° after a 9 s hold at the init pose |
+| c3_gap25 | tokens with take-over legs and measured waist | first plan | gate: left fingers 3–4 mm under their hip floors (the waist stays leaned) |
+| c4_gap25 | option 1: nominal path, then a 1 s switch to that hold token | first plan | gate: one foot corner lifts after the switch (7 contacts) |
+| c5_gap25 | deploy's own token captured at the init pose, held after the startup | startup played | one foot pivoted: feet relative yaw 34° (8 contacts) |
+
+Findings:
+- **NVIDIA's planner stance** has the waist pitched 0.14–0.155 rad, a leg up to 0.53 rad off nominal, and the closed
+  hands resting on the hip_roll links (−0.01 to −0.02 cm for the whole run). Opening the hands there puts the thumbs
+  1.5–1.7 cm into the hip model, so the startup now lifts with the hands as held (option C) and closes them up high.
+- **The robot turns in place while it holds a token.** A held token is a body-relative command, so a token that encodes
+  a turn keeps turning (Tips bridge-sim result, 12-11). Pelvis yaw rates with 8 foot contacts (no steps):
+
+  | held token | deploy sim | gate sim, 30 s |
+  |---|---|---|
+  | NVIDIA's own planner token (PLANNER, or held in POSE) | +0.22 to +0.28°/s | +0.08°/s |
+  | our init-pose token (nominal legs and waist) | −0.65°/s | −0.39 to −0.49°/s |
+  | our init-pose token, take-over legs + measured waist | — | −0.055 to −0.17°/s (but the startup fails the gate, c3) |
+  | deploy's own token captured at the init pose (Tips method) | −0.06°/s in its capture run; foot pivot 34° in c5 | — |
+
+  A captured token carries the legs of its capture stance, so it only fits that stance. The 8° feet check catches the
+  turn; at −0.65°/s it stops a session after ~12 s of holding at the init pose. **Open.**
+- Send cuts (12-10, gap 20, before the lift-path fixes): after `holding:kill` or `holding:drop` the deploy holds the last
+  token in POSE mode for 10 s, arms move ≤ 0.03 rad; in the drop run the feet slid 2.8 cm. `exit` was not measured.
+- After any refusal the cleanup tries to open the hands at the stance, which is refused for the same thumb–hip reason
+  (it should keep the hands as taken over, like option C). **Open.**
 
 ## Runbook (sim only)
 
@@ -119,6 +155,10 @@ TRIALS=n`) and `scripted_policy_server.py serve|stream|analyze`.
 
 - Real-robot exit policy and recovery from lasting refusals (from the send-cut table).
 - Ctrl-C during a played arm path holds a mid-path token.
-- Whole-stance turn in the offline harness (2–4° per reach): real or a harness artifact (deploy-sim numbers above).
+- In-place turn while holding a token (deploy sim −0.65°/s at the init pose; see "Deploy-sim results"). Not yet
+  checked on the real robot. Options left: capture the deploy's token at runtime (two PLANNER/POSE switches per hold),
+  or a token whose lower body matches the stance without leaning the waist.
+- Cleanup after a refusal opens the hands at the stance (refused: thumbs into the hips).
+- 20 and 15 cm: the init pose is 7.97 / 7.73 cm from the table at NVIDIA's stance (waist +0.15 rad), under 8 cm.
 - 5th self pair (right thumb_1–hip_roll) near its floor at the 25 cm descent goal.
 - Path time: startup and descent take about 27 s.
