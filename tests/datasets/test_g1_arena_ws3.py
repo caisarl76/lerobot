@@ -154,11 +154,14 @@ class FakeRobot:
     measured wrist until the next solve, which is done at the current pelvis and so takes the sway out."""
 
     def __init__(self, bias, lift=0.0, lift_delay=0, attached=True, correctable=True, fail_steps=(), jump_steps=(),
-                 sway_on_hold=None):  # fmt: skip
+                 sway_on_hold=None, fixed_pelvis=False):  # fmt: skip
         self.bias, self.lift, self.lift_delay, self.att = np.asarray(bias, float), lift, lift_delay, attached
         self.correctable, self.fail_steps, self.jump_steps = correctable, set(fail_steps), set(jump_steps)
         self.solved, self.step, self.sent, self.finished = _target(0), 0, [], None
         self.sway_on_hold, self.sway, self.sway_solved = sway_on_hold, np.zeros(3), np.zeros(3)
+        self.fixed_pelvis = (
+            fixed_pelvis  # True: solves never see the sway (ArenaRobot's placement pelvis frame)
+        )
 
     def solve(self, wrists, q_init):
         r = wrists["right"]
@@ -167,7 +170,9 @@ class FakeRobot:
             return None
         if k in self.jump_steps:
             return np.asarray(q_init) + 0.5
-        self.solved, self.sway_solved = r.copy(), self.sway.copy()
+        self.solved = r.copy()
+        if not self.fixed_pelvis:
+            self.sway_solved = self.sway.copy()
         return np.asarray(q_init, float).copy()
 
     def wrist(self, side):
@@ -399,12 +404,11 @@ def test_case_clear_is_the_lowest_palm_over_the_case_footprint():
     assert case_clear_min_cm(palms[2:], case, (0.4, 0.3), top) is None
 
 
-def test_hold_resolves_at_the_current_pelvis_so_sway_is_not_corrected():
-    r = FakeRobot(bias=[0, 0, 0], lift=0.08, attached=True, sway_on_hold=[0, 0, 0.03])
+def test_a_constant_pelvis_shift_is_corrected_once():
+    # solves use one fixed pelvis frame: a pelvis shift moves the palm until a correction absorbs it, once
+    r = FakeRobot(bias=[0, 0, 0], lift=0.08, attached=True, sway_on_hold=[0, 0, 0.03], fixed_pelvis=True)
     out = execute(_plan(), r, np.zeros(3))
-    assert out["outcome"] == "done" and out["corr_cm"]["pre"] == [
-        0.0
-    ]  # held ticks re-solve: no false 3 cm error
+    assert out["outcome"] == "done" and out["corr_cm"]["pre"] == pytest.approx([3.0, 0.9], abs=0.01)
 
 
 def test_a_joint_jump_counts_as_an_ik_miss():
@@ -436,3 +440,32 @@ def test_robot_relative_rows_follow_the_current_root(tmp_path):
         p1.right[-1][:3, 3], s.right[-1][:3, 3] + [0.01, 0, -0.02]
     )  # carry moves with the root
     assert np.allclose(p1.left[N_START + 50][:3, 3], s.left[50][:3, 3] + [0.01, 0, -0.02])
+
+
+def test_arena_robot_solves_in_the_placement_pelvis_frame():
+    class FakeIK:
+        def __init__(self):
+            self.seen = []
+
+        def solve(self, targets, q_init, **kw):
+            self.seen.append(targets["right"].copy())
+            return np.asarray(q_init), {}
+
+    sim, ik = FakeSim(), FakeIK()
+    robot = ArenaRobot(sim, None, None, ik, {})
+    robot.place_done(holds=None)
+    target = {"right": _pose(0.3, -0.1, 0)}
+    robot.solve(target, np.zeros(29))
+    sim.pelvis = lambda: (np.array([0.05, 0.02, 0.78]), np.array([1.0, 0.0, 0.0, 0.0]))  # the robot sways
+    robot.solve(target, np.zeros(29))
+    assert np.allclose(ik.seen[0], ik.seen[1])  # no sway fed back into the command
+
+
+def test_received_row_is_a_copy():
+    from ws3_gen import received_row
+
+    torch = pytest.importorskip("torch")
+    buf = torch.zeros(1, 78)
+    row = received_row(buf)
+    buf[0, 0] = 1.0  # the action manager reuses its buffer every step
+    assert row[0] == 0.0

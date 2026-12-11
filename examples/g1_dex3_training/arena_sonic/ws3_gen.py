@@ -34,11 +34,13 @@ class ArenaRobot:
 
     def __init__(self, sim, env, term, ik, rec: dict):
         self.sim, self.env, self.term, self.ik, self.rec = sim, env, term, ik, rec
-        self.label78_all, self.placed_tick, self.holds = [], None, None
+        self.label78_all, self.placed_tick, self.holds, self.pel_ref = [], None, None, None
         self.last = (None, np.zeros(14))
 
     def place_done(self, holds) -> None:
-        self.placed_tick, self.holds = len(self.label78_all), holds
+        """Marks the placement. Every later solve uses this tick's pelvis as its frame: re-solving at the current
+        pelvis fed the sway into commands that act 46 ticks later (the palm never settled in a hold)."""
+        self.placed_tick, self.holds, self.pel_ref = len(self.label78_all), holds, self.sim.pelvis()
 
     def send(self, q29, hands14, phase: str, step: int) -> None:
         import torch
@@ -85,7 +87,7 @@ class ArenaRobot:
         from freeze_check import rot_to_xyzw
         from g1_ik import env_pose_to_pelvis
 
-        pel, pq = self.sim.pelvis()
+        pel, pq = self.pel_ref if self.pel_ref is not None else self.sim.pelvis()
         t = {
             s: env_pose_to_pelvis(m[:3, 3], rot_to_xyzw(m[None, :3, :3])[0], pel, pq)
             for s, m in wrists.items()
@@ -109,6 +111,12 @@ class ArenaRobot:
         while self.term.pending().any():
             self.send(q29, hands14, "drain", -1)
         self.send(q29, hands14, "drain", -1)
+
+
+def received_row(action) -> np.ndarray:
+    """Row 0 of the action manager's (torch) buffer, copied: the buffer is reused every step, and .cpu() on a CPU
+    device is the same tensor, so a view would hold the last action in every row."""
+    return action[0].detach().cpu().numpy().astype(np.float32, copy=True)
 
 
 def cause_of(outcome: str, verdict: str | None) -> str:
@@ -323,10 +331,7 @@ def replay(argv) -> None:
             sim.last_hands = lab[64:].astype(np.float64)
             if sim.assist is not None:
                 sim.assist.apply()
-            a = env.unwrapped.action_manager.action  # what the term received this tick
-            sent.append(
-                np.asarray((a if torch.is_tensor(a) else sim.wp.to_torch(a))[0].detach().cpu(), np.float32)
-            )
+            sent.append(received_row(env.unwrapped.action_manager.action))  # what the term received this tick
             if i >= placed:
                 sim.record(rec, "replay")
                 sim.record_hold(rec, holds)
