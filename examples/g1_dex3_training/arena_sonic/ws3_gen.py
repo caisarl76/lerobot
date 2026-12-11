@@ -151,6 +151,13 @@ def replay_report(log: dict, rep: dict) -> dict:
     every row. low_z_max_diff_cm over the common rows; <= STRICT_Z_CM is the strict target (reported, not pass)."""
     a, b = np.asarray(log["label78_all"]), np.asarray(rep["labels_sent"])
     labels = a.shape == b.shape and bool(np.array_equal(a, b))
+    diff = {"labels_first_diff": None, "labels_max_abs_diff": None}
+    if a.shape == b.shape and not labels:
+        bad = np.argwhere(a != b)
+        diff = {
+            "labels_first_diff": [int(v) for v in bad[0]],
+            "labels_max_abs_diff": float(np.abs(a - b).max()),
+        }
     wa, wb = np.asarray(log["det_attached"]), np.asarray(rep["det_attached"])
     weld = wa.shape == wb.shape and bool(np.array_equal(wa, wb))
     n = min(len(log["low_z"]), len(rep["low_z"]))
@@ -160,7 +167,7 @@ def replay_report(log: dict, rep: dict) -> dict:
         else None
     )
     return {"labels_identical": labels, "weld_identical": weld, "low_z_max_diff_cm": dz,
-            "strict_z": dz is not None and dz <= STRICT_Z_CM, "pass": labels and weld}  # fmt: skip
+            "strict_z": dz is not None and dz <= STRICT_Z_CM, "pass": labels and weld, **diff}  # fmt: skip
 
 
 def check(out) -> dict:
@@ -322,7 +329,13 @@ def replay(argv) -> None:
         rep.update(log=str(args.log), n_rows=len(labels), placed_tick=placed)
         out = Path(args.out)
         out.mkdir(parents=True, exist_ok=True)
-        (out / f"replay_{Path(args.log).stem.split('_')[-1]}.json").write_text(json.dumps(rep, indent=1))
+        tag = Path(args.log).stem.split("_")[-1]
+        (out / f"replay_{tag}.json").write_text(json.dumps(rep, indent=1))
+        np.savez_compressed(
+            out / f"replay_{tag}.npz",
+            labels_sent=np.asarray(sent),
+            **{k: np.asarray(v) for k, v in rec.items()},
+        )
         print(f"[ws3] replay {json.dumps(rep)}", flush=True)
         sys.stdout.flush()
         os._exit(0)

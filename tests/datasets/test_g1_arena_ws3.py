@@ -381,6 +381,10 @@ def test_replay_report_separates_label_integrity_from_reproduction():
         log, {"labels_sent": lab[:4], "det_attached": log["det_attached"][:4], "low_z": np.zeros(4)}
     )
     assert not short["labels_identical"] and not short["pass"]
+    moved = lab.copy()
+    moved[3, 2] += 0.5
+    m = replay_report(log, {"labels_sent": moved, "det_attached": log["det_attached"], "low_z": np.zeros(5)})
+    assert m["labels_first_diff"] == [3, 2] and m["labels_max_abs_diff"] == pytest.approx(0.5)
     weld = replay_report(log, {"labels_sent": lab.copy(), "det_attached": np.array([0, 1, 0, 0, 0], bool),
                                "low_z": np.zeros(5)})  # fmt: skip
     assert weld["labels_identical"] and not weld["weld_identical"] and not weld["pass"]

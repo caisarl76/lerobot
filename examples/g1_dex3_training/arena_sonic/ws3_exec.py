@@ -26,7 +26,7 @@ LIFT_AIM_M = 0.01
 N_CORR_LIFT = 2
 MAX_IK_MISS = 10  # consecutive
 CORR_RAMP = 25  # ticks over which a new correction is blended in
-MAX_DQ = 0.1  # rad per tick: a larger joint step is a jump between IK branches, counted as a miss
+MAX_DQ = 0.25  # rad per tick, counted as an IK miss above it: the plans need <= 0.145 (fast source starts), old branch jumps 0.3-0.71
 
 
 class Robot(Protocol):
