@@ -133,3 +133,106 @@ def test_rotation_error_is_zero_for_identical_float32_poses():
     m[:3, :3] *= 1 - 3e-7  # float32 storage leaves R slightly off orthonormal
     assert _rot_err(m, m) < 1e-6
     assert _rot_err(_pose(0, 0, 0), _pose(0, 0, 0.01)) == pytest.approx(0.01, rel=1e-3)
+
+
+# ---- Task 2: executor ------------------------------------------------------------------------------------------
+from ws3_core import Plan  # noqa: E402
+from ws3_exec import MAX_IK_MISS, N_CORR_PRE, execute  # noqa: E402
+
+
+def _target(step):
+    return _pose(0.30 + 0.0002 * step, -0.1, 0)  # _plan's right wrist: x encodes the step
+
+
+class FakeRobot:
+    """palm_off = 0, so the palm is the wrist position. The measured right wrist follows the last solved target
+    (+ bias) if correctable, else the uncorrected plan target of the current step (+ bias)."""
+
+    def __init__(self, bias, lift=0.0, lift_delay=0, attached=True, correctable=True, fail_steps=()):
+        self.bias, self.lift, self.lift_delay, self.att = np.asarray(bias, float), lift, lift_delay, attached
+        self.correctable, self.fail_steps = correctable, set(fail_steps)
+        self.solved, self.step, self.sent, self.finished = _target(0), 0, [], None
+
+    def solve(self, wrists, q_init):
+        r = wrists["right"]
+        if round((r[0, 3] - 0.30) / 0.0002) in self.fail_steps:
+            return None
+        self.solved = r.copy()
+        return np.zeros(29)
+
+    def wrist(self, side):
+        m = (self.solved if self.correctable else _target(self.step)).copy()
+        m[:3, 3] += self.bias
+        return m
+
+    def palm(self, side):
+        return self.wrist(side)[:3, 3]
+
+    def send(self, q29, hands14, phase, step):
+        self.step = step
+        self.sent.append((phase, step, np.asarray(hands14).copy()))
+
+    def lift_m(self):
+        return self.lift if sum(ph == "hold_lift" for ph, _, _ in self.sent) >= self.lift_delay else 0.0
+
+    def attached(self):
+        return self.att
+
+    def fallen(self):
+        return False
+
+    def finish(self, q29, hands14):
+        self.finished = (q29, hands14)
+
+
+def _plan(n=300, pre=100, close=150, lift_end=220):
+    hands = np.zeros((n, 14))
+    hands[close:, 10:14] = 1.0
+    poses = np.stack([_target(k) for k in range(n)])
+    return Plan(right=poses, left=poses.copy(), hands=hands, pre=pre, close=close, lift_end=lift_end)
+
+
+def test_hand_closes_only_after_the_palm_is_within_tolerance():
+    r = FakeRobot(bias=[0, 0, 0.03], lift=0.08, attached=True)
+    out = execute(_plan(), r, np.zeros(3))
+    assert out["outcome"] == "done" and out["corr_cm"]["pre"][0] == pytest.approx(3.0, abs=0.01)
+    first_closed = next(i for i, (_, _, h) in enumerate(r.sent) if h[10] > 0)
+    holds = [i for i, (ph, _, _) in enumerate(r.sent) if ph in ("hold_pre", "hold_close")]
+    assert holds and max(holds) < first_closed
+    assert all(st == 100 for ph, st, _ in r.sent if ph == "hold_pre")
+    assert len(r.sent) == 300 + out["hold_ticks"]  # every hold tick is sent and recorded
+    assert r.finished is not None
+
+
+def test_tracking_failure_when_corrections_do_not_reach_tolerance():
+    r = FakeRobot(bias=[0, 0, 0.03], lift=0.08, attached=True, correctable=False)
+    out = execute(_plan(), r, np.zeros(3))
+    assert (
+        out["outcome"] == "tracking" and out["stop"] == 100 and len(out["corr_cm"]["pre"]) == N_CORR_PRE + 1
+    )
+    assert not any(h[10] > 0 for _, _, h in r.sent) and r.finished is not None
+
+
+def test_lift_gate_holds_until_height_or_times_out():
+    r = FakeRobot(bias=[0, 0, 0], lift=0.06, lift_delay=30, attached=True)
+    assert execute(_plan(), r, np.zeros(3))["outcome"] == "done"
+    lift_holds = [i for i, (ph, _, _) in enumerate(r.sent) if ph == "hold_lift"]
+    assert len(lift_holds) >= 30 and all(r.sent[i][1] == 220 for i in lift_holds)
+    assert next(i for i, (_, st, _) in enumerate(r.sent) if st > 220) > max(lift_holds)
+    short = execute(_plan(), FakeRobot(bias=[0, 0, 0], lift=0.02, attached=True), np.zeros(3))
+    assert short["outcome"] == "lift_shortfall"
+
+
+def test_never_welded_bottle_is_a_grasp_failure():
+    assert (
+        execute(_plan(), FakeRobot(bias=[0, 0, 0], lift=0.0, attached=False), np.zeros(3))["outcome"]
+        == "grasp"
+    )
+
+
+def test_single_ik_misses_keep_the_last_solution_and_many_fail():
+    r = FakeRobot(bias=[0, 0, 0], lift=0.08, attached=True, fail_steps=range(30, 33))
+    out = execute(_plan(), r, np.zeros(3))
+    assert out["outcome"] == "done" and out["ik_miss"] == 3
+    r = FakeRobot(bias=[0, 0, 0], lift=0.08, attached=True, fail_steps=range(30, 30 + MAX_IK_MISS + 1))
+    assert execute(_plan(), r, np.zeros(3))["outcome"] == "ik"
