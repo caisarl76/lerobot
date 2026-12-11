@@ -167,7 +167,7 @@ MoMaGen에서 가져가는 것: 알고리즘(stance 샘플링, 이동 전에 팔
       주석을 단다(`MP_end_step` = pre-grasp, `subtask_term_step` = 들어 올림). 게이트: 저장한 데모를 재생하면 성공한다.
       주석이 WS0 핵심 코드에서 로드된다.
 
-- [ ] **WS3. Stage 2 조작 생성기 (SONIC을 거치는 G1용 AutoData DexMimicGen).**
+- [x] **WS3. Stage 2 조작 생성기 (SONIC을 거치는 G1용 AutoData DexMimicGen).** (2026-12-11: 보고 완료. D0 50번 중 27번 성공, 6 cm 부착 기준 없이 47번. D1 16번, 32번. D1은 x 0.65 m 너머에서 IK로 실패한다(stance, WS4). 설계 문서 "WS3 result")
 
   - AutoData용 G1 + Dex3 임바디먼트를 만든다. AutoData G1 예제의 로봇 대신 우리 `g1_sonic`을 쓰고,
     `SonicEmbodimentAdapter`를 붙인다.

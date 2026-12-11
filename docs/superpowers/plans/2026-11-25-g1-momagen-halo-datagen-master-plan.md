@@ -146,7 +146,7 @@ object-frame replay).
       Dex3 joints, joint state; annotate phases (`MP_end_step` = pre-grasp, `subtask_term_step` = lifted). Gate: the
       stored demo replays to success; annotations load in the WS0 core.
 
-- [ ] **WS3. Stage 2 manipulation generator (AutoData DexMimicGen on the G1 through SONIC).** G1 + Dex3 embodiment
+- [x] **WS3. Stage 2 manipulation generator (AutoData DexMimicGen on the G1 through SONIC).** (2026-12-11: reported; D0 27/50 ok, 47/50 without the 6 cm attach line; D1 16/50, 32/50; D1 fails past x 0.65 m on IK (stance, WS4); design doc "WS3 result") G1 + Dex3 embodiment
       for AutoData (our `g1_sonic` instead of its G1 example's robot) with `SonicEmbodimentAdapter`; AutoData transforms
       the source subtask into the new object frame and interpolates to the transformed pre-grasp; the adapter runs IK
       per frame -> `JointTargetExecutor`; Dex3 from the source; success only on physical `holding` (WS1.4 settings);
