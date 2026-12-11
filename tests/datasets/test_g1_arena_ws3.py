@@ -50,6 +50,10 @@ def _h5(tmp_path, demos, name="s.h5"):
             s78[:, :64] = np.arange(t)[:, None] * 0.01
             s78[d["close"] :, 64 + 10 : 64 + 14] = 1.0
             g.create_dataset("obs/sonic78", data=s78)
+            root = np.tile(
+                [0.04, -0.01, 0.787, 1.0, 0.0, 0.0, 0.0], (t, 1)
+            )  # position + wxyz, as source_demo
+            g.create_dataset("states/articulation/robot/root_pose", data=root)
             g.attrs.update(grasp_side=side, subtask_term_step=d["term"], mp_end_step=d["mp_end"],
                            bottle_xy_ref=[0.33, -0.1])  # fmt: skip
     return path
@@ -137,7 +141,7 @@ def test_rotation_error_is_zero_for_identical_float32_poses():
 
 # ---- Task 2: executor ------------------------------------------------------------------------------------------
 from ws3_core import Plan  # noqa: E402
-from ws3_exec import MAX_IK_MISS, N_CORR_PRE, execute  # noqa: E402
+from ws3_exec import MAX_DQ, MAX_IK_MISS, N_CORR_PRE, execute  # noqa: E402
 
 
 def _target(step):
@@ -146,23 +150,29 @@ def _target(step):
 
 class FakeRobot:
     """palm_off = 0, so the palm is the wrist position. The measured right wrist follows the last solved target
-    (+ bias) if correctable, else the uncorrected plan target of the current step (+ bias)."""
+    (+ bias) if correctable, else the uncorrected plan target of the current step (+ bias). A pelvis sway moves the
+    measured wrist until the next solve, which is done at the current pelvis and so takes the sway out."""
 
-    def __init__(self, bias, lift=0.0, lift_delay=0, attached=True, correctable=True, fail_steps=()):
+    def __init__(self, bias, lift=0.0, lift_delay=0, attached=True, correctable=True, fail_steps=(), jump_steps=(),
+                 sway_on_hold=None):  # fmt: skip
         self.bias, self.lift, self.lift_delay, self.att = np.asarray(bias, float), lift, lift_delay, attached
-        self.correctable, self.fail_steps = correctable, set(fail_steps)
+        self.correctable, self.fail_steps, self.jump_steps = correctable, set(fail_steps), set(jump_steps)
         self.solved, self.step, self.sent, self.finished = _target(0), 0, [], None
+        self.sway_on_hold, self.sway, self.sway_solved = sway_on_hold, np.zeros(3), np.zeros(3)
 
     def solve(self, wrists, q_init):
         r = wrists["right"]
-        if round((r[0, 3] - 0.30) / 0.0002) in self.fail_steps:
+        k = round((r[0, 3] - 0.30) / 0.0002)
+        if k in self.fail_steps:
             return None
-        self.solved = r.copy()
-        return np.zeros(29)
+        if k in self.jump_steps:
+            return np.asarray(q_init) + 0.5
+        self.solved, self.sway_solved = r.copy(), self.sway.copy()
+        return np.asarray(q_init, float).copy()
 
     def wrist(self, side):
         m = (self.solved if self.correctable else _target(self.step)).copy()
-        m[:3, 3] += self.bias
+        m[:3, 3] += self.bias + (self.sway - self.sway_solved)
         return m
 
     def palm(self, side):
@@ -170,6 +180,8 @@ class FakeRobot:
 
     def send(self, q29, hands14, phase, step):
         self.step = step
+        if phase == "hold_pre" and self.sway_on_hold is not None:
+            self.sway = np.asarray(self.sway_on_hold, float)
         self.sent.append((phase, step, np.asarray(hands14).copy()))
 
     def lift_m(self):
@@ -280,6 +292,9 @@ class FakeSim:
     def __init__(self):
         self.t, self.last_hands, self.assist, self.dev = 0.0, np.zeros(14), FakeAssist(), "cpu"
 
+    def pelvis(self):
+        return np.array([0.0, 0.0, 0.78]), np.array([1.0, 0.0, 0.0, 0.0])
+
     def record(self, rec, phase):
         rec.setdefault("t", []).append(self.t)
         rec.setdefault("phase", []).append(phase)
@@ -333,14 +348,27 @@ def test_cause_of_maps_outcomes_and_verdicts():
 
 def test_summarize_counts_causes_and_x_band():
     rows = [
-        {"mode": "D0", "cause": "ok", "xy_ref": [0.33, 0], "case_clear_min_cm": 4.0},
-        {"mode": "D0", "cause": "grasp", "xy_ref": [0.45, 0], "case_clear_min_cm": 1.0},
-        {"mode": "D1", "cause": "ik", "xy_ref": [0.60, 0.1], "case_clear_min_cm": None},
+        {"mode": "D0", "cause": "ok", "verdict": "ok", "xy_ref": [0.33, 0], "case_clear_min_cm": 4.0},
+        {
+            "mode": "D0",
+            "cause": "grasp",
+            "verdict": "far_attach",
+            "xy_ref": [0.45, 0],
+            "case_clear_min_cm": 1.0,
+        },
+        {
+            "mode": "D1",
+            "cause": "ik",
+            "verdict": "no_attach",
+            "xy_ref": [0.60, 0.1],
+            "case_clear_min_cm": None,
+        },
     ]
     s = summarize(rows)
     assert s["D0"]["n"] == 2 and s["D0"]["rate"] == 0.5 and s["D0"]["causes"] == {"ok": 1, "grasp": 1}
     assert s["D0"]["by_x"] == {"x<=0.40": [1, 1], "x>0.40": [0, 1]} and s["D1"]["causes"] == {"ik": 1}
     assert s["D0"]["case_clear_min_cm"][1] == pytest.approx(2.5)
+    assert s["D0"]["verdicts"] == {"ok": 1, "far_attach": 1}  # grasp is split by its WS2 verdict
 
 
 def test_replay_report_separates_label_integrity_from_reproduction():
@@ -365,3 +393,42 @@ def test_case_clear_is_the_lowest_palm_over_the_case_footprint():
     palms = np.array([[0.5, 0.0, top + 0.05], [0.5 + 0.1 * c, 0.1 * s, top + 0.02], [0.9, 0.0, top - 0.1]])
     assert case_clear_min_cm(palms, case, (0.4, 0.3), top) == pytest.approx(2.0)
     assert case_clear_min_cm(palms[2:], case, (0.4, 0.3), top) is None
+
+
+def test_hold_resolves_at_the_current_pelvis_so_sway_is_not_corrected():
+    r = FakeRobot(bias=[0, 0, 0], lift=0.08, attached=True, sway_on_hold=[0, 0, 0.03])
+    out = execute(_plan(), r, np.zeros(3))
+    assert out["outcome"] == "done" and out["corr_cm"]["pre"] == [
+        0.0
+    ]  # held ticks re-solve: no false 3 cm error
+
+
+def test_a_joint_jump_counts_as_an_ik_miss():
+    r = FakeRobot(bias=[0, 0, 0], lift=0.08, attached=True, jump_steps={50, 51, 52})
+    out = execute(_plan(), r, np.zeros(3))
+    assert out["outcome"] == "done" and out["ik_miss"] == 3 and MAX_DQ < 0.5
+
+
+def test_arena_robot_streams_the_ik():
+    class FakeIK:
+        def solve(self, targets, q_init, **kw):
+            self.kw = kw
+            return np.asarray(q_init), {}
+
+    ik = FakeIK()
+    ArenaRobot(FakeSim(), None, None, ik, {}).solve({"right": _pose(0.3, -0.1, 0)}, np.zeros(29))
+    assert ik.kw.get("stream") is True
+
+
+def test_robot_relative_rows_follow_the_current_root(tmp_path):
+    s = load_sources(_h5(tmp_path, [{"T": 200, "close": 120, "term": 160, "mp_end": 70}]))[0]
+    root = s.root.copy()
+    root[:3, 3] += [0.01, 0.0, -0.02]
+    p0 = build_plan(s, s.bottle[0], _pose(0.2, -0.2, 0), _pose(0.2, 0.2, 0), FNS)
+    p1 = build_plan(s, s.bottle[0], _pose(0.2, -0.2, 0), _pose(0.2, 0.2, 0), FNS, root=root)
+    g = slice(N_START, N_START + 161)
+    assert np.allclose(p1.right[g], p0.right[g])  # bottle-relative: unchanged
+    assert np.allclose(
+        p1.right[-1][:3, 3], s.right[-1][:3, 3] + [0.01, 0, -0.02]
+    )  # carry moves with the root
+    assert np.allclose(p1.left[N_START + 50][:3, 3], s.left[50][:3, 3] + [0.01, 0, -0.02])

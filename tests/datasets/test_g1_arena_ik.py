@@ -23,6 +23,24 @@ class G1IKTests(unittest.TestCase):
 
         cls.ik, cls.default = G1IK(URDF), DEFAULT_Q29
 
+    def test_stream_solve_is_continuous_along_a_smooth_path(self):
+        """WS3 streams one solve per tick: a 1 mm/tick wrist path must give small joint steps, without a dead band
+        (the 5 mm early return repeated q) or full-gain jumps toward DEFAULT (0.7 rad elbow steps in the smoke)."""
+        q = self.default.copy()
+        start = self.ik.fk(q)
+        steps, errs = [], []
+        for k in range(1, 121):
+            tgt = {s: start[s].copy() for s in ("left", "right")}
+            tgt["right"][:3, 3] += [0.0005 * k, 0.001 * k, 0.0005 * k]
+            sol, info = self.ik.solve(tgt, q, stream=True)
+            self.assertIsNotNone(sol, info)
+            steps.append(np.abs(sol - q).max())
+            errs.append(np.linalg.norm(self.ik.fk(sol)["right"][:3, 3] - tgt["right"][:3, 3]))
+            q = sol
+        self.assertLess(max(steps), 0.05)
+        self.assertLess(max(errs), 0.0015)
+        self.assertEqual(sum(s == 0 for s in steps), 0)
+
     def test_round_trip(self):
         rng = np.random.default_rng(0)
         lo, hi = self.ik.lower, self.ik.upper  # motor order, 29

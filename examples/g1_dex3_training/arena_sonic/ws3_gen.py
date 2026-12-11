@@ -90,7 +90,7 @@ class ArenaRobot:
             s: env_pose_to_pelvis(m[:3, 3], rot_to_xyzw(m[None, :3, :3])[0], pel, pq)
             for s, m in wrists.items()
         }
-        q, _ = self.ik.solve(t, q_init)
+        q, _ = self.ik.solve(t, q_init, stream=True)
         return q
 
     def lift_m(self) -> float:
@@ -132,12 +132,13 @@ def summarize(rows: list[dict]) -> dict:
     for mode in sorted({r["mode"] for r in rows}):
         rs = [r for r in rows if r["mode"] == mode]
         ok = [r["cause"] == "ok" for r in rs]
-        causes: dict = {}
+        causes, verdicts = {}, {}
         for r in rs:
             causes[r["cause"]] = causes.get(r["cause"], 0) + 1
+            verdicts[r["verdict"]] = verdicts.get(r["verdict"], 0) + 1
         near = [r["xy_ref"][0] <= X_BAND_M for r in rs]
         clear = [r["case_clear_min_cm"] for r in rs if r.get("case_clear_min_cm") is not None]
-        out[mode] = {"n": len(rs), "ok": sum(ok), "rate": round(sum(ok) / len(rs), 4), "causes": causes,
+        out[mode] = {"n": len(rs), "ok": sum(ok), "rate": round(sum(ok) / len(rs), 4), "causes": causes, "verdicts": verdicts,
                      "by_x": {"x<=0.40": [sum(o for o, n in zip(ok, near, strict=True) if n), sum(near)],
                               "x>0.40": [sum(o for o, n in zip(ok, near, strict=True) if not n), len(rs) - sum(near)]},
                      "case_clear_min_cm": [float(np.percentile(clear, 5)), float(np.percentile(clear, 50))]
@@ -227,7 +228,7 @@ def run(argv) -> None:
         from g1_ik import DEFAULT_Q29, G1IK
         from ws1_accept import SETTLE
         from ws2_sources import record_verdict
-        from ws3_core import autodata_fns, build_plan, load_sources, sample_placement
+        from ws3_core import autodata_fns, build_plan, load_sources, planar, sample_placement
         from ws3_exec import execute
 
         args, env, sim = _make(argv)
@@ -258,10 +259,13 @@ def run(argv) -> None:
             robot.place_done(sim.hold_detectors())
             bottle = _mat(bottle7)
             k = args.source if args.mode == "source" else fns.select(srcs, bottle, rng)
-            plan = build_plan(srcs[k], bottle, robot.wrist("right"), robot.wrist("left"), fns)
+            root7 = _pose7(sim, sim.robot)
+            plan = build_plan(
+                srcs[k], bottle, robot.wrist("right"), robot.wrist("left"), fns, root=planar(root7)
+            )
             res = execute(plan, robot, palm_off)
             info = {"trial": trial, "mode": args.mode, "xy_ref": [x, y], "yaw_deg": round(float(np.degrees(yaw)), 3),
-                    "source": srcs[k].name, "case_pose": case7, "bottle_pose": bottle7,
+                    "source": srcs[k].name, "case_pose": case7, "bottle_pose": bottle7, "root_pose": root7,
                     "placed_tick": robot.placed_tick, "plan_len": len(plan.right), **res}  # fmt: skip
             npz = out / f"trial_{trial:03d}.npz"
             np.savez_compressed(npz, **{kk: np.asarray(v) for kk, v in rec.items()},
@@ -303,7 +307,10 @@ def replay(argv) -> None:
             sim.last_hands = lab[64:].astype(np.float64)
             if sim.assist is not None:
                 sim.assist.apply()
-            sent.append(lab)
+            a = env.unwrapped.action_manager.action  # what the term received this tick
+            sent.append(
+                np.asarray((a if torch.is_tensor(a) else sim.wp.to_torch(a))[0].detach().cpu(), np.float32)
+            )
             if i >= placed:
                 sim.record(rec, "replay")
                 sim.record_hold(rec, holds)

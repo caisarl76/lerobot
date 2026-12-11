@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -38,6 +38,7 @@ class Source:
     pre: int  # MoMaGen pre-grasp step, before close
     close: int  # first row with right closure >= 50 % of its max up to term
     xy_ref: np.ndarray  # [2] bottle centre, reference world
+    root: np.ndarray  # [4,4] robot root at row 0 (position + yaw only), env frame
 
 
 @dataclass
@@ -80,7 +81,8 @@ def load_sources(h5: Path, side: str = "right") -> list[Source]:
                 left=np.asarray(dg["target_eef_pose/left"], np.float64),
                 bottle=np.asarray(dg["object_pose/bottle"], np.float64), hands=hands, term=term,
                 pre=int(np.clip(int(g.attrs["mp_end_step"]), 0, close - 1)), close=close,
-                xy_ref=np.asarray(g.attrs["bottle_xy_ref"], np.float64)))  # fmt: skip
+                xy_ref=np.asarray(g.attrs["bottle_xy_ref"], np.float64),
+                root=planar(g["states/articulation/robot/root_pose"][0], wxyz=True)))  # fmt: skip
     return out
 
 
@@ -104,10 +106,27 @@ def sample_placement(rng: np.random.Generator, sources, mode: str) -> tuple[floa
             return float(x), float(y), yaw
 
 
-def build_plan(src: Source, bottle, cur_right, cur_left, fns: Fns) -> Plan:
-    """Start interp -> bottle-relative grasp subtask (rows 0..term) -> carry interp -> source rows term+2.. as is."""
+def planar(pose7, wxyz: bool = False) -> np.ndarray:
+    """4x4 of a root pose (position + quaternion) keeping only the position and the yaw."""
+    p = np.asarray(pose7, np.float64)
+    w, x, y, z = p[3:] if wxyz else p[[6, 3, 4, 5]]
+    yaw = np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+    m = np.eye(4)
+    m[:2, :2] = [[np.cos(yaw), -np.sin(yaw)], [np.sin(yaw), np.cos(yaw)]]
+    m[:3, 3] = p[:3]
+    return m
+
+
+def build_plan(src: Source, bottle, cur_right, cur_left, fns: Fns, root=None) -> Plan:
+    """Start interp -> bottle-relative grasp subtask (rows 0..term) -> carry interp -> source rows term+2... The
+    robot-relative rows (left arm, carry) move with the robot: root (planar 4x4, now) @ inv(src.root); None: as is."""
     t = src.term
     rel = fns.transform(src.right[: t + 1], src.bottle[0], bottle)
+    if root is not None:
+        d = root @ np.linalg.inv(src.root)
+        src = replace(
+            src, right=np.concatenate([src.right[: t + 1], d @ src.right[t + 1 :]]), left=d @ src.left
+        )
 
     def arm(cur, grasp, src_rows):
         return np.concatenate([fns.interp(cur, grasp[0], N_START), grasp[1:],

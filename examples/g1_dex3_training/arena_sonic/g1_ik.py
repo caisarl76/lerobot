@@ -19,6 +19,8 @@ from sonic_roundtrip_audit import BODY_NAMES, DEFAULT  # noqa: E402  motor order
 DEFAULT_Q29 = np.asarray(DEFAULT, dtype=np.float64).copy()
 SIDES = ("left", "right")
 LM_DAMPING = 0.01
+STREAM_TOL = (0.001, 0.01)  # m, rad: where a streamed solve stops iterating
+STREAM_POSTURE_COST = 0.05
 POSTURE_JOINTS = tuple(f"{s}_shoulder_{a}_joint" for s in SIDES for a in ("pitch", "roll", "yaw")) + tuple(
     f"waist_{a}_joint" for a in ("yaw", "roll", "pitch")
 )
@@ -90,7 +92,10 @@ class G1IK:
             rot = max(rot, float(np.arccos(np.clip((np.trace(r) - 1) / 2, -1, 1))))
         return pos, rot
 
-    def solve(self, targets, q_init_motor29, max_iters=200, pos_tol=0.005, rot_tol_rad=0.05):
+    def solve(self, targets, q_init_motor29, max_iters=200, pos_tol=0.005, rot_tol_rad=0.05, stream=False):
+        """stream (one solve per control tick, WS3): the posture task pulls every joint toward q_init instead of
+        DEFAULT (no jump between redundant solutions), and the loop iterates down to STREAM_TOL before it stops (no
+        5 mm dead band that repeats q_init); success is still pos_tol / rot_tol_rad."""
         import pink
         from pink.tasks import FrameTask, PostureTask
 
@@ -103,15 +108,20 @@ class G1IK:
             )
             t.set_target(pin.SE3(tgt[:3, :3], tgt[:3, 3]))
             tasks.append(t)
-        posture = PostureTask(cost=np.where(self._posture_mask, 0.05, 0.0))
-        posture.set_target(self._red(DEFAULT_Q29))
+        if stream:
+            posture = PostureTask(cost=STREAM_POSTURE_COST)
+            posture.set_target(self._red(q_init_motor29))
+        else:
+            posture = PostureTask(cost=np.where(self._posture_mask, 0.05, 0.0))
+            posture.set_target(self._red(DEFAULT_Q29))
+        stop_pos, stop_rot = STREAM_TOL if stream else (pos_tol, rot_tol_rad)
         tasks.append(posture)
         info = {"iters": 0}
         for it in range(1, max_iters + 1):
             tf = self.fk(self._full(config.q, q_init_motor29))
             info["pos_err"], info["rot_err"] = self._errors(tf, targets)
             info["iters"] = it - 1
-            if info["pos_err"] <= pos_tol and info["rot_err"] <= rot_tol_rad:
+            if info["pos_err"] <= stop_pos and info["rot_err"] <= stop_rot:
                 return self._full(config.q, q_init_motor29), info
             v = pink.solve_ik(config, tasks, dt=0.1, solver="daqp", safety_break=False)
             config.integrate_inplace(v, 0.1)
