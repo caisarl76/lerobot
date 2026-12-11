@@ -1120,19 +1120,37 @@ class SceneTests(unittest.TestCase):
         ):
             self.amp.verify(scene, q0, path, np.zeros((len(path), 14)), Limits())
 
-    def test_start_pair_under_1mm_refused(self):
-        """A pair under 1 mm at the start is refused as a start self-collision (the deploy waist pitched further)."""
-        scene = self.amp.Scene(TableBox.from_gap(0.20))
-        i = scene.pair_names.index(THUMB_HIP)
-        lo, hi = DEPLOY_BODY[14], DEPLOY_BODY[14] + 0.1
-        for _ in range(40):  # waist pitch with the pair at 0.05 cm
+    def _deploy_pitched(self, scene, i, target):
+        """A hand path that keeps the deploy hands (goal = start), the waist pitched until pair i is at target (m)."""
+        lo, hi = DEPLOY_BODY[14], DEPLOY_BODY[14] + 0.15
+        for _ in range(40):
             body = DEPLOY_BODY.copy()
             body[14] = (lo + hi) / 2
-            req = self.deploy_request("hands", FIST_HANDS, body)
+            req = self.deploy_request("hands", DEPLOY_HANDS, body)
             got = scene.pair_distances(scene.set_state(req.state, req.takeover))[i]
-            lo, hi = ((lo + hi) / 2, hi) if got > 0.0005 else (lo, (lo + hi) / 2)
+            lo, hi = ((lo + hi) / 2, hi) if got > target else (lo, (lo + hi) / 2)
+        return req
+
+    def test_hand_hip_contact_at_start_allowed(self):
+        """User 12-11: NVIDIA's stance rests the hands on the hips. A hand~hip pair touching at the start (0.05 cm) keeps
+        start - 1 mm; a pair of another kind under 1 mm keeps the 1 mm floor."""
+        scene = self.amp.Scene(TableBox.from_gap(0.20))
+        i = scene.pair_names.index(THUMB_HIP)
+        req = self._deploy_pitched(scene, i, 0.0005)
+        self.amp.validate(req, scene)
+        q0, qg = self.amp.request_ends(req, scene)
+        f = self.amp.path_floors(scene, req.limits, q0, qg)
+        self.assertAlmostEqual(f[i], scene.pair_distances(q0)[i] - 0.001, places=6)
+        other = ~scene.hand_hip & (scene.pair_distances(q0) < 0.001)
+        self.assertTrue((f[other] == 0.001).all())
+
+    def test_start_hand_hip_deeper_than_5mm_refused(self):
+        """A hand~hip pair at -0.6 cm at the start: its floor stops at -0.5 cm (HIP_CONTACT_MIN), so the start is refused."""
+        scene = self.amp.Scene(TableBox.from_gap(0.20))
+        i = scene.pair_names.index(THUMB_HIP)
+        req = self._deploy_pitched(scene, i, -0.006)
         with self.assertRaisesRegex(
-            Refused, r"^start self-collision: right_hand_thumb_1_link/0 to right_hip_roll_link/0 at 0\.05 cm \(floor 0\.10 cm\)"
+            Refused, r"^start self-collision: right_hand_thumb_1_link/0 to right_hip_roll_link/0 at -0\.60 cm \(floor -0\.50 cm\)"
         ):
             self.amp.validate(req, scene)
 
