@@ -1206,22 +1206,11 @@ class PlanResult:
     stats: dict
 
 
-HOLD_SWITCH_S = 1.0  # s, linear token blend from an arm path's last token to its hold token
-
-
 def stance_lower(req: PlanRequest) -> np.ndarray:
-    """Legs at the take-over and the measured waist (15, motor order). User 12-11: a held token with the nominal legs and
-    waist (NVIDIA's stance: waist +0.15 rad, a leg 0.38 rad off) turned the planted robot in place (deploy sim -0.65
-    deg/s at the init pose). Gate sim after the startup, 30 s hold: nominal -0.39 deg/s, these values -0.055 deg/s."""
+    """Legs at the take-over and the measured waist (15, motor order): the lower body a planned token holds. User 12-11:
+    nominal legs and waist (NVIDIA's stance: waist +0.15 rad, a leg 0.38 rad off) made a held token turn the planted robot
+    in place (gate sim: -0.49 deg/s, deploy sim -0.65 deg/s at the init pose; -0.17 deg/s with these values)."""
     return np.r_[req.takeover.legs, req.state.body_q[12:15]]
-
-
-def hold_token(req: PlanRequest, arms, hands, encoder) -> np.ndarray:
-    """User 12-11 option 1: the token held after an arm path: its last arms and hands with stance_lower(req). The path
-    itself keeps the nominal lower body (its tokens straighten the waist during the lift, which moves the hands off the
-    hips); the streamer and the gate blend to this token over HOLD_SWITCH_S after the last row."""
-    rows = lambda x: np.repeat(np.asarray(x, float)[-1:], 2, 0)  # noqa: E731 - a still pose
-    return encode_path(rows(arms), rows(hands), encoder, stance_lower(req))[0][-1]
 
 
 def encode_path(arms, hands, encoder=None, lower=None):
@@ -1340,9 +1329,7 @@ def plan(req: PlanRequest, encoder=None, allow_v_max: float = Limits.v_max, gate
         tokens = np.zeros((0, 64), np.float32)
         if req.kind != "hands":
             t = time.monotonic()
-            tokens, report = encode_path(arms, hands, encoder)
-            stats["hold_token"] = hold_token(req, arms, hands, encoder).tolist()
-            stats["hold_switch_s"] = HOLD_SWITCH_S
+            tokens, report = encode_path(arms, hands, encoder, stance_lower(req))
             stats["encode_s"] = time.monotonic() - t
             stats["encoder_clipped"] = report[
                 "clipped_values"

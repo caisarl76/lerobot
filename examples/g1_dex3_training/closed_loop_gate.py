@@ -252,11 +252,9 @@ def start(req, first_token, hold_s: float = HOLD_S, finger_pd: bool = True) -> S
     return sim
 
 
-def simulate(req, tokens, hands, hold_s: float = HOLD_S, finger_pd: bool = True, hold=None) -> Reached:
+def simulate(req, tokens, hands, hold_s: float = HOLD_S, finger_pd: bool = True) -> Reached:
     """Reached motion of one segment: start hold, blend, the 30 Hz path played at 50 Hz with look-ahead linear
-    interpolation (as sonic_table_startup.play and the streamer), end hold on the last row. hold (an arm path's
-    stats["hold_token"], user 12-11 option 1): a HOLD_SWITCH_S blend from the last token to it ("switch", judged), and
-    the end hold on it."""
+    interpolation (as sonic_table_startup.play and the streamer), end hold on the last row."""
     from sonic_table_startup import FPS
 
     tokens, hands = np.asarray(tokens, np.float32), np.asarray(hands, float)
@@ -274,17 +272,8 @@ def simulate(req, tokens, hands, hold_s: float = HOLD_S, finger_pd: bool = True,
             "segment",
             x,
         )
-    end = tokens[-1]
-    if hold is not None:
-        from arm_motion_planner import HOLD_SWITCH_S
-
-        hold, n = np.asarray(hold, np.float32), round(HOLD_SWITCH_S * TICK_HZ)
-        for i in range(n):
-            w = (i + 1) / n
-            sim.step((1 - w) * end + w * hold, hands[-1], "switch", len(tokens) - 1)
-        end = hold
     for _ in range(round(hold_s * TICK_HZ)):
-        sim.step(end, hands[-1], "end", len(tokens) - 1)
+        sim.step(tokens[-1], hands[-1], "end", len(tokens) - 1)
     return sim.reached()
 
 
@@ -471,7 +460,7 @@ class _Attempt:
         import arm_motion_planner as amp
 
         ts = time.monotonic()
-        self.reached = r = simulate(self.req, self.tokens, self.hands, hold=self.res.stats.get("hold_token"))
+        self.reached = r = simulate(self.req, self.tokens, self.hands)
         problems = gate_problems(r, self.req.limits)
         rows = _reached_rows(r, len(self.planned))
         self.log.append({
@@ -503,7 +492,7 @@ class _Attempt:
             self.done = True
             return
         self.hands = hands
-        self.tokens, _ = amp.encode_path(self.cmd, self.hands, self.encoder)
+        self.tokens, _ = amp.encode_path(self.cmd, self.hands, self.encoder, amp.stance_lower(self.req))
         self.p += 1
         self.corrected = True
 
@@ -530,7 +519,7 @@ def half_speed_result(req, result, lim, encoder):
             stats["lift"] = {**stats["lift"], "switch_row": lift_switch_row(arms, hands)}
         tokens = np.zeros((0, 64), np.float32)
         if req.kind != "hands":
-            tokens, _ = amp.encode_path(arms, hands, encoder)
+            tokens, _ = amp.encode_path(arms, hands, encoder, amp.stance_lower(req))
         stats.update(
             duration_s=len(arms) / result.fps, n_rows=len(arms), half_speed_plan_s=time.monotonic() - t0
         )
@@ -572,7 +561,7 @@ def close_loop(
         rate = [0.0]  # wall s per simulated s, the slowest so far
 
         def sim_seconds(n_rows: int) -> float:
-            return n_rows / result.fps + 2 * HOLD_S + BLEND_S + 1.0  # + the hold switch
+            return n_rows / result.fps + 2 * HOLD_S + BLEND_S
 
         def late(next_s: float, half: bool, p: int) -> bool:
             """Log a "time" refusal if the next step (next_s predicted) would end past backstop_s."""
