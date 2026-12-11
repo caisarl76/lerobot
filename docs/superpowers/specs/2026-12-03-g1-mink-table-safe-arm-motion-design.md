@@ -37,7 +37,9 @@ caisarl76/GR00T-WholeBodyControl#23.
 3. The robot is lowered and released. In the sim, the table appears only now, 10–20 cm in front of the
    torso. If it is there from the start, the hanging robot can collide with it.
 4. `i` (LeRobot: Enter at the next gate): switch to POSE mode on the planner's own token (no jump, as with
-   GR00T-WBC `--initial-pose planner`). This fixes the table frame (see "Plan request"). Then:
+   GR00T-WBC `--initial-pose planner`). This fixes the table frame (see "Plan request"). Before the switch the
+   streamer holds the planner token until the measured hands change < 0.01 rad over 0.5 s (at most 3 s, user 12-11);
+   the settled hands become the held hand command (not settled: the "hands settled" check refuses as before). Then:
    1. the hands go to open (a hand path, arms held);
    2. the planned arm path to the initial pose, hands fixed: the arms spread at the sides behind the table's
       near edge, the hands rise above the top, then they go into the initial pose;

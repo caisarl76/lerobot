@@ -74,6 +74,8 @@ PLAN_TRIES = 3  # plans per operator gate while the robot keeps moving
 PLAN_GATE_DIR_GATES = 3  # R2: --gate-dir runs (no operator) pass this many refusal gates, then RuntimeError
 AT_STANCE_RAD = 0.1  # descend(): every measured arm joint this close to the stance arms = already at the stance
 HANDS_SETTLE_TICKS = 100  # <= 2 s for the measured hands to reach the end of a hand path
+# plan-mode take-over (user 12-11): the measured hands are settled when no joint changes this much over the window
+TAKEOVER_SETTLE_RAD, TAKEOVER_SETTLE_TICKS, TAKEOVER_MAX_TICKS = 0.01, 25, 150  # 0.5 s window, at most 3 s
 DEBUG_CUT_TICKS = 25
 FORCED_EXIT = (
     "[streamer] forced exit: streamer stopped sending; what the deploy does next needs a separate check"
@@ -426,11 +428,11 @@ class SonicBackend:
             if planner.shape != (64,):
                 raise RuntimeError("no 64D token_state from the deploy for the gradual handoff")
             self.planner = planner
-            hands0 = self.zero_h
             if self.init is not None:  # plan mode: hold the hands where they are; a hand path opens them
-                hands0 = self.rest_hands = observation_state(self.state.latest())[14:].copy()
-            for _ in ticks(50):
-                self.send(planner, hands0, "planner token")
+                self._hold_until_hands_settle(planner)
+            else:
+                for _ in ticks(50):
+                    self.send(planner, self.zero_h, "planner token")
             if self.init is not None:  # the take-over frame, measured at the POSE switch (never nominal)
                 msg = self.state.latest()
                 if self.state.age() > Limits.max_age_s:
@@ -459,6 +461,23 @@ class SonicBackend:
         print("[streamer] command: POSE mode (streamed tokens)", flush=True)
         if self.init is not None:
             self.to_init("startup")
+
+    def _hold_until_hands_settle(self, planner):
+        """Plan-mode take-over (user 12-11): send the planner token with the hands measured at the start for at least
+        1 s, until no measured hand joint changes TAKEOVER_SETTLE_RAD or more over the last 0.5 s, at most 3 s. Settled:
+        the last tick sends the settled hands, which become the held command (rest_hands). Not settled: the first
+        measured hands stay, and the state check refuses "hands not settled" as before."""
+        seen = deque(maxlen=TAKEOVER_SETTLE_TICKS + 1)
+        for i in ticks(TAKEOVER_MAX_TICKS):
+            seen.append(observation_state(self.state.latest())[14:].copy())
+            if i == 0:
+                self.rest_hands = seen[0]
+            settled = i >= 49 and len(seen) == seen.maxlen and np.ptp(seen, axis=0).max() < TAKEOVER_SETTLE_RAD
+            if settled:
+                self.rest_hands = seen[-1]
+            self.send(planner, self.rest_hands, "planner token")
+            if settled:
+                return
 
     def wait_tick(self):
         self.send(self.rest_token, self.rest_hands, "wait first chunk")
