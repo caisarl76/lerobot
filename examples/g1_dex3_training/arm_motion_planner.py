@@ -77,9 +77,9 @@ class Limits:
     v_max: float = 1.0
     a_max: float = 4.0
     max_age_s: float = 0.2
-    max_tilt_deg: float = 3.0
-    waist_tol: float = 0.1
-    leg_tol: float = 0.5  # rad from nominal: a sanity bound only (user 12-04: SONIC bends legs 0.12-0.22)
+    max_tilt_deg: float = 5.0  # user 12-11: 3 -> 5 deg (the NVIDIA deploy stance stands at up to 3.6 deg)
+    waist_tol: float = 0.2  # user 12-11: 0.1 -> 0.2 rad (NVIDIA deploy stance: waist 0.14-0.155)
+    leg_tol: float = 0.6  # rad from nominal: a sanity bound only (user 12-04: SONIC bends legs 0.12-0.22; 12-11: 0.5 -> 0.6, NVIDIA deploy 0.53)
     takeover_yaw_deg: float = 15.0  # user 12-04 (was 5): the planner turns its model by the measured yaw
     feet_tol_m: float = 0.04  # feet planted (service, feet_change): inter-ankle translation vs at take-over (user 12-10: 2 -> 4 cm)
     feet_tol_deg: float = 8.0  # and the relative yaw between the feet (user 12-09: 3 -> 8, the ~4 deg twist seen in sim is acceptable)
@@ -87,7 +87,7 @@ class Limits:
     wall_s: float = 6.0  # user 12-10: 2 -> 6 s (the lift path takes 3-5 s)
     hold_s: float = 1.0
     hand_path_s: float = 1.0
-    hand_table_tol: float = 0.01  # m, R15 for a "hands" path only (user 12-10: 2 mm, then 10 mm): a finger may dip
+    hand_table_tol: float = 0.03  # m, R15 for a "hands" path only (user 12-10: 2 mm, then 10 mm; 12-11: 30 mm, floor 5 cm): a finger may dip
     # this far under min(running max, margin) while the hand opens near the table; arm paths keep TABLE_TOL
 
 

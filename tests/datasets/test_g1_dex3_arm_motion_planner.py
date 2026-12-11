@@ -109,21 +109,21 @@ class StateProblemTests(unittest.TestCase):
         self.assertIn("stale", " ".join(self.problems(make_state(age_s=0.3))))
 
     def test_refuses_tilt(self):
-        self.assertAlmostEqual(tilt_deg(quat_pitch(4)), 4.0, places=6)
-        self.assertIn("tilt", " ".join(self.problems(make_state(quat=quat_pitch(4)))))
+        self.assertAlmostEqual(tilt_deg(quat_pitch(6)), 6.0, places=6)
+        self.assertIn("tilt", " ".join(self.problems(make_state(quat=quat_pitch(6)))))
 
     def test_refuses_waist_and_leg_out_of_range(self):
         from sonic_targets import NOMINAL_BODY
 
         body = NOMINAL_BODY.copy()
-        body[12] += 0.2
+        body[12] += 0.25
         self.assertIn("waist", " ".join(self.problems(make_state(body))))
         body = NOMINAL_BODY.copy()
-        body[3] += 0.6
+        body[3] += 0.7
         self.assertIn("leg", " ".join(self.problems(make_state(body))))
 
     def test_leg_sanity_bound(self):
-        """User 12-04: legs may bend (SONIC balances forward arms with 0.17-0.22 rad of ankle); only a 0.5 rad sanity
+        """User 12-04: legs may bend (SONIC balances forward arms with 0.17-0.22 rad of ankle); only a 0.6 rad sanity
         bound from nominal stays on the streamer side (the feet-planted check is the service's)."""
         from sonic_targets import NOMINAL_BODY
 
@@ -131,8 +131,8 @@ class StateProblemTests(unittest.TestCase):
         body[[4, 10]] += 0.22  # both ankles, as measured at the init pose
         body[3] += 0.3  # and a knee, also differing from the take-over legs
         self.assertEqual(self.problems(make_state(body)), [])
-        body[3] = NOMINAL_BODY[3] + 0.6
-        self.assertEqual(self.problems(make_state(body)), ["leg: more than 0.5 rad from nominal standing"])
+        body[3] = NOMINAL_BODY[3] + 0.7
+        self.assertEqual(self.problems(make_state(body)), ["leg: more than 0.6 rad from nominal standing"])
 
     def test_yaw_limit_15(self):
         self.assertEqual(yaw_deg(quat_yaw(10)), pytest.approx(10.0))
@@ -198,9 +198,9 @@ class StateProblemTests(unittest.TestCase):
         for k, v in (
             ("feet_tol_m", 0.05),
             ("feet_tol_deg", 9.0),
-            ("hand_table_tol", 0.011),
+            ("hand_table_tol", 0.031),
             ("takeover_yaw_deg", 20.0),
-            ("leg_tol", 0.6),
+            ("leg_tol", 0.7),
         ):
             self.assertIn(f"{k} {v} is looser", " ".join(limits_problems(Limits(**{k: v}))))
         self.assertIn(
@@ -258,8 +258,11 @@ class TableRuleTests(unittest.TestCase):
     def test_hand_rule(self):
         from arm_motion_planner import hand_rule
 
-        lim = Limits()  # margin 8 cm, hand tolerance 1 cm
-        for cm, ok in (([5.6, 4.7], True), ([5.6, 4.6], False), ([8.03, 7.1], True), ([9.0, 6.9], False)):
+        lim = Limits()  # margin 8 cm, hand tolerance 3 cm: floor 5 cm (user 12-11)
+        for cm, ok in (
+            ([5.6, 5.05], True), ([5.6, 4.95], False), ([4.5, 1.6], True), ([4.5, 1.4], False), ([8.03, 5.1], True),
+            ([9.0, 4.9], False),
+        ):
             d = np.array([cm]).T / 100
             self.assertIsNotNone(table_rule_violation(d, lim.margin, lim.start_min))  # an arm path: refused
             self.assertEqual(table_rule_violation(d, *hand_rule(lim)) is None, ok, cm)
