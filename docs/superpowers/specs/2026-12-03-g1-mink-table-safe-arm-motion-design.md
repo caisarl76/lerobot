@@ -39,10 +39,12 @@ caisarl76/GR00T-WholeBodyControl#23.
 4. `i` (LeRobot: Enter at the next gate): switch to POSE mode on the planner's own token (no jump, as with
    GR00T-WBC `--initial-pose planner`). This fixes the table frame (see "Plan request"). Before the switch the
    streamer holds the planner token until the measured hands change < 0.01 rad over 0.5 s (at most 3 s, user 12-11);
-   the settled hands become the held hand command (not settled: the "hands settled" check refuses as before). Then:
-   1. the hands go to open (a hand path, arms held);
-   2. the planned arm path to the initial pose, hands fixed: the arms spread at the sides behind the table's
-      near edge, the hands rise above the top, then they go into the initial pose;
+   the settled hands become the held hand command. Not settled after 3 s: the streamer refuses before the switch
+   and the robot stays in PLANNER mode (review 12-11). Then:
+   1. (none: user 12-11, option C) the hands stay as measured at the take-over. At the deploy stance the deploy
+      holds them closed, and opening them there puts the thumbs 1.5–1.7 cm into the hip model;
+   2. the planned arm path (the lift path) to the initial pose: the arms spread at the sides behind the table's
+      near edge, the hands rise above the top and change to the fist there, then they go into the initial pose;
    3. if the initial pose's hands are not open, a hand path to them, arms held.
 5. `p` (LeRobot: Enter): the trial runs.
 6. Trial end, in this order:

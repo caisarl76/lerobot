@@ -26,7 +26,9 @@ closed-loop MuJoCo sim of SONIC (the "gate"), and sends SONIC tokens. The stream
   (spread 5 cm sideways when stuck, at most 3 times), close to a fist once the closing sweep is clear, move over the
   goal palms 8 cm above them, and go straight down. The descent is the same path built from its goal and reversed.
   The arms hold while the hands change. The path takes about 27 s.
-- **Hands:** a hand path never moves with an arm path. Startup ends with the fist, then the init hands; the descent
+- **Hands:** a hand path never moves with an arm path. Startup starts with the hands as measured at the take-over
+  (the deploy holds them closed; user 12-11, option C: opening them first at the deploy stance put the thumbs
+  1.5–1.7 cm into the hip model) and ends with the fist, then the init hands; the descent
   starts with the fist and ends with open hands.
 - **Gate:** the planned tokens run through SONIC's decoder in MuJoCo from the measured state. If the reached arm
   comes too close, the planner corrects the arm offset (2 passes), then retries at half speed (2 passes), then
@@ -36,7 +38,7 @@ closed-loop MuJoCo sim of SONIC (the "gate"), and sends SONIC tokens. The stream
 
 | Setting | Value |
 |---|---|
-| table margin (plan) | 8 cm; supported gap ≥ 20 cm |
+| table margin (plan) | 8 cm; target gap ≥ 20 cm (full offline pass only at 25 and 30 cm, see below) |
 | hand paths | a finger may drop 1 cm under min(running max, margin), and is always allowed at ≥ 5 cm (user 12-11; was 7 cm) |
 | speed / acceleration | 1 rad/s / 4 rad/s² |
 | state age | 0.2 s |
@@ -57,7 +59,8 @@ to raise the nominal bounds (option B), not to compare with the take-over stance
 Harness: `sonic_table_startup.py session` (SONIC decoder + MuJoCo in lockstep, the real `SonicBackend`, the real
 gated service in a thread). 3 scripted trials per gap; each trial ends 4–8 cm above the table (test input, not judged).
 
-Run run1211b (12-11, HEAD 81db1789b, the 12-11 limits):
+Run run1211b (12-11, HEAD 81db1789b, the 12-11 limits). This run is older than the per-path self floor (0e42e546a),
+the take-over hand wait (37791863d) and the startup with held hands (3dd333e05); it is not a check of those.
 
 | gap | session | table contact | reached min (cm) | feet moved (cm) | tilt max (°) | reached arm speed (rad/s) | failing criterion |
 |---|---|---|---|---|---|---|---|
@@ -66,7 +69,8 @@ Run run1211b (12-11, HEAD 81db1789b, the 12-11 limits):
 | 30 cm | 3 trials, 3 returns, descent | 0 | 6.13 | 1.70 | 3.17 | 1.32 | none (pass) |
 | 15 cm | aborted | 0 | 1.59 | 2.26 | 3.38 | 1.09 | gate refused (reached hand 0.16 cm in the gate sim), then yaw 18° > 15° |
 
-So the supported gap stays 20 cm or more. Videos of run1210c (same path, old limits): `run1210c/video/session_gap{20,30}.mp4`
+Target range: 20 cm or more. Gaps that passed every criterion in this run: 25 and 30 cm. 20 cm completes the whole
+session but fails one criterion (hold_end), so it is not a full pass. Videos of run1210c (same path, old limits): `run1210c/video/session_gap{20,30}.mp4`
 under `/mnt/data/jihun/reboot-backup-20261209/lerobot-1d/` (workstation).
 
 The first 12-11 try (run1211) found a bug in the 5 cm change: written as a 3 cm tolerance it made the rule stricter
