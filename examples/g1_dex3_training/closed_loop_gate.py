@@ -492,7 +492,7 @@ class _Attempt:
             self.done = True
             return
         self.hands = hands
-        self.tokens, _ = amp.encode_path(self.cmd, self.hands, self.encoder, amp.stance_lower(self.req))
+        self.tokens, _ = amp.encode_path(self.cmd, self.hands, self.encoder)
         self.p += 1
         self.corrected = True
 
@@ -519,7 +519,7 @@ def half_speed_result(req, result, lim, encoder):
             stats["lift"] = {**stats["lift"], "switch_row": lift_switch_row(arms, hands)}
         tokens = np.zeros((0, 64), np.float32)
         if req.kind != "hands":
-            tokens, _ = amp.encode_path(arms, hands, encoder, amp.stance_lower(req))
+            tokens, _ = amp.encode_path(arms, hands, encoder)
         stats.update(
             duration_s=len(arms) / result.fps, n_rows=len(arms), half_speed_plan_s=time.monotonic() - t0
         )

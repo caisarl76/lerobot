@@ -107,11 +107,8 @@ def build_encoder_inputs(
     arm_speed_limit: float | None = 1.0,
     hand_speed_limit: float | None = 2.0,
     fps: float = 30,
-    lower: np.ndarray | None = None,
 ):
     """Return source-aligned inputs, filtered hands, and an auditable conversion report.
-
-    lower: 15 motor-order values (legs, waist) held instead of NOMINAL_BODY's (a 31D waist still overrides the waist).
 
     By default apply the reference adapter's 1rad/s arm and 2rad/s hand slew limits at 50Hz;
     None disables a limit. Joint-limit clipping always applies to the 28 arm/hand columns;
@@ -147,8 +144,6 @@ def build_encoder_inputs(
     for i in range(1, len(filtered)):
         filtered[i] = filtered[i - 1] + np.clip(desired[i] - filtered[i - 1], -max_step, max_step)
     body = np.tile(NOMINAL_BODY, (len(filtered), 1))
-    if lower is not None:
-        body[:, :15] = lower
     body[:, 15:] = filtered[:, :14]
     if waist.shape[1]:  # 31D: commanded waist (yaw, roll, pitch) instead of the nominal one, no slew limit
         body[:, 12:15] = np.column_stack(

@@ -1206,16 +1206,9 @@ class PlanResult:
     stats: dict
 
 
-def stance_lower(req: PlanRequest) -> np.ndarray:
-    """Legs at the take-over and the measured waist (15, motor order): the lower body a planned token holds. User 12-11:
-    nominal legs and waist (NVIDIA's stance: waist +0.15 rad, a leg 0.38 rad off) made a held token turn the planted robot
-    in place (gate sim: -0.49 deg/s, deploy sim -0.65 deg/s at the init pose; -0.17 deg/s with these values)."""
-    return np.r_[req.takeover.legs, req.state.body_q[12:15]]
-
-
-def encode_path(arms, hands, encoder=None, lower=None):
+def encode_path(arms, hands, encoder=None):
     """SONIC tokens [N, 64] for a 30 Hz joint path (build_encoder_inputs, no slew limit) and the encoder report.
-    encoder: a SonicEncoder to reuse (built here when None). lower: stance_lower(req), or None for the nominal stance."""
+    encoder: a SonicEncoder to reuse (built here when None)."""
     from sonic_roundtrip_audit import CONVERTER_XML, MODEL
     from sonic_targets import SonicEncoder, build_encoder_inputs, load_joint_limits
 
@@ -1226,7 +1219,6 @@ def encode_path(arms, hands, encoder=None, lower=None):
         arm_speed_limit=None,
         hand_speed_limit=None,
         fps=PATH_FPS,
-        lower=lower,
     )
     with ThreadPoolExecutor(ENCODE_THREADS) as pool:  # the ONNX session is thread-safe
         parts = pool.map(encoder.encode, np.array_split(inputs, min(ENCODE_THREADS, len(inputs))))
@@ -1329,7 +1321,7 @@ def plan(req: PlanRequest, encoder=None, allow_v_max: float = Limits.v_max, gate
         tokens = np.zeros((0, 64), np.float32)
         if req.kind != "hands":
             t = time.monotonic()
-            tokens, report = encode_path(arms, hands, encoder, stance_lower(req))
+            tokens, report = encode_path(arms, hands, encoder)
             stats["encode_s"] = time.monotonic() - t
             stats["encoder_clipped"] = report[
                 "clipped_values"

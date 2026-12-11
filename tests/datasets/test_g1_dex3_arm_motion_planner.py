@@ -1261,25 +1261,3 @@ class PathTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-def test_encoder_inputs_hold_the_take_over_lower_body():
-    """User 12-11: planned tokens hold the take-over legs and the measured waist, not the nominal ones (nominal turned the
-    planted robot in place); the arms and hands are unchanged."""
-    import arm_motion_planner as amp
-    from sonic_targets import ISAAC_FROM_MOTOR, NOMINAL_BODY, build_encoder_inputs
-
-    body = NOMINAL_BODY.copy()
-    body[:12] += np.linspace(-0.3, 0.3, 12)
-    body[12:15] = [-0.01, 0.0, 0.15]
-    state = amp.RobotState(body, np.zeros(14), np.zeros(14), np.array([1.0, 0, 0, 0]), 0.0)
-    req = amp.PlanRequest(1, "return", state, np.zeros(14), None, amp.Takeover(body[:12].copy(), 0.0), amp.Limits())
-    lower = amp.stance_lower(req)
-    np.testing.assert_allclose(lower, body[:15])
-    actions = np.tile(np.r_[body[15:29], np.zeros(14)], (5, 1))
-    lim = np.c_[np.full(28, -10.0), np.full(28, 10.0)]
-    nom, _, _ = build_encoder_inputs(actions, lim, arm_speed_limit=None, hand_speed_limit=None)
-    held, _, _ = build_encoder_inputs(actions, lim, arm_speed_limit=None, hand_speed_limit=None, lower=lower)
-    first = lambda x: x[0, 4:33]  # noqa: E731 - frame 0 joint positions, Isaac order
-    np.testing.assert_allclose(first(held), body[ISAAC_FROM_MOTOR], atol=1e-6)
-    np.testing.assert_allclose(first(nom), np.r_[NOMINAL_BODY[:15], body[15:29]][ISAAC_FROM_MOTOR], atol=1e-6)
