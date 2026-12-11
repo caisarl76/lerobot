@@ -395,8 +395,8 @@ def test_startup_sends_init_hands_even_when_zero(rig, tmp_path):
     be, _, state = rig(client, gate_dir=tmp_path, init_hands=np.zeros(14))
     fresh_takeover(be, state, tmp_path)
     be.take_over(0, 1)
-    assert [c["kind"] for c in client.calls] == ["hands", "startup", "hands"]  # the startup ends with the fist
-    assert np.allclose(client.calls[2]["goal"], 0)
+    assert [c["kind"] for c in client.calls] == ["startup", "hands"]  # the startup ends with the fist
+    assert np.allclose(client.calls[1]["goal"], 0)
 
 
 def test_second_ctrl_c_in_cleanup_stops_sending(rig, capsys):
@@ -514,7 +514,7 @@ def test_plan_mode_take_over(rig, tmp_path):
         for e in pre
     )
     assert "handoff blend" not in {e["phase"] for e in pub.log}
-    assert [c["kind"] for c in client.calls] == ["hands", "startup", "hands"]
+    assert [c["kind"] for c in client.calls] == ["startup", "hands"]
     first = client.calls[0]
     assert np.array_equal(first["held_token"], PLANNER) and np.allclose(first["state"]["hands_cmd"], CLOSED)
     assert np.allclose(be.takeover.legs, state.msg["body_q"][:12]) and abs(be.takeover.yaw - 2.0) < 1e-6
@@ -522,7 +522,7 @@ def test_plan_mode_take_over(rig, tmp_path):
         np.allclose(first["takeover"]["legs"], state.msg["body_q"][:12])
         and abs(first["takeover"]["yaw"] - 2.0) < 1e-6
     )
-    assert np.allclose(be.stance_arms, 0.1) and np.allclose(client.calls[1]["goal"], INIT_ARMS)
+    assert np.allclose(be.stance_arms, 0.1) and np.allclose(client.calls[0]["goal"], INIT_ARMS)
     assert be.pose and be.at_ready and max_gap(pub.log) <= 0.030 and not pub.overlap
 
 
@@ -556,23 +556,22 @@ def test_take_over_waits_for_the_hands_to_settle(rig, tmp_path):
     assert all(e["phase"] == "planner token" and np.array_equal(e["token"], PLANNER) for e in pre)
     assert 1.4 <= len(pre) / 50 <= 2.0 and np.allclose(pre[-1]["hands"], settled, atol=1e-6)
     assert np.allclose(be.stance[1], settled, atol=1e-6)
-    assert [c["kind"] for c in client.calls] == ["hands", "startup", "hands"]
+    assert [c["kind"] for c in client.calls] == ["startup", "hands"]
     assert np.allclose(client.calls[0]["state"]["hands_cmd"], settled, atol=1e-6)
 
 
 def test_take_over_hands_never_settle_refused_after_3s(rig, tmp_path):
-    """A finger that never stops: the switch comes after 3 s with the hands measured at the start, and the existing check
-    refuses ("hands not settled") before any plan."""
+    """A finger that never stops: after 3 s of planner ticks with the hands measured at the start, the take-over refuses
+    before the POSE switch (review 12-11: a finger swinging back near its start must not pass the later check)."""
     client = FakeClient()
     be, pub, state = rig(client, gate_dir=tmp_path)
     fresh_takeover(be, state, tmp_path)
     state.hands_fn = moving_finger(0.2)
-    with pytest.raises(RuntimeError, match="hands not settled"):
+    with pytest.raises(RuntimeError, match="hands not settled at the take-over"):
         be.take_over(0, 1)
-    cmd = next(i for i, e in enumerate(pub.log) if e["token"] is None)
-    pre = pub.log[:cmd]
-    assert len(pre) == 150 and pre[-1]["t"] - pre[0]["t"] <= 3.0
-    assert all(np.allclose(e["hands"], CLOSED, atol=0.01) for e in pre) and client.calls == []
+    assert not [e for e in pub.log if e["token"] is None] and not be.pose
+    assert len(pub.log) == 150 and pub.log[-1]["t"] - pub.log[0]["t"] <= 3.0
+    assert all(np.allclose(e["hands"], CLOSED, atol=0.01) for e in pub.log) and client.calls == []
 
 
 def test_take_over_refuses_a_stale_state(rig, tmp_path):

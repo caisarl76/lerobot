@@ -465,8 +465,8 @@ class SonicBackend:
     def _hold_until_hands_settle(self, planner):
         """Plan-mode take-over (user 12-11): send the planner token with the hands measured at the start for at least
         1 s, until no measured hand joint changes TAKEOVER_SETTLE_RAD or more over the last 0.5 s, at most 3 s. Settled:
-        the last tick sends the settled hands, which become the held command (rest_hands). Not settled: the first
-        measured hands stay, and the state check refuses "hands not settled" as before."""
+        the last tick sends the settled hands, which become the held command (rest_hands). Not settled after 3 s:
+        RuntimeError before the POSE switch, so the deploy keeps the robot in PLANNER mode."""
         seen = deque(maxlen=TAKEOVER_SETTLE_TICKS + 1)
         for i in ticks(TAKEOVER_MAX_TICKS):
             seen.append(observation_state(self.state.latest())[14:].copy())
@@ -478,6 +478,10 @@ class SonicBackend:
             self.send(planner, self.rest_hands, "planner token")
             if settled:
                 return
+        raise RuntimeError(
+            f"hands not settled at the take-over: a joint moved {np.ptp(seen, axis=0).max():.3f} rad over the last 0.5 s"
+            f" after {TAKEOVER_MAX_TICKS / 50:.0f} s (max {TAKEOVER_SETTLE_RAD} rad); still in PLANNER mode"
+        )
 
     def wait_tick(self):
         self.send(self.rest_token, self.rest_hands, "wait first chunk")
@@ -843,9 +847,12 @@ class SonicBackend:
 
     def to_init(self, kind: str) -> None:
         """Hands open, the arm path ("startup" or "return") to the init pose, then the init hands. A startup ends with the
-        fist (user 12-10), so the init hands always follow it, also when they are zeros."""
+        fist (user 12-10), so the init hands always follow it, also when they are zeros. A startup starts with the hands
+        as measured at the take-over (user 12-11, option C): at the deploy stance opening them puts the thumbs into the
+        hips; its lift path changes them only once the palms are up."""
         arms, hands = self.init
-        self.plan_motion("hands", self.zero_h)
+        if kind != "startup":
+            self.plan_motion("hands", self.zero_h)
         self.plan_motion(kind, arms)
         if kind == "startup" or np.any(hands != 0):
             self.plan_motion("hands", hands)
