@@ -125,22 +125,14 @@ def stream(argv: list[str]) -> None:
             (gate / ".phase.tmp").replace(gate / "phase")
 
     be = sb.SonicBackend
-    send, holding, rpc, play, try_plan, cut, capture = (
+    send, holding, rpc, play, try_plan, cut = (
         be.send,
         be.holding,
         be._rpc,
         be._play_reply,
         be._try_plan,
         be._debug_cut,
-        be._capture_hold,
     )
-
-    def capture_(self, vr, hands, kind):
-        log(p=f"{kind} capture")
-        phase_file(f"{kind} capture")
-        return capture(self, vr, hands, kind)
-
-    be._capture_hold = capture_
 
     def send_(self, token, hands, phase, *args, **kw):
         send(self, token, hands, phase, *args, **kw)

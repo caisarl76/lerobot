@@ -632,53 +632,24 @@ def test_debug_cut_on_holding(rig, monkeypatch, mode):
         assert exited == ([0] if mode == "exit" else [])
 
 
-def test_planner_message_matches_gear_sonic():
-    """The 'planner' topic bytes are gear_sonic build_planner_message's (idle, VR 3-point, Dex3 hands)."""
-    gs = pytest.importorskip("gear_sonic.utils.teleop.zmq.zmq_planner_sender")
-    hands, pos, quat = np.arange(14) / 10, np.arange(9) / 7, np.arange(12) / 11
-    ours = sb.planner_message(hands, pos, quat)
-    ref = gs.build_planner_message(0, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], -1.0, -1.0, left_hand_position=list(hands[:7]),
-                                   right_hand_position=list(np.asarray(hands[7:])[sb.RIGHT_ORDER]),
-                                   vr_3pt_position=list(pos), vr_3pt_orientation=list(quat))  # fmt: skip
-    assert ours == ref
-
-
-def test_return_captures_the_deploy_token_at_the_init_pose(rig):
-    """User 12-14 (Tips tokcap method): after a path to the init pose with hold_vr, the streamer switches to PLANNER,
-    sends VR_REARM_TICKS planner messages without VR then with the VR 3-point for --hold-capture-s, reads token_state,
-    switches back to POSE and holds that token; a hands path does not capture."""
-    vr = [list(np.linspace(0, 0.8, 9)), [1.0, 0, 0, 0] * 3]
+def test_startup_hold_token_is_held_and_sent_with_returns(rig):
+    """User 12-11: after the startup the streamer blends to the reply's gated hold token over hold_switch_s and holds it;
+    later return requests send it (the same token at the init pose all session); hands requests do not."""
+    hold = np.full(64, 3.0, np.float32)
 
     def rep(req):
         r = reply(req)
-        r["stats"]["hold_vr"] = vr
+        r["stats"].update(hold_token=list(req.get("hold_token", hold)), hold_switch_s=0.5)
         return r
 
-    client = FakeClient((0.0, rep, None), (0.0, rep, None))
-    be, pub, state = rig(client)
-    be.a.hold_capture_s = 0.2
-    captured = np.full(64, 0.25)
-    state.msg = {**state.msg, "token_state": captured.tolist()}
+    client = FakeClient((0.0, rep, None), (0.0, rep, None), (0.0, reply, None))
+    be, pub, _ = rig(client)
+    be.plan_motion("startup", INIT_ARMS)
+    assert "hold_token" not in client.calls[0]
+    sw = [e for e in pub.poses() if e["phase"] == "startup hold switch"]
+    assert len(sw) == 25 and np.allclose(sw[-1]["token"], hold) and np.array_equal(be.rest_token, hold)
+    assert np.array_equal(be.last_sent, hold)
     be.plan_motion("return", INIT_ARMS)
-    msgs = [e["msg"] for e in pub.log]
-    on = msgs.index(sb.command_message(start=True, planner=True))
-    off = msgs.index(sb.command_message(start=True, planner=False), on)
-    planner = msgs[on + 1 : off]
-    assert len(planner) == sb.VR_REARM_TICKS + 10 and all(m.startswith(b"planner") for m in planner)
-    assert all(b"vr_position" not in m for m in planner[: sb.VR_REARM_TICKS])
-    assert all(b"vr_position" in m for m in planner[sb.VR_REARM_TICKS :])
-    assert planner[-1] == sb.planner_message(be.last_hands, *vr)
-    assert np.allclose(pub.log[off + 1]["token"], captured) and np.allclose(be.rest_token, captured) and be.pose
-    be.a.hold_capture_s = 0.0  # off: no capture
-    n = len(pub.log)
-    be.plan_motion("return", INIT_ARMS)
-    assert sb.command_message(start=True, planner=True) not in [e["msg"] for e in pub.log[n:]]
-
-
-def test_capture_without_token_state_raises_in_planner_mode(rig):
-    client = FakeClient((0.0, lambda req: {**reply(req), "stats": {"gated": True, "hold_vr": [[0.1] * 9, [1.0, 0, 0, 0] * 3]}}, None))
-    be, pub, state = rig(client)
-    be.a.hold_capture_s = 0.1
-    with pytest.raises(RuntimeError, match="no fresh 64D token_state"):
-        be.plan_motion("return", INIT_ARMS)
-    assert not be.pose and pub.log[-1]["msg"].startswith(b"planner")
+    assert np.array_equal(client.calls[1]["hold_token"], hold)
+    be.plan_motion("hands", np.zeros(14))
+    assert "hold_token" not in client.calls[2]

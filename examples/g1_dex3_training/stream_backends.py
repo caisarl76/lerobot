@@ -74,9 +74,6 @@ PLAN_TRIES = 3  # plans per operator gate while the robot keeps moving
 PLAN_GATE_DIR_GATES = 3  # R2: --gate-dir runs (no operator) pass this many refusal gates, then RuntimeError
 AT_STANCE_RAD = 0.1  # descend(): every measured arm joint this close to the stance arms = already at the stance
 HANDS_SETTLE_TICKS = 100  # <= 2 s for the measured hands to reach the end of a hand path
-# zmq_manager.hpp:687-700 turns the teleop encoder on only on a rising edge of "VR 3-point present": after a POSE ->
-# PLANNER switch, this many planner messages go without VR (Tips bridge sim, 12-11: 5 ticks were too few)
-VR_REARM_TICKS = 15
 # plan-mode take-over (user 12-11): the measured hands are settled when no joint changes this much over the window
 TAKEOVER_SETTLE_RAD, TAKEOVER_SETTLE_TICKS, TAKEOVER_MAX_TICKS = 0.01, 25, 150  # 0.5 s window, at most 3 s
 DEBUG_CUT_TICKS = 25
@@ -96,25 +93,6 @@ def _message(topic: str, fields: list[dict], payload: bytes, version: int) -> by
 def command_message(start: bool, planner: bool) -> bytes:
     fields = [{"name": n, "dtype": "u8", "shape": [1]} for n in ("start", "stop", "planner")]
     return _message("command", fields, struct.pack("BBB", start, not start, planner), version=1)
-
-
-def planner_message(hands: np.ndarray, vr_pos=None, vr_quat=None) -> bytes:
-    """'planner' topic as gear_sonic build_planner_message (version 1): idle (mode 0), no movement, facing +x, default
-    speed and height, the Dex3 hands, and the VR 3-point target when given (9 positions, 12 quaternions wxyz, pelvis
-    frame)."""
-    arrays = [
-        ("mode", np.array([0], "<i4")),
-        ("movement", np.zeros(3, "<f4")),
-        ("facing", np.array([1, 0, 0], "<f4")),
-        ("speed", np.array([-1], "<f4")),
-        ("height", np.array([-1], "<f4")),
-        ("left_hand_joints", np.asarray(hands[:7], "<f4")),
-        ("right_hand_joints", np.asarray(hands[7:], "<f4")[RIGHT_ORDER]),
-    ]
-    if vr_pos is not None:
-        arrays += [("vr_position", np.asarray(vr_pos, "<f4")), ("vr_orientation", np.asarray(vr_quat, "<f4"))]
-    fields = [{"name": n, "dtype": "i32" if v.dtype.kind == "i" else "f32", "shape": [len(v)]} for n, v in arrays]
-    return _message("planner", fields, b"".join(v.tobytes() for _, v in arrays), version=1)
 
 
 def pose_message(token: np.ndarray, hands: np.ndarray, frame_index: int) -> bytes:
@@ -353,6 +331,9 @@ class SonicBackend:
         # arm_motion_service; init = (arms, hands) of --init-pose, the pose between trials
         init_pose = getattr(a, "init_pose", None)
         self.init = load_init_pose(init_pose) if init_pose else None
+        # user 12-11: the hold token at the init pose, from the startup reply (take-over legs + measured waist); every
+        # return request sends it, so the robot holds the same token at the init pose all session
+        self.init_hold: np.ndarray | None = None
         self.takeover: Takeover | None = None  # legs and yaw measured at the POSE switch (the table frame)
         self.stance_arms: np.ndarray | None = None  # arms measured at the POSE switch: the descent goal
         # plan request ids over the whole process (a fresh client per request)
@@ -785,6 +766,7 @@ class SonicBackend:
                     "takeover": {"legs": self.takeover.legs, "yaw": self.takeover.yaw},
                     "limits": dataclasses.asdict(Limits()),
                     "held_token": self.last_sent,
+                    **({"hold_token": self.init_hold} if kind in ("startup", "return") and self.init_hold is not None else {}),
                 }
             )
             if rep is None:
@@ -838,9 +820,15 @@ class SonicBackend:
             )
         self.rest_token, self.rest_hands = tokens[-1].copy(), hands[-1].copy()
         if kind != "hands":
-            vr = (rep.get("stats") or {}).get("hold_vr")
-            if vr is not None and getattr(self.a, "hold_capture_s", 0) > 0:
-                self.rest_token = self._capture_hold(vr, hands[-1], kind)
+            hold = np.asarray((rep.get("stats") or {}).get("hold_token", []), np.float32)
+            if hold.shape == (64,) and np.isfinite(hold).all():  # user 12-11: blend to the gated hold token, hold it
+                n = round(float(rep["stats"].get("hold_switch_s", 1.0)) * 50)
+                for i in ticks(n):
+                    w = (i + 1) / n
+                    self.send((1 - w) * tokens[-1] + w * hold, hands[-1], f"{kind} hold switch")
+                self.rest_token = hold.copy()
+                if kind == "startup":
+                    self.init_hold = hold.copy()
             return None
         for _ in ticks(HANDS_SETTLE_TICKS):
             self.send(tokens[-1], hands[-1], "hands settle")
@@ -882,29 +870,6 @@ class SonicBackend:
         if kind == "startup" or np.any(hands != 0):
             self.plan_motion("hands", hands)
         self.at_ready = True
-
-    def _capture_hold(self, vr, hands, kind: str) -> np.ndarray:
-        """User 12-14 (the Tips tokcap method): a held POSE token turned the planted robot in place (deploy sim -0.2 to
-        -0.7 deg/s with every offline token tried). At the init pose: PLANNER mode with the VR 3-point target of the
-        pose (the reply's hold_vr; the first VR_REARM_TICKS messages without VR), --hold-capture-s, then the deploy's own
-        token (g1_debug token_state) is read, POSE mode again and that token is held (Tips: 0.00 deg/s for 37 s).
-        A missing or stale token_state raises in PLANNER mode."""
-        pos, quat = (np.asarray(x, np.float32) for x in vr)
-        if pos.shape != (9,) or quat.shape != (12,) or not (np.isfinite(pos).all() and np.isfinite(quat).all()):
-            raise RuntimeError(f"{kind}: hold_vr must be 9 + 12 finite values")
-        self.pub.send(command_message(start=True, planner=True))
-        self.pose = False
-        say(f"[streamer] {kind}: PLANNER mode, capturing the deploy's token at the init pose")
-        for i in ticks(VR_REARM_TICKS + round(self.a.hold_capture_s * 50)):
-            self.pub.send(planner_message(hands, *((pos, quat) if i >= VR_REARM_TICKS else (None, None))))
-        token = np.asarray(self.state.latest().get("token_state", []), np.float32)
-        if token.shape != (64,) or not np.isfinite(token).all() or self.state.age() > Limits.max_age_s:
-            raise RuntimeError(f"{kind}: no fresh 64D token_state after the capture; still in PLANNER mode")
-        self.pub.send(command_message(start=True, planner=False))
-        self.pose = True
-        self.send(token, hands, f"{kind} captured hold")
-        say(f"[streamer] {kind}: POSE mode on the captured token")
-        return token.copy()
 
     def descend(self) -> None:
         """Plan-mode session end and error cleanup: Enter, hands closed (fist), the planned descent (ends with the
