@@ -164,6 +164,12 @@ def table_problems(table: TableBox) -> list[str]:
     return out
 
 
+# Deploy sim only (arm_motion_service --sim-feet-tol, user 12-14): looser caps for feet_tol_m, feet_tol_deg and
+# takeover_yaw_deg. NVIDIA's deploy in MuJoCo turns the planted robot in place while it holds a token (-0.2 to -0.7
+# deg/s); the real G1 did not (+0.005 and +0.02 deg/s over 30 s, g1_hold_turn_probe.py). Empty for the robot.
+# ponytail: process-wide, set once by the service CLI; pass caps per call if two services ever share a process.
+SIM_CAPS: dict[str, float] = {}
+
 _POSITIVE = ("v_max", "a_max", "wall_s", "hold_s", "hand_path_s", "max_age_s", "hand_table_tol", "hand_floor")
 _AT_LEAST_DEFAULT = ("margin", "start_min", "body_min", "hold_s", "hand_path_s", "hand_floor")
 _AT_MOST_DEFAULT = (
@@ -212,7 +218,7 @@ def limits_problems(raw: Limits | dict, allow_v_max: float = Limits.v_max) -> li
         if not vals[k] >= getattr(default, k)
     ]
     for k in _AT_MOST_DEFAULT:
-        cap = allow_v_max if k == "v_max" else getattr(default, k)
+        cap = allow_v_max if k == "v_max" else SIM_CAPS.get(k, getattr(default, k))
         if not vals[k] <= cap:
             out.append(f"limits: {k} {vals[k]} is looser than the default {cap}")
     return out

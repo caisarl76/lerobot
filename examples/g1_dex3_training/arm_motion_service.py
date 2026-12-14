@@ -160,7 +160,7 @@ def handle(req, planner, encoder, allow_v_max: float, gate=None) -> dict:
             _arr(req["goal"], (14,), "goal"),
             table,
             takeover,
-            planner.Limits(**req["limits"]),
+            planner.Limits(**{**req["limits"], **planner.SIM_CAPS}),  # --sim-feet-tol: deploy sim only
             held_token=_arr(req["held_token"], (64,), "held_token") if "held_token" in req else None,
             hold_token=_arr(req["hold_token"], (64,), "hold_token") if "hold_token" in req else None,
         )
@@ -224,7 +224,19 @@ if __name__ == "__main__":
     ap.add_argument(
         "--no-gate", action="store_true", help="skip the closed-loop gate: offline comparison only"
     )
+    ap.add_argument(
+        "--sim-feet-tol",
+        metavar="M,DEG,YAW",
+        help="NVIDIA deploy in MuJoCo only, never for the robot: feet_tol_m, feet_tol_deg and takeover_yaw_deg for every "
+        "request (the deploy sim turns the planted robot in place; the real G1 does not, user 12-14), e.g. 0.10,30,45",
+    )
     a = ap.parse_args()
     if not 1.0 <= a.allow_v_max <= 2.0:
         ap.error("--allow-v-max must be in [1.0, 2.0]")
+    if a.sim_feet_tol:
+        import arm_motion_planner as planner
+
+        m, deg, yaw = (float(x) for x in a.sim_feet_tol.split(","))
+        planner.SIM_CAPS.update(feet_tol_m=m, feet_tol_deg=deg, takeover_yaw_deg=yaw)
+        print(f"DEPLOY SIM ONLY: feet and yaw limits {planner.SIM_CAPS}", flush=True)
     serve(a.port, a.allow_v_max, gate=not a.no_gate)

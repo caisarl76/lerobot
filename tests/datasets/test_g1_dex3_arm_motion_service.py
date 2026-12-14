@@ -254,3 +254,16 @@ class ServiceTests(unittest.TestCase):
                 break
             time.sleep(0.2)
         self.assertNotIn("limits", client.plan(**fast)["reason"])
+
+
+def test_sim_feet_tol_caps_only_when_set(monkeypatch):
+    """User 12-14: --sim-feet-tol (deploy sim) raises the caps of the feet and yaw limits; without it they stay strict."""
+    import dataclasses
+
+    import arm_motion_planner as amp
+
+    loose = {**dataclasses.asdict(amp.Limits()), "feet_tol_m": 0.10, "feet_tol_deg": 30.0, "takeover_yaw_deg": 45.0}
+    assert len([p for p in amp.limits_problems(loose) if "looser" in p]) == 3
+    monkeypatch.setattr(amp, "SIM_CAPS", {"feet_tol_m": 0.10, "feet_tol_deg": 30.0, "takeover_yaw_deg": 45.0})
+    assert amp.limits_problems(loose) == []
+    assert amp.limits_problems({**loose, "feet_tol_m": 0.2})  # still capped
