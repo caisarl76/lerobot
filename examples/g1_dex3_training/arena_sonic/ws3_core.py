@@ -138,28 +138,6 @@ def build_plan(src: Source, bottle, cur_right, cur_left, fns: Fns, root=None) ->
                 pre=N_START + src.pre, close=N_START + src.close, lift_end=N_START + t)  # fmt: skip
 
 
-N_LIFT, N_REACH = 50, 100  # build_plan_tucked: straight-up lift, then the reach to the pre-grasp
-
-
-def build_plan_tucked(src: Source, bottle, cur_right, cur_left, fns: Fns, root, via_z: float) -> Plan:
-    """WS4: approach over the near edge from tucked arms. Right arm: straight up to via_z (W1, behind the near face)
-    -> transformed pre-grasp -> source rows pre+1..term (bottle-relative) -> carry as build_plan (robot-relative).
-    The source's rows before pre are dropped (free space is planned; the contact segment is replayed). The left arm
-    holds cur_left. Hands: the source's pre-grasp shape over the approach."""
-    t, p = src.term, src.pre
-    rel = fns.transform(src.right[: t + 1], src.bottle[0], bottle)
-    carry = root @ np.linalg.inv(src.root) @ src.right[t + 1 :]
-    w1 = np.array(cur_right, np.float64).copy()
-    w1[2, 3] = via_z
-    right = np.concatenate([fns.interp(cur_right, w1, N_LIFT), fns.interp(w1, rel[p], N_REACH), rel[p + 1 :],
-                            fns.interp(rel[-1], carry[0], N_CARRY), carry[1:]])  # fmt: skip
-    hands = np.concatenate([np.repeat(src.hands[p : p + 1], N_LIFT + N_REACH + 2, 0), src.hands[p + 1 : t + 1],
-                            np.repeat(src.hands[t + 1 : t + 2], N_CARRY + 1, 0), src.hands[t + 2 :]])  # fmt: skip
-    pre = N_LIFT + N_REACH + 1
-    return Plan(right=right, left=np.repeat(np.asarray(cur_left)[None], len(right), 0), hands=hands, pre=pre,
-                close=pre + src.close - p, lift_end=pre + t - p)  # fmt: skip
-
-
 def autodata_fns(nn_k: int = 3) -> Fns:
     """AutoData 415b9fd's own functions (needs isaaclab + autodata_core)."""
     import isaaclab.utils.math as PoseUtils  # noqa: N812 (AutoData's name)

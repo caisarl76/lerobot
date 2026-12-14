@@ -433,6 +433,31 @@ edge; moved with the bottle) scrapes the case edge at a close stance (trial 49: 
 **Run:** regenerate stances; smoke trials 49, 0, 39 and replay. Expected as Task 3b, now including no foot step
 > 2 cm during `hold_pre` and no palm within 2 cm of the case below its top outside the contact window.
 
+### Task 3d: Narrow WS4 (user decision 2026-12-14, after Tasks 3b/3c)
+
+Findings: at close stances the arm motion hits the case (spawn, then the approach over the edge); routed over the edge
+from tucked arms, the stream IK leans the waist 30 deg and the head camera loses the bottle (coverage 1/50); an
+upright-waist IK cost gives 21/50 with 14 case hits. Close stances need collision-aware arm motion with a posture limit
+(deferred to a planner; the tuck/approach code stays in git history at 5bc8384).
+
+**Decision:** keep WS3's arms and plan (`DEFAULT_Q29` settle and IK start, `build_plan`); allow only stances at WS3's
+distance or farther, with lateral and yaw freedom; run the paired gate. The coverage gate stays recorded as failed
+(37/50 with the original stance space); the narrowed coverage is reported next to it.
+
+**Interfaces:**
+- `GAP_MIN_M = GAP_M` (0.20), `GAP_MAX_M = GAP_M + 0.05`.
+- `ws4_stance.points_clear(points_pelvis, stance) -> bool`: pelvis-frame points (reference robot) stay
+  `CASE_MARGIN_M` (0.03) outside the case footprint when below the case top + margin. `choose` rejects a stance whose
+  settle-pose arm points (FK of `DEFAULT_Q29`: hand, wrist, elbow frames) fail it (reason `settle_hit`).
+- `choose`, `start_wrists`, `reach`: `build_plan` from `DEFAULT_Q29`, IK to `lift_end` as in Task 2.
+- `ws3_gen run --stances`: WS3's settle and plan, only the scene placed for the stance.
+- Removed: `TUCK_Q29`, `start_pose`, `build_plan_tucked`, `case_clear`, `VIA_Z` and their tests.
+
+**Tests:** `test_points_clear_flags_a_point_inside_the_case`, `test_settle_pose_clears_the_case_at_ws3_distance`
+(DEFAULT arm points at the reference stance pass), `test_candidates_stay_on_the_band` with the new band.
+
+**Run:** regenerate stances; smoke 3 accepted trials (spawn and foot criteria of Task 3b) and a replay; then Task 4.
+
 ### Task 4: Gate run, paired comparison and report
 
 **Files:**

@@ -17,11 +17,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sonic_roundtrip_audit import BODY_NAMES, DEFAULT  # noqa: E402  motor order
 
 DEFAULT_Q29 = np.asarray(DEFAULT, dtype=np.float64).copy()
-# WS4: arms tucked (shoulder pitch 0.3, elbow 0.9 on both arms): every hand, wrist and elbow frame <= 0.12 m ahead of
-# the pelvis, so a case placed at a close stance does not appear on the hands (DEFAULT_Q29 reaches 0.233 m)
-TUCK_Q29 = DEFAULT_Q29.copy()
-TUCK_Q29[[15, 22]] = 0.3
-TUCK_Q29[[18, 25]] = 0.9
 SIDES = ("left", "right")
 LM_DAMPING = 0.01
 STREAM_TOL = (0.001, 0.01)  # m, rad: where a streamed solve stops iterating
