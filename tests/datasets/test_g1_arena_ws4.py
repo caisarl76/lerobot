@@ -236,3 +236,75 @@ def test_stances_rows_keep_the_ws3_placement(tmp_path):
         (9, [0.7482, -0.0964], 2.013),
     ]
     assert len(seen) == 2
+
+
+# ---- Task 3: teleport stance in the Isaac run
+def _sim_stub(root):
+    from handover_trials import Sim
+
+    sim = object.__new__(Sim)
+    sim.ref_root = tuple(REF_ROOT)
+    sim.stance = sim.ref_root
+    sim.root_pose2d = lambda: tuple(root)
+    return sim
+
+
+def _relative_to_root(root, pose):
+    return seen_from(root, pose, ref=(0.0, 0.0, 0.0))  # inv(T_root) @ T_pose
+
+
+def test_default_stance_is_the_reference_mapping():
+    sim = _sim_stub(root=(0.02, -0.01, np.radians(2.0)))
+    rx, ry, ryaw = sim.ref_root  # WS3's mapping, written out
+    ax, ay, ayaw = sim.root_pose2d()
+    c, s = np.cos(-ryaw), np.sin(-ryaw)
+    rel = np.array([c * (0.6 - rx) - s * (0.1 - ry), s * (0.6 - rx) + c * (0.1 - ry)])
+    c, s = np.cos(ayaw), np.sin(ayaw)
+    want = np.array([ax + c * rel[0] - s * rel[1], ay + s * rel[0] + c * rel[1]])
+    xy, dyaw = sim.from_ref((0.6, 0.1))
+    assert np.allclose(xy, want) and dyaw == pytest.approx(ayaw - ryaw)
+
+
+def test_stance_shift_moves_case_and_bottle_together():
+    sim = _sim_stub(root=REF_ROOT)
+    a_case, a_bottle = sim.from_ref((0.8, 0.0))[0], sim.from_ref((0.6, 0.1))[0]
+    sim.stance = (REF_ROOT[0] + 0.1, REF_ROOT[1], REF_ROOT[2])
+    b_case, b_bottle = sim.from_ref((0.8, 0.0))[0], sim.from_ref((0.6, 0.1))[0]
+    assert np.allclose(b_case - a_case, (-0.1, 0.0)) and np.allclose(b_bottle - a_bottle, (-0.1, 0.0))
+
+
+def test_no_stance_counts_as_failure():
+    from ws3_gen import summarize
+
+    rows = [
+        {"mode": "D1", "trial": 0, "outcome": "no_stance", "cause": "no_stance", "verdict": "no_attach",
+         "verdict_no_line": "no_attach", "xy_ref": [0.75, 0]},
+        {"mode": "D1", "trial": 1, "outcome": "done", "cause": "ok", "verdict": "ok", "verdict_no_line": "ok",
+         "xy_ref": [0.4, 0]},
+    ]  # fmt: skip
+    s = summarize(rows)["D1"]
+    assert s["n"] == 2 and s["ok"] == 1 and s["ok_no_line"] == 1 and s["causes"]["no_stance"] == 1
+
+
+@pytest.mark.parametrize("deg", [-30.0, 30.0])
+def test_checker_and_sim_agree_on_turned_stance(deg):
+    # robot settled slightly off the reference root, as in the sim
+    sim = _sim_stub(root=(REF_ROOT[0] + 0.004, REF_ROOT[1] - 0.003, REF_ROOT[2] + np.radians(0.5)))
+    st = (REF_ROOT[0] + 0.05, REF_ROOT[1] + 0.08, REF_ROOT[2] + np.radians(deg))
+    sim.stance = st
+    x0, x1, _, _ = case_rect_ref()
+    for pose in [(0.6, 0.1, 0.2), ((x0 + x1) / 2, REF_ROOT[1], 0.0)]:  # bottle, case
+        xy, dyaw = sim.from_ref(pose[:2])
+        got = _relative_to_root(sim.root_pose2d(), (xy[0], xy[1], pose[2] + dyaw))  # what the sim robot sees
+        want = _relative_to_root(REF_ROOT, seen_from(st, pose))  # what the checker used
+        assert np.allclose(got, want, atol=1e-9)
+
+
+def test_run_uses_the_checked_source():
+    from ws3_gen import pick_source
+
+    srcs = [SimpleNamespace(name="demo_0"), SimpleNamespace(name="demo_7")]
+    fns = SimpleNamespace(select=lambda *a: pytest.fail("select must not run with a stance row"))
+    assert pick_source({"stance": [0.1, 0.0, 0.0], "source": "demo_7"}, srcs, fns, None, None) == 1
+    fns_ws3 = SimpleNamespace(select=lambda srcs, bottle, rng: 0)
+    assert pick_source(None, srcs, fns_ws3, None, None) == 0  # no --stances: WS3's selection
