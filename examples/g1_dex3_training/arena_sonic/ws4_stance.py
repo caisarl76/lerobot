@@ -34,7 +34,7 @@ def case_rect_ref() -> tuple[float, float, float, float]:
     return tuple(float(v) for v in CASE_TOP_REF)
 
 
-def _T(x, y, yaw) -> np.ndarray:
+def _tf(x, y, yaw) -> np.ndarray:
     c, s = np.cos(yaw), np.sin(yaw)
     return np.array([[c, -s, x], [s, c, y], [0.0, 0.0, 1.0]])
 
@@ -42,7 +42,7 @@ def _T(x, y, yaw) -> np.ndarray:
 def seen_from(stance, pose_xyyaw, ref=REF_ROOT) -> np.ndarray:
     """(x, y, yaw) of a reference-world pose as the robot at `ref` sees it when it stands at `stance`:
     T_ref @ inv(T_stance) @ T_pose; the yaw is yaw + ref_yaw - stance_yaw."""
-    m = _T(*ref) @ np.linalg.inv(_T(*stance)) @ _T(*pose_xyyaw)
+    m = _tf(*ref) @ np.linalg.inv(_tf(*stance)) @ _tf(*pose_xyyaw)
     return np.array([m[0, 2], m[1, 2], pose_xyyaw[2] + ref[2] - stance[2]])
 
 
@@ -61,7 +61,7 @@ def candidates(rng: np.random.Generator, bottle_xy) -> np.ndarray:
 def _box_corners(stance) -> np.ndarray:
     x0, x1, y0, y1 = FOOT_BOX
     pts = np.array([[x0, y0, 1], [x1, y0, 1], [x1, y1, 1], [x0, y1, 1]], np.float64)
-    return (_T(*stance) @ pts.T).T[:, :2]
+    return (_tf(*stance) @ pts.T).T[:, :2]
 
 
 def _rect_corners(r) -> np.ndarray:
@@ -125,7 +125,7 @@ def in_fov(T_cam_world, points_world) -> bool:  # noqa: N803
     return True
 
 
-def head_camera_T(ik, q29, pelvis_T) -> np.ndarray:
+def head_camera_pose(ik, q29, pelvis_tf) -> np.ndarray:
     """World pose of the head camera: pelvis @ torso_link(q) @ the JSON mount."""
     w, x, y, z = HEAD_CAMERA["rot_wxyz"]
     mount = np.eye(4)
@@ -135,4 +135,4 @@ def head_camera_T(ik, q29, pelvis_T) -> np.ndarray:
         [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
     ]
     mount[:3, 3] = HEAD_CAMERA["pos"]
-    return np.asarray(pelvis_T) @ ik.frame(q29, "torso_link") @ mount
+    return np.asarray(pelvis_tf) @ ik.frame(q29, "torso_link") @ mount
