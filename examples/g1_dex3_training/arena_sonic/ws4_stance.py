@@ -21,7 +21,13 @@ GAP_MIN_M, GAP_MAX_M = 0.05, GAP_M  # torso front to the case's near edge
 TORSO_FRONT_M = (
     0.08  # torso front ahead of the pelvis (place_case: near edge GAP_M + 8 cm in front of the root)
 )
-FOOT_BOX = (-0.15, 0.08, -0.22, 0.22)  # body footprint (x0, x1, y0, y1) in the stance frame
+FOOT_BOX = (
+    -0.15,
+    0.13,
+    -0.22,
+    0.22,
+)  # body footprint (x0, x1, y0, y1), stance frame; front = toe spheres (0.124)
+FOOT_CLEAR_M = 0.02  # footprint_clear: the box keeps this from the case
 N_CAND = 64
 Y_SPREAD_M = 0.20
 YAW_NOISE_DEG, YAW_MAX_DEG = 10.0, 30.0
@@ -96,7 +102,7 @@ def _overlap(pa, pb) -> bool:
 
 
 def footprint_clear(stance) -> bool:
-    """The FOOT_BOX at the stance keeps >= GAP_MIN_M from the case footprint."""
+    """The FOOT_BOX at the stance keeps >= FOOT_CLEAR_M from the case footprint."""
     box, rect = _box_corners(stance), _rect_corners(case_rect_ref())
     if _overlap(box, rect):
         return False
@@ -104,7 +110,7 @@ def footprint_clear(stance) -> bool:
         _seg_dist(p, q[i], q[(i + 1) % 4]) for p, q in ((p, rect) for p in box) for i in range(4)
     )  # box corners to the rect edges
     d = min(d, min(_seg_dist(p, box[i], box[(i + 1) % 4]) for p in rect for i in range(4)))
-    return d >= GAP_MIN_M - 1e-12
+    return d >= FOOT_CLEAR_M - 1e-12
 
 
 def rank(stances, bottle_xy, sources) -> np.ndarray:
@@ -148,11 +154,11 @@ def head_camera_pose(ik, q29, pelvis_tf) -> np.ndarray:
 
 # ---- reach, chooser, stances file (Task 2)
 def start_wrists(ik) -> tuple[np.ndarray, np.ndarray]:
-    """World wrist poses the plan starts from: fk(DEFAULT_Q29) at the reference pelvis (the robot settles on
-    DEFAULT_Q29; WS3 measures them at placement)."""
-    from g1_ik import DEFAULT_Q29
+    """World wrist poses the plan starts from: fk(TUCK_Q29) at the reference pelvis (a --stances run settles on
+    TUCK_Q29; WS3's run measures them at placement)."""
+    from g1_ik import TUCK_Q29
 
-    f = ik.fk(DEFAULT_Q29)
+    f = ik.fk(TUCK_Q29)
     return PELVIS_TF @ f["right"], PELVIS_TF @ f["left"]
 
 
@@ -163,13 +169,13 @@ def reach_rows(plan, stride: int) -> list[int]:
 
 
 def reach(plan, ik, stride: int) -> tuple[bool, np.ndarray | None, int | None]:
-    """Streamed IK from DEFAULT_Q29 over reach_rows (both wrists, reference pelvis frame). Every solve must succeed
+    """Streamed IK from TUCK_Q29 (the executor's q0 in a --stances run) over reach_rows (both wrists, reference pelvis frame). Every solve must succeed
     (5 mm / 0.05 rad); at stride 1 a joint step above MAX_DQ also fails (the executor counts it as an IK miss).
     Returns (ok, q at row pre, first failing row). Open loop: no palm or height corrections, no SONIC tracking."""
-    from g1_ik import DEFAULT_Q29
+    from g1_ik import TUCK_Q29
 
     inv = np.linalg.inv(PELVIS_TF)
-    q, q_pre = DEFAULT_Q29.copy(), None
+    q, q_pre = TUCK_Q29.copy(), None
     for row in reach_rows(plan, stride):
         new, _ = ik.solve({"right": inv @ plan.right[row], "left": inv @ plan.left[row]}, q, stream=True)
         if new is None or (stride == 1 and np.abs(new - q).max() > MAX_DQ):

@@ -49,11 +49,11 @@ def _angle_deg(r):
     return float(np.degrees(np.arccos(np.clip((np.trace(r) - 1) / 2, -1, 1))))
 
 
-def execute(plan, robot: Robot, palm_off) -> dict:
+def execute(plan, robot: Robot, palm_off, q0=DEFAULT_Q29) -> dict:
     off = np.asarray(palm_off, np.float64)
     corr = {"p": np.zeros(3), "r": np.eye(3)}
     st = {
-        "q": DEFAULT_Q29.copy(),
+        "q": np.asarray(q0, np.float64).copy(),
         "hands": plan.hands[0],
         "ik_miss": 0,
         "run": 0,

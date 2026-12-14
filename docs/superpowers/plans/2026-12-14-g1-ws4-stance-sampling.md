@@ -374,6 +374,37 @@ git add examples/g1_dex3_training/arena_sonic/handover_trials.py examples/g1_dex
 git commit -m "g1 arena WS4: teleport stance (case and bottle placed relative to it), run --stances, no_stance rows"
 ```
 
+### Task 3b: Arms tucked before the case appears, leg clearance (checkpoint review 2026-12-14, C1 and I1)
+
+User decisions 2026-12-14: fix the spawn collision before regenerating stances (hands clear of the case when it
+appears; the checker starts from the same pose); record the 37/50 coverage as a failed gate and still run the other
+metrics on the accepted stances for information.
+
+**Files:** `g1_ik.py` (`TUCK_Q29`), `ws4_stance.py` (start pose, `FOOT_BOX`, `FOOT_CLEAR_M`), `ws3_exec.py`
+(`execute(..., q0)`), `ws3_gen.py` (`start_pose`), `tests/datasets/test_g1_arena_ws4.py`.
+
+**Interfaces:**
+- `TUCK_Q29`: `DEFAULT_Q29` with shoulder pitch 0.3 and elbow 0.9 rad on both arms (indices 15, 22 and 18, 25). Every
+  hand, wrist and elbow frame stays ≤ 0.12 m ahead of the pelvis (measured 0.101), behind the nearest possible case
+  face. A pose with the hands above the case top would hover them over the table at bottle height (no searched pose
+  cleared both), so the arms are tucked instead of raised.
+- `FOOT_BOX = (-0.15, 0.13, -0.22, 0.22)`: the front edge covers the toe collision spheres (0.124 m ahead of the
+  pelvis at `DEFAULT_Q29`). `FOOT_CLEAR_M = 0.02`: `footprint_clear` requires this distance from the case (the torso
+  gap is still sampled on [GAP_MIN_M, GAP_MAX_M]).
+- `ws4_stance`: `start_wrists` and `reach` start from `TUCK_Q29`.
+- `ws3_exec.execute(plan, robot, palm_off, q0=DEFAULT_Q29)`: the executor's first IK initial value.
+- `ws3_gen.start_pose(stances: bool) -> np.ndarray`: `TUCK_Q29` with `--stances`, else `DEFAULT_Q29`; `run` settles on
+  it and passes it to `execute`. WS3 runs are unchanged.
+
+**Tests (RED first):** `test_tucked_pose_keeps_the_arms_behind_the_nearest_case_face`,
+`test_footprint_box_covers_the_toes` (URDF collision spheres at `DEFAULT_Q29`), the footprint test updated to the new
+box, `test_reach_starts_from_the_tucked_pose`, `test_execute_starts_from_q0` (in `test_g1_arena_ws3.py`),
+`test_start_pose_is_tucked_only_with_stances`.
+
+**Run:** regenerate `/eval/ws4_d1/stances.jsonl`; smoke trials 49 and 0 plus the closest-gap accepted stance, then a
+replay. Expected: no spawn hit (first-tick joint speed < 1 rad/s, pelvis moves < 1 cm in the first second, no foot
+step > 2 cm during `hold_pre`); the bottle pose relative to the robot equals the checker's within 1 cm / 1 deg.
+
 ### Task 4: Gate run, paired comparison and report
 
 **Files:**

@@ -15,9 +15,12 @@ from handover_trials import REF_ROOT  # noqa: E402
 from ws3_core import Fns, Source, build_plan, planar, sample_placement  # noqa: E402
 from ws4_stance import (  # noqa: E402
     BOTTLE_Z,
+    FOOT_BOX,
+    FOOT_CLEAR_M,
     GAP_MAX_M,
     GAP_MIN_M,
     N_CAND,
+    PELVIS_TF,
     PELVIS_Z,
     REACH_STRIDE,
     TORSO_FRONT_M,
@@ -147,17 +150,17 @@ def _pose4(x, y, z, yaw=0.0):
 def source(ik):
     """A right-hand grasp whose pre-grasp wrist is the FK of a raised arm (reachable by construction): start wrist ->
     pre-grasp over 60 rows (FK of a joint-space path), hold 20 (close at 60), lift 8 cm over 40; bottle 6 cm ahead of the wrist."""
-    from g1_ik import DEFAULT_Q29
+    from g1_ik import TUCK_Q29
 
     r0, l0 = start_wrists(ik)
-    q = DEFAULT_Q29.copy()
+    q = TUCK_Q29.copy()
     q[22], q[25] = -0.7, 0.4  # right shoulder pitch forward, elbow less bent
     pel = planar(
         np.r_[REF_ROOT[0], REF_ROOT[1], PELVIS_Z, 0, 0, np.sin(REF_ROOT[2] / 2), np.cos(REF_ROOT[2] / 2)]
     )
     wpre = pel @ ik.fk(q)["right"]
     bottle0 = _pose4(wpre[0, 3] + 0.06, wpre[1, 3], BOTTLE_Z)
-    path = [pel @ ik.fk(DEFAULT_Q29 + f * (q - DEFAULT_Q29))["right"] for f in np.linspace(0.0, 1.0, 60)]
+    path = [pel @ ik.fk(TUCK_Q29 + f * (q - TUCK_Q29))["right"] for f in np.linspace(0.0, 1.0, 60)]
     rows = [np.stack(path)]  # smooth approach (FK along a joint-space path)
     rows.append(np.repeat(wpre[None], 20, 0))
     lift = wpre.copy()
@@ -308,3 +311,53 @@ def test_run_uses_the_checked_source():
     assert pick_source({"stance": [0.1, 0.0, 0.0], "source": "demo_7"}, srcs, fns, None, None) == 1
     fns_ws3 = SimpleNamespace(select=lambda srcs, bottle, rng: 0)
     assert pick_source(None, srcs, fns_ws3, None, None) == 0  # no --stances: WS3's selection
+
+
+# ---- Task 3b: arms tucked before the case appears, leg clearance
+def test_tucked_pose_keeps_the_arms_behind_the_nearest_case_face(ik):
+    from g1_ik import TUCK_Q29
+
+    pin = ik._pin
+    pin.framesForwardKinematics(ik.model, ik.data, ik._red(TUCK_Q29))
+    xs = [ik.data.oMf[i].translation[0] for i, f in enumerate(ik.model.frames)
+          if any(k in f.name for k in ("hand", "wrist", "elbow"))]  # fmt: skip
+    assert (
+        max(xs) <= 0.12 < FOOT_BOX[1] + FOOT_CLEAR_M
+    )  # the nearest case face a footprint-clear stance allows
+
+
+def test_footprint_box_covers_the_toes(ik):
+    from g1_ik import DEFAULT_Q29
+    from sonic_roundtrip_audit import BODY_NAMES
+
+    pin = ik._pin
+    full = pin.buildModelFromUrdf(str(URDF))
+    geom = pin.buildGeomFromUrdf(full, str(URDF), pin.GeometryType.COLLISION, package_dirs=[str(URDF.parent)])
+    data, gd = full.createData(), pin.GeometryData(geom)
+    q = pin.neutral(full)
+    for i, n in enumerate(BODY_NAMES):
+        q[full.joints[full.getJointId(n)].idx_q] = DEFAULT_Q29[i]
+    pin.forwardKinematics(full, data, q)
+    pin.updateGeometryPlacements(full, data, geom, gd)
+    front = max(m.translation[0] + getattr(g.geometry, "radius", 0.0)
+                for g, m in zip(geom.geometryObjects, gd.oMg, strict=True)
+                if any(k in g.name for k in ("hip", "knee", "ankle")))  # fmt: skip
+    assert front <= FOOT_BOX[1]
+
+
+def test_reach_starts_from_the_tucked_pose(ik, source, monkeypatch):
+    from g1_ik import TUCK_Q29
+
+    seen = []
+    orig = ik.solve
+    monkeypatch.setattr(ik, "solve", lambda t, q, **kw: (seen.append(np.array(q)), orig(t, q, **kw))[1])
+    reach(_plan_at(source, source.bottle[0][0, 3], ik=ik), ik, REACH_STRIDE)
+    r0, _ = start_wrists(ik)
+    assert np.allclose(seen[0], TUCK_Q29) and np.allclose(r0, PELVIS_TF @ ik.fk(TUCK_Q29)["right"])
+
+
+def test_start_pose_is_tucked_only_with_stances():
+    from g1_ik import DEFAULT_Q29, TUCK_Q29
+    from ws3_gen import start_pose
+
+    assert np.allclose(start_pose(True), TUCK_Q29) and np.allclose(start_pose(False), DEFAULT_Q29)

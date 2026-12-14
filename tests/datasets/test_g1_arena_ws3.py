@@ -498,3 +498,16 @@ def test_summarize_reports_the_rate_without_the_attach_line():
         summarize([{k: v for k, v in r.items() if k != "verdict_no_line"} for r in rows])["D0"]["ok_no_line"]
         is None
     )
+
+
+def test_execute_starts_from_q0():
+    from g1_ik import TUCK_Q29
+
+    r = FakeRobot(bias=[0, 0, 0], lift=0.08, attached=True)
+    first = []
+    solve = r.solve
+    r.solve = lambda wrists, q_init: (
+        (first.append(np.array(q_init)) if not first else None) or solve(wrists, q_init)
+    )
+    execute(_plan(), r, np.zeros(3), q0=TUCK_Q29)
+    assert np.allclose(first[0], TUCK_Q29)

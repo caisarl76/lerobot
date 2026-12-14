@@ -119,6 +119,14 @@ def received_row(action) -> np.ndarray:
     return action[0].detach().cpu().numpy().astype(np.float32, copy=True)
 
 
+def start_pose(stances: bool) -> np.ndarray:
+    """Arm pose to settle on and start the IK from: WS4 (--stances) tucks the arms so a close case does not appear on
+    the hands; WS3 keeps DEFAULT_Q29."""
+    from g1_ik import DEFAULT_Q29, TUCK_Q29
+
+    return (TUCK_Q29 if stances else DEFAULT_Q29).copy()
+
+
 def pick_source(stance_row, srcs, fns, bottle, rng) -> int:
     """WS4 (--stances): the source the stance checker verified, no reselection. Otherwise WS3's AutoData selection."""
     if stance_row is not None:
@@ -284,7 +292,8 @@ def run(argv) -> None:
             Path(os.environ.get("GEAR_ROOT", "/gear"))
             / "gear_sonic/data/robots/g1/g1_29dof_with_hand_rev_1_0.urdf"
         )
-        fk0 = ik.fk(DEFAULT_Q29)
+        fk0 = ik.fk(DEFAULT_Q29)  # palm offset in the wrist frame (independent of the arm pose)
+        q_start = start_pose(bool(args.stances))
         palm_off = fk0["right"][:3, :3].T @ (fk0["right_palm"] - fk0["right"][:3, 3])
         srcs, fns = load_sources(Path(args.sources)), autodata_fns()
         out = Path(args.out)
@@ -321,7 +330,7 @@ def run(argv) -> None:
             rec = {}
             robot = ArenaRobot(sim, env, term, ik, rec)
             for _ in range(SETTLE):
-                robot.send(DEFAULT_Q29, np.zeros(14), "settle", -1)
+                robot.send(q_start, np.zeros(14), "settle", -1)
             sim.place_case()
             sim.place_bottle([x, y], yaw)
             case7, bottle7 = _pose7(sim, sim.case), _pose7(sim, sim.bottle)
@@ -332,7 +341,7 @@ def run(argv) -> None:
             plan = build_plan(
                 srcs[k], bottle, robot.wrist("right"), robot.wrist("left"), fns, root=planar(root7)
             )
-            res = execute(plan, robot, palm_off)
+            res = execute(plan, robot, palm_off, q0=q_start)
             info = {"trial": trial, "mode": args.mode, "xy_ref": [x, y], "yaw_deg": round(float(np.degrees(yaw)), 3),
                     "source": srcs[k].name, "case_pose": case7, "bottle_pose": bottle7, "root_pose": root7,
                     "placed_tick": robot.placed_tick, "plan_len": len(plan.right), **res, **extra}  # fmt: skip
