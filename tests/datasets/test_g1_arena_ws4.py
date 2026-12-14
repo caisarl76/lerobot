@@ -1,6 +1,7 @@
 """WS4: stance sampling and feasibility checks (numpy; the IK tests need pink, pinocchio and the G1 URDF)."""
 
 import importlib.util
+import json
 import os
 import sys
 from pathlib import Path
@@ -11,19 +12,28 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples/g1_dex3_training/arena_sonic"))
 from handover_trials import REF_ROOT  # noqa: E402
-from ws3_core import sample_placement  # noqa: E402
+from ws3_core import Fns, Source, build_plan, planar, sample_placement  # noqa: E402
 from ws4_stance import (  # noqa: E402
+    BOTTLE_Z,
     GAP_MAX_M,
     GAP_MIN_M,
     N_CAND,
+    PELVIS_Z,
+    REACH_STRIDE,
     TORSO_FRONT_M,
     YAW_MAX_DEG,
+    bottle_pose_seen,
     candidates,
     case_rect_ref,
+    choose,
     footprint_clear,
     in_fov,
     rank,
+    reach,
+    reach_rows,
     seen_from,
+    start_wrists,
+    write_stances,
 )
 
 GEAR = Path(os.environ.get("GEAR_ROOT", Path.home() / "work/GR00T-WholeBodyControl"))
@@ -113,3 +123,116 @@ def test_frame_torso_moves_with_the_waist(ik):
     a = ik.frame(q, "torso_link")
     q[12] += 0.3  # waist yaw
     assert not np.allclose(ik.frame(q, "torso_link")[:3, :3], a[:3, :3])
+
+
+# ---- Task 2: reach, chooser, stances file
+FNS = Fns(
+    transform=lambda src, obj0, obj: obj @ np.linalg.inv(obj0) @ src,
+    interp=lambda a, b, n: np.stack(
+        [np.r_[np.c_[(a if k < n else b)[:3, :3], a[:3, 3] + (k + 1) / (n + 1) * (b[:3, 3] - a[:3, 3])], [[0, 0, 0, 1]]]
+         for k in range(n + 1)]
+    ),
+    select=lambda sources, bottle, rng: 0,
+)  # fmt: skip
+
+
+def _pose4(x, y, z, yaw=0.0):
+    m = np.eye(4)
+    m[:2, :2] = [[np.cos(yaw), -np.sin(yaw)], [np.sin(yaw), np.cos(yaw)]]
+    m[:3, 3] = [x, y, z]
+    return m
+
+
+@pytest.fixture(scope="module")
+def source(ik):
+    """A right-hand grasp whose pre-grasp wrist is the FK of a raised arm (reachable by construction): start wrist ->
+    pre-grasp over 60 rows (FK of a joint-space path), hold 20 (close at 60), lift 8 cm over 40; bottle 6 cm ahead of the wrist."""
+    from g1_ik import DEFAULT_Q29
+
+    r0, l0 = start_wrists(ik)
+    q = DEFAULT_Q29.copy()
+    q[22], q[25] = -0.7, 0.4  # right shoulder pitch forward, elbow less bent
+    pel = planar(
+        np.r_[REF_ROOT[0], REF_ROOT[1], PELVIS_Z, 0, 0, np.sin(REF_ROOT[2] / 2), np.cos(REF_ROOT[2] / 2)]
+    )
+    wpre = pel @ ik.fk(q)["right"]
+    bottle0 = _pose4(wpre[0, 3] + 0.06, wpre[1, 3], BOTTLE_Z)
+    path = [pel @ ik.fk(DEFAULT_Q29 + f * (q - DEFAULT_Q29))["right"] for f in np.linspace(0.0, 1.0, 60)]
+    rows = [np.stack(path)]  # smooth approach (FK along a joint-space path)
+    rows.append(np.repeat(wpre[None], 20, 0))
+    lift = wpre.copy()
+    lift[2, 3] += 0.08
+    rows.append(FNS.interp(wpre, lift, 39))
+    term = sum(len(r) for r in rows) - 1  # last lift row; 20 carry rows follow
+    rows.append(np.repeat(lift[None], 20, 0))
+    right = np.concatenate(rows)
+    t = len(right)
+    hands = np.zeros((t, 14))
+    hands[60:, 10:14] = 1.0
+    return Source(name="demo_x", right=right, left=np.repeat(l0[None], t, 0), bottle=np.repeat(bottle0[None], t, 0),
+                  hands=hands, term=term, pre=55, close=60, xy_ref=bottle0[:2, 3].copy(), root=pel)  # fmt: skip
+
+
+def _plan_at(source, x, y=None, yaw=0.0, ik=None):
+    r0, l0 = start_wrists(ik)
+    b = source.bottle[0]
+    bottle = _pose4(x, b[1, 3] if y is None else y, BOTTLE_Z, yaw)
+    return build_plan(source, bottle, r0, l0, FNS, root=source.root)
+
+
+def test_reach_fails_far_and_passes_near(ik, source):
+    assert not reach(_plan_at(source, 0.75, ik=ik), ik, REACH_STRIDE)[
+        0
+    ]  # WS3 D1: all ik failures past x 0.65
+    assert reach(_plan_at(source, source.bottle[0][0, 3], ik=ik), ik, 1)[0]
+
+
+def test_reach_always_checks_the_stop_rows(ik, source):
+    plan = _plan_at(source, source.bottle[0][0, 3], ik=ik)
+    rows = reach_rows(plan, REACH_STRIDE)
+    assert {plan.pre, plan.close - 1, plan.close, plan.lift_end} <= set(rows) and rows == sorted(rows)
+    assert max(rows) == plan.lift_end and len(reach_rows(plan, 1)) == plan.lift_end + 1
+
+
+@pytest.mark.parametrize("deg", [-30.0, 30.0])
+def test_wrist_targets_follow_the_turned_bottle(deg, ik, source):
+    # the bottle given to build_plan carries the stance yaw; the pre-grasp target in the bottle frame is unchanged
+    r0, l0 = start_wrists(ik)
+    xy, yaw = (0.45, 0.0), np.radians(5.0)
+    st = (REF_ROOT[0], REF_ROOT[1], REF_ROOT[2] + np.radians(deg))
+    b = bottle_pose_seen(st, xy, yaw)
+    assert np.arctan2(b[1, 0], b[0, 0]) == pytest.approx(yaw - np.radians(deg))
+    p = build_plan(source, b, r0, l0, FNS, root=source.root)
+    got = np.linalg.inv(b) @ p.right[p.pre]  # plan row pre = N_START + source row pre
+    want = np.linalg.inv(source.bottle[0]) @ source.right[source.pre]
+    assert np.allclose(got, want, atol=1e-9)
+
+
+def test_choose_reports_no_stance_for_an_unreachable_bottle(ik, source):
+    out = choose((10.0, 0.0), 0.0, [source], FNS, ik, np.random.default_rng(0))
+    assert out["stance"] is None and out["source"] is None and out["reason"] in {"no_clear", "no_reach"}
+    assert out["n_tried"] >= 1
+
+
+def test_stances_rows_keep_the_ws3_placement(tmp_path):
+    seen = []
+
+    def fake_choose(bottle_xy, bottle_yaw, rng):
+        seen.append(rng.random())  # the stance RNG is separate: drawing from it must not move the placement
+        return {
+            "stance": None,
+            "source": None,
+            "reason": "no_clear",
+            "n_clear": 0,
+            "n_tried": 0,
+            "fail_row": None,
+        }
+
+    out = tmp_path / "s.jsonl"
+    write_stances(_sources_stub(), out, seed=0, trials=[0, 9], choose_fn=fake_choose)
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    assert [(r["trial"], r["xy_ref"], r["yaw_deg"]) for r in rows] == [
+        (0, [0.4228, -0.1605], 4.109),
+        (9, [0.7482, -0.0964], 2.013),
+    ]
+    assert len(seen) == 2

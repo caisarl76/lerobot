@@ -14,7 +14,8 @@ from pathlib import Path
 
 import numpy as np
 from handover_trials import GAP_M, REF_ROOT
-from ws3_core import CASE_TOP_REF
+from ws3_core import CASE_TOP_REF, build_plan, planar, sample_placement
+from ws3_exec import MAX_DQ
 
 GAP_MIN_M, GAP_MAX_M = 0.05, GAP_M  # torso front to the case's near edge
 TORSO_FRONT_M = (
@@ -26,6 +27,13 @@ Y_SPREAD_M = 0.20
 YAW_NOISE_DEG, YAW_MAX_DEG = 10.0, 30.0
 VIS_MARGIN_PX = 20
 PELVIS_Z = 0.7674  # settled pelvis height at the placement (WS3 D1 logs)
+TABLE_TOP_Z, BOTTLE_H = 0.845, 0.155  # isaac_scene.TABLE_TOP_Z (CASE_TOP_Z default), BOTTLE_H
+BOTTLE_Z = TABLE_TOP_Z + BOTTLE_H / 2  # bottle centre (the pose WS3's plans transform against)
+N_IK, REACH_STRIDE = 8, 5
+# the reference robot's pelvis (the frame the run solves in: WS3 fixes the placement pelvis)
+PELVIS_TF = planar(
+    np.r_[REF_ROOT[0], REF_ROOT[1], PELVIS_Z, 0.0, 0.0, np.sin(REF_ROOT[2] / 2), np.cos(REF_ROOT[2] / 2)]
+)
 HEAD_CAMERA = json.loads((Path(__file__).parent.parent / "cameras" / "d435i_head.json").read_text())
 
 
@@ -136,3 +144,134 @@ def head_camera_pose(ik, q29, pelvis_tf) -> np.ndarray:
     ]
     mount[:3, 3] = HEAD_CAMERA["pos"]
     return np.asarray(pelvis_tf) @ ik.frame(q29, "torso_link") @ mount
+
+
+# ---- reach, chooser, stances file (Task 2)
+def start_wrists(ik) -> tuple[np.ndarray, np.ndarray]:
+    """World wrist poses the plan starts from: fk(DEFAULT_Q29) at the reference pelvis (the robot settles on
+    DEFAULT_Q29; WS3 measures them at placement)."""
+    from g1_ik import DEFAULT_Q29
+
+    f = ik.fk(DEFAULT_Q29)
+    return PELVIS_TF @ f["right"], PELVIS_TF @ f["left"]
+
+
+def reach_rows(plan, stride: int) -> list[int]:
+    """Plan rows 0..lift_end every `stride`, always with pre, close - 1, close and lift_end."""
+    rows = set(range(0, plan.lift_end + 1, stride)) | {plan.pre, plan.close - 1, plan.close, plan.lift_end}
+    return sorted(r for r in rows if 0 <= r <= plan.lift_end)
+
+
+def reach(plan, ik, stride: int) -> tuple[bool, np.ndarray | None, int | None]:
+    """Streamed IK from DEFAULT_Q29 over reach_rows (both wrists, reference pelvis frame). Every solve must succeed
+    (5 mm / 0.05 rad); at stride 1 a joint step above MAX_DQ also fails (the executor counts it as an IK miss).
+    Returns (ok, q at row pre, first failing row). Open loop: no palm or height corrections, no SONIC tracking."""
+    from g1_ik import DEFAULT_Q29
+
+    inv = np.linalg.inv(PELVIS_TF)
+    q, q_pre = DEFAULT_Q29.copy(), None
+    for row in reach_rows(plan, stride):
+        new, _ = ik.solve({"right": inv @ plan.right[row], "left": inv @ plan.left[row]}, q, stream=True)
+        if new is None or (stride == 1 and np.abs(new - q).max() > MAX_DQ):
+            return False, None, row
+        q = np.asarray(new, np.float64)
+        if row == plan.pre:
+            q_pre = q.copy()
+    return True, q_pre, None
+
+
+def bottle_pose_seen(stance, bottle_xy, bottle_yaw) -> np.ndarray:
+    """4x4 bottle pose (centre at BOTTLE_Z) as the reference robot sees it from `stance` (position and yaw)."""
+    x, y, yaw = seen_from(stance, (bottle_xy[0], bottle_xy[1], bottle_yaw))
+    m = np.eye(4)
+    m[:2, :2] = [[np.cos(yaw), -np.sin(yaw)], [np.sin(yaw), np.cos(yaw)]]
+    m[:3, 3] = [x, y, BOTTLE_Z]
+    return m
+
+
+def choose(bottle_xy, bottle_yaw, srcs, fns, ik, rng) -> dict:
+    """Candidates -> footprint -> rank -> for the first N_IK: source, plan, reach (stride REACH_STRIDE), camera FOV at
+    the pre-grasp solution, reach (stride 1). The first candidate passing all is the stance. A failed placement keeps
+    the reason of the best-ranked candidate; the search covered N_CAND candidates and N_IK reach tries."""
+    cands = candidates(rng, bottle_xy)
+    clear = cands[[footprint_clear(c) for c in cands]]
+    out = {"stance": None, "source": None, "reason": "no_clear", "n_clear": len(clear), "n_tried": 0,
+           "fail_row": None}  # fmt: skip
+    if not len(clear):
+        return out
+    r0, l0 = start_wrists(ik)
+    for n, i in enumerate(rank(clear, bottle_xy, srcs)[:N_IK]):
+        st = clear[i]
+        bottle = bottle_pose_seen(st, bottle_xy, bottle_yaw)
+        k = fns.select(srcs, bottle, rng)
+        plan = build_plan(srcs[k], bottle, r0, l0, fns, root=PELVIS_TF)
+        ok, q_pre, row = reach(plan, ik, REACH_STRIDE)
+        reason = None if ok else "no_reach"
+        if reason is None:
+            top = bottle[:3, 3] + [0.0, 0.0, BOTTLE_H / 2]
+            if not in_fov(head_camera_pose(ik, q_pre, PELVIS_TF), [bottle[:3, 3], top]):
+                reason = "not_in_fov"
+        if reason is None:
+            ok, _, row = reach(plan, ik, 1)
+            reason = None if ok else "no_reach_stride1"
+        out["n_tried"] = n + 1
+        if reason is None:
+            out.update(
+                stance=[round(float(v), 5) for v in st], source=srcs[k].name, reason="ok", fail_row=None
+            )
+            return out
+        if n == 0:
+            out.update(reason=reason, fail_row=row)
+    return out
+
+
+def write_stances(srcs, out: Path, seed: int, trials, choose_fn) -> None:
+    """One row per trial: WS3's D1 placement (rng [seed, trial], as ws3_gen run) and the stance chosen with a
+    separate rng [seed, trial, 1]."""
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out, "w") as f:
+        for t in trials:
+            x, y, yaw = sample_placement(np.random.default_rng([seed, t]), srcs, "D1")
+            res = choose_fn((x, y), yaw, np.random.default_rng([seed, t, 1]))
+            row = {
+                "trial": t,
+                "xy_ref": [round(x, 4), round(y, 4)],
+                "yaw_deg": round(float(np.degrees(yaw)), 3),
+                **res,
+            }
+            f.write(json.dumps(row) + "\n")
+            print(f"[ws4] {json.dumps(row)}", flush=True)
+
+
+def main(argv=None) -> None:
+    import argparse
+    import os
+    from collections import Counter
+
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("stances")
+    a.add_argument("sources")
+    a.add_argument("out")
+    a.add_argument("--seed", type=int, default=0)
+    a.add_argument("--trials", type=int, default=50)
+    args = p.parse_args(argv)
+    if args.cmd == "stances":
+        from g1_ik import G1IK
+        from ws3_core import autodata_fns, load_sources
+
+        ik = G1IK(
+            Path(os.environ.get("GEAR_ROOT", "/gear"))
+            / "gear_sonic/data/robots/g1/g1_29dof_with_hand_rev_1_0.urdf"
+        )
+        srcs, fns = load_sources(Path(args.sources)), autodata_fns()
+        write_stances(srcs, Path(args.out), args.seed, range(args.trials),
+                      lambda xy, yaw, rng: choose(xy, yaw, srcs, fns, ik, rng))  # fmt: skip
+        rows = [json.loads(line) for line in Path(args.out).read_text().splitlines()]
+        acc = sum(r["stance"] is not None for r in rows)
+        print(f"[ws4] stance coverage {acc}/{len(rows)}; reasons {dict(Counter(r['reason'] for r in rows))}")
+
+
+if __name__ == "__main__":
+    main()
