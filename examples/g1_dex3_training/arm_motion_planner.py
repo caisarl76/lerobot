@@ -470,6 +470,7 @@ class Scene:
 
 SELF_SLACK = 0.001  # m, user 12-11: a pair under its R14 floor at a path end may come this much closer on the path
 HIP_CONTACT_MIN = -0.005  # m, user 12-11: a hand~hip pair touching at the path start may stay this deep at most
+HIP_NEAR = 0.01  # m: hand~hip pairs this close at a path's start may touch (path_floors, user 12-14)
 
 
 def path_floors(scene: Scene, limits: Limits, q_start: np.ndarray, q_goal: np.ndarray) -> np.ndarray:
@@ -477,15 +478,17 @@ def path_floors(scene: Scene, limits: Limits, q_start: np.ndarray, q_goal: np.nd
     keeps it; else min(d_start, d_goal) - SELF_SLACK, never under 0: a pair under SELF_SLACK at an end gets SELF_SLACK,
     so that end is refused (no penetration). NaN gets SELF_SLACK (refused).
     Start contact (user 12-11): NVIDIA's planner stance rests the closed hands on the hip_roll links. A hand~hip pair
-    under SELF_SLACK at the start gets d_start - SELF_SLACK (never under HIP_CONTACT_MIN, never above the rule above):
-    the path may not press in further, and a goal deeper than that is refused."""
+    within HIP_NEAR of the hip at the start gets min(d_start, 0) - SELF_SLACK (never under HIP_CONTACT_MIN, never above
+    the rule above): it may touch, at most 1 mm in (or 1 mm deeper than it starts), and a goal deeper is refused. Pairs
+    within HIP_NEAR, not only touching ones (user 12-14, deploy sim c8: a thumb 0.7 cm from the hip touched it at
+    -0.01 cm in the first second of the lift as the arm sagged)."""
     r14 = scene.pair_floors(limits)
     cap = r14.max() + 0.01  # a capped distance is above every floor: such a pair keeps R14
     d0 = scene.pair_distances(q_start, cap)
     m = np.minimum(d0, scene.pair_distances(q_goal, cap))
     f = np.where(m >= r14, r14, np.where(m >= SELF_SLACK, m - SELF_SLACK, SELF_SLACK))
-    touch = scene.hand_hip & (d0 < SELF_SLACK) & np.isfinite(m)
-    return np.where(touch, np.minimum(f, np.maximum(d0 - SELF_SLACK, HIP_CONTACT_MIN)), f)
+    near = scene.hand_hip & (d0 < HIP_NEAR) & np.isfinite(m)
+    return np.where(near, np.minimum(f, np.maximum(np.minimum(d0, 0) - SELF_SLACK, HIP_CONTACT_MIN)), f)
 
 
 def request_ends(req: PlanRequest, scene: Scene) -> tuple[np.ndarray, np.ndarray]:

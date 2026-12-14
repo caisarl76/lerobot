@@ -1122,7 +1122,7 @@ class SceneTests(unittest.TestCase):
 
     def _deploy_pitched(self, scene, i, target):
         """A hand path that keeps the deploy hands (goal = start), the waist pitched until pair i is at target (m)."""
-        lo, hi = DEPLOY_BODY[14], DEPLOY_BODY[14] + 0.15
+        lo, hi = DEPLOY_BODY[14] - 0.15, DEPLOY_BODY[14] + 0.15
         for _ in range(40):
             body = DEPLOY_BODY.copy()
             body[14] = (lo + hi) / 2
@@ -1132,17 +1132,25 @@ class SceneTests(unittest.TestCase):
         return req
 
     def test_hand_hip_contact_at_start_allowed(self):
-        """User 12-11: NVIDIA's stance rests the hands on the hips. A hand~hip pair touching at the start (0.05 cm) keeps
-        start - 1 mm; a pair of another kind under 1 mm keeps the 1 mm floor."""
+        """User 12-11/12-14: NVIDIA's stance rests the hands on the hips. A hand~hip pair at 0.05 cm or 0.7 cm at the start
+        may touch, 1 mm in (floor -1 mm); a pair of another kind under 1 mm keeps the 1 mm floor."""
         scene = self.amp.Scene(TableBox.from_gap(0.20))
         i = scene.pair_names.index(THUMB_HIP)
         req = self._deploy_pitched(scene, i, 0.0005)
         self.amp.validate(req, scene)
         q0, qg = self.amp.request_ends(req, scene)
         f = self.amp.path_floors(scene, req.limits, q0, qg)
-        self.assertAlmostEqual(f[i], scene.pair_distances(q0)[i] - 0.001, places=6)
+        self.assertAlmostEqual(f[i], -0.001, places=6)
         other = ~scene.hand_hip & (scene.pair_distances(q0) < 0.001)
         self.assertTrue((f[other] == 0.001).all())
+        req = self._deploy_pitched(scene, i, 0.007)
+        q0, qg = self.amp.request_ends(req, scene)
+        self.assertAlmostEqual(scene.pair_distances(q0)[i], 0.007, places=4)
+        self.assertAlmostEqual(self.amp.path_floors(scene, req.limits, q0, qg)[i], -0.001, places=6)
+        req = self._deploy_pitched(scene, i, 0.012)  # beyond HIP_NEAR: start - 1 mm as before
+        q0, qg = self.amp.request_ends(req, scene)
+        self.assertGreater(scene.pair_distances(q0)[i], 0.011)
+        self.assertGreater(self.amp.path_floors(scene, req.limits, q0, qg)[i], 0.005)
 
     def test_start_hand_hip_deeper_than_5mm_refused(self):
         """A hand~hip pair at -0.6 cm at the start: its floor stops at -0.5 cm (HIP_CONTACT_MIN), so the start is refused."""
