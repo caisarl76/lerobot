@@ -119,6 +119,12 @@ def received_row(action) -> np.ndarray:
     return action[0].detach().cpu().numpy().astype(np.float32, copy=True)
 
 
+def check_stance_row(srow, trial, x, y, yaw) -> None:
+    """A stances row must hold the placement this run sampled (rounded as trials.jsonl stores it)."""
+    if srow["xy_ref"] != [round(x, 4), round(y, 4)] or srow["yaw_deg"] != round(float(np.degrees(yaw)), 3):
+        raise ValueError(f"trial {trial}: stances row placement differs from the sampled one")
+
+
 def pick_source(stance_row, srcs, fns, bottle, rng) -> int:
     """WS4 (--stances): the source the stance checker verified, no reselection. Otherwise WS3's AutoData selection."""
     if stance_row is not None:
@@ -301,10 +307,7 @@ def run(argv) -> None:
             srow, extra = None, {}
             if args.stances:
                 srow = st_rows[trial]
-                if srow["xy_ref"] != [round(x, 4), round(y, 4)] or srow["yaw_deg"] != round(
-                    float(np.degrees(yaw)), 3
-                ):
-                    raise ValueError(f"trial {trial}: stances row placement differs from the sampled one")
+                check_stance_row(srow, trial, x, y, yaw)
                 extra = {"stance": srow["stance"], "stance_reason": srow["reason"],
                          "ws3_source": ws3_rows.get(trial, {}).get("source")}  # fmt: skip
                 if srow["stance"] is None:

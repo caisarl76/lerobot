@@ -23,6 +23,7 @@ from ws4_stance import (  # noqa: E402
     PELVIS_Z,
     REACH_STRIDE,
     TORSO_FRONT_M,
+    VIS_MARGIN_PX,
     YAW_MAX_DEG,
     bottle_pose_seen,
     candidates,
@@ -406,3 +407,38 @@ def test_paired_no_line_metric_counts_far_attach_as_ok():
     far.update(verdict="far_attach", verdict_no_line="ok")
     p = paired([_row(0, "ik")], [far], trials=[0], metric="no_line")
     assert p["ws4_only"] == 1 and paired([_row(0, "ik")], [far], trials=[0])["neither"] == 1
+
+
+# ---- review regressions: the real camera mount, placement mismatch refusal
+def test_real_head_camera_mount_and_projection(ik):
+    from g1_ik import DEFAULT_Q29
+    from ws4_stance import HEAD_CAMERA, head_camera_pose
+
+    t = head_camera_pose(ik, DEFAULT_Q29, PELVIS_TF)
+    assert np.allclose(t[:3, 3], (0.063, 0.010, 1.241), atol=2e-3)  # torso_link @ the d435i_head.json mount
+    fwd = t[:3, 0]  # Isaac "world" camera convention: +x is the optical axis
+    assert np.degrees(np.arcsin(-fwd[2])) == pytest.approx(47.6, abs=0.3)  # pitched down, not up
+    inv = np.linalg.inv(t)
+
+    def uv(p):
+        x, y, z = (inv @ np.r_[p, 1.0])[:3]
+        return HEAD_CAMERA["cx"] - HEAD_CAMERA["fx"] * y / x, HEAD_CAMERA["cy"] - HEAD_CAMERA["fy"] * z / x
+
+    ahead = lambda d, z: (REF_ROOT[0] + d, REF_ROOT[1], z)  # noqa: E731
+    assert np.allclose(uv(t[:3, 3] + fwd), (HEAD_CAMERA["cx"], HEAD_CAMERA["cy"]))  # the axis hits the centre
+    assert np.allclose(uv(ahead(0.35, BOTTLE_Z)), (358, 235), atol=2)  # measured 2026-12-14
+    assert np.allclose(uv(ahead(0.35, BOTTLE_Z + 0.0775)), (363, 149), atol=2)  # higher point -> smaller v
+    assert uv(ahead(0.55, BOTTLE_Z + 0.0775))[1] < VIS_MARGIN_PX  # far bottle top leaves the image at the top
+    assert in_fov(t, [ahead(0.35, BOTTLE_Z), ahead(0.35, BOTTLE_Z + 0.0775)])
+    assert not in_fov(t, [ahead(0.55, BOTTLE_Z), ahead(0.55, BOTTLE_Z + 0.0775)])
+
+
+def test_run_refuses_a_stances_row_with_another_placement():
+    from ws3_gen import check_stance_row
+
+    row = {"xy_ref": [0.4228, -0.1605], "yaw_deg": 4.109}
+    check_stance_row(row, 0, 0.42281, -0.16049, np.radians(4.109))  # same after WS3's rounding: accepted
+    with pytest.raises(ValueError):
+        check_stance_row(row, 0, 0.4328, -0.1605, np.radians(4.109))  # moved 1 cm
+    with pytest.raises(ValueError):
+        check_stance_row(row, 0, 0.4228, -0.1605, np.radians(5.109))  # turned 1 deg
