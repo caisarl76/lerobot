@@ -363,3 +363,46 @@ def test_settle_pose_clears_the_case_at_ws3_distance(ik):
     # the case (straight on, the hands pass beside its 0.35 m width)
     closer = (REF_ROOT[0] + 0.10, REF_ROOT[1] + 0.24, REF_ROOT[2])
     assert not points_clear(arm_points(ik)(DEFAULT_Q29), closer)
+
+
+# ---- Task 4: paired comparison
+def _row(trial, cause):
+    outcome = cause if cause in ("ik", "tracking", "no_stance") else "done"
+    return {"trial": trial, "cause": cause, "outcome": outcome, "verdict": "ok" if cause == "ok" else "no_attach",
+            "verdict_no_line": "ok" if cause == "ok" else "no_attach", "xy_ref": [0.3 + 0.01 * trial, 0.0],
+            "yaw_deg": 1.0}  # fmt: skip
+
+
+def test_paired_counts_every_trial():
+    from ws4_stance import paired
+
+    ws3 = [_row(t, "ik") for t in range(10)]
+    ws4 = [_row(t, "ok") for t in range(8)] + [_row(8, "no_stance"), _row(9, "ik")]
+    p = paired(ws3, ws4, trials=range(10))
+    assert (p["n"], p["both_ok"], p["ws4_only"], p["ws3_only"], p["neither"]) == (10, 0, 8, 0, 2)
+    assert p["p_exact"] == pytest.approx(2 / 2**8)
+
+
+def test_paired_refuses_a_missing_trial():
+    from ws4_stance import paired
+
+    with pytest.raises(ValueError):
+        paired([_row(0, "ok"), _row(1, "ok")], [_row(0, "ok")], trials=[0, 1])
+
+
+def test_paired_refuses_a_moved_placement():
+    from ws4_stance import paired
+
+    a, b = _row(0, "ok"), _row(0, "ok")
+    b["xy_ref"] = [b["xy_ref"][0] + 0.01, b["xy_ref"][1]]
+    with pytest.raises(ValueError):
+        paired([a], [b], trials=[0])
+
+
+def test_paired_no_line_metric_counts_far_attach_as_ok():
+    from ws4_stance import paired
+
+    far = _row(0, "grasp")
+    far.update(verdict="far_attach", verdict_no_line="ok")
+    p = paired([_row(0, "ik")], [far], trials=[0], metric="no_line")
+    assert p["ws4_only"] == 1 and paired([_row(0, "ik")], [far], trials=[0])["neither"] == 1

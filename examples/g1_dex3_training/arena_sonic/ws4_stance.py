@@ -292,6 +292,107 @@ def write_stances(srcs, out: Path, seed: int, trials, choose_fn) -> None:
             print(f"[ws4] {json.dumps(row)}", flush=True)
 
 
+# ---- paired comparison and report (Task 4)
+def _last_per_trial(rows) -> dict:
+    return {r["trial"]: r for r in rows}  # trials.jsonl appends on reruns: the last row counts (as summarize)
+
+
+def _ok(r, metric: str) -> bool:
+    from ws3_gen import cause_of
+
+    return (
+        r["cause"] == "ok" if metric == "cause" else cause_of(r["outcome"], r.get("verdict_no_line")) == "ok"
+    )
+
+
+def paired(ws3_rows, ws4_rows, metric: str = "cause", trials=range(50)) -> dict:
+    """Pair WS3 and WS4 rows by trial. Both sides must hold exactly `trials` with equal xy_ref and yaw_deg.
+    metric "cause": ok under the 6 cm line; "no_line": ok without it. p_exact: two-sided exact McNemar."""
+    from math import comb
+
+    a, b, want = _last_per_trial(ws3_rows), _last_per_trial(ws4_rows), set(trials)
+    if set(a) != want or set(b) != want:
+        raise ValueError(f"trials differ: ws3 {sorted(set(a) ^ want)}, ws4 {sorted(set(b) ^ want)}")
+    for t in want:
+        if a[t]["xy_ref"] != b[t]["xy_ref"] or a[t]["yaw_deg"] != b[t]["yaw_deg"]:
+            raise ValueError(f"trial {t}: placement differs")
+    cnt = {"both_ok": 0, "ws4_only": 0, "ws3_only": 0, "neither": 0}
+    for t in want:
+        o3, o4 = _ok(a[t], metric), _ok(b[t], metric)
+        cnt[
+            {(True, True): "both_ok", (False, True): "ws4_only", (True, False): "ws3_only"}.get(
+                (o3, o4), "neither"
+            )
+        ] += 1
+    d = cnt["ws4_only"] + cnt["ws3_only"]
+    p = (
+        1.0
+        if d == 0
+        else min(1.0, 2 * sum(comb(d, k) for k in range(min(cnt["ws4_only"], cnt["ws3_only"]) + 1)) / 2**d)
+    )
+    return {"n": len(want), **cnt, "p_exact": p}
+
+
+def measured_fov(npz, ik) -> bool | None:
+    """Camera FOV inclusion of the bottle centre and top at the last hold_pre row, from the measured pelvis (wxyz)
+    and joints (Task 4: the checker's FOV pass does not hold in execution when the torso leans)."""
+    d = np.load(npz, allow_pickle=True)
+    rows = np.flatnonzero(d["phase"] == "hold_pre")
+    if not len(rows):
+        return None
+    i = rows[-1]
+    w, x, y, z = d["pelvis"][i, 3:]
+    pel = np.eye(4)
+    pel[:3, :3] = [[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+                   [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+                   [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]]  # fmt: skip
+    pel[:3, 3] = d["pelvis"][i, :3]
+    centre = d["bottle_pos"][i]
+    return in_fov(head_camera_pose(ik, d["body_q"][i], pel), [centre, centre + [0.0, 0.0, BOTTLE_H / 2]])
+
+
+def compare(ws3_dir, ws4_dir, ik=None) -> dict:
+    """Paired table (both metrics), WS4 summary, transitions, the fixed gate, and measured FOV (when ik is given)."""
+    from ws3_gen import summarize
+
+    def load(d):
+        return [
+            json.loads(line) for line in (Path(d) / "trials.jsonl").read_text().splitlines() if line.strip()
+        ]
+
+    r3, r4 = load(ws3_dir), load(ws4_dir)
+    a, b = _last_per_trial(r3), _last_per_trial(r4)
+    acc = [t for t in b if b[t].get("stance") is not None]
+    ik_n = sum(b[t]["cause"] == "ik" for t in acc)
+    trk_n = sum(b[t]["cause"] == "tracking" for t in acc)
+    nl_acc = sum(_ok(b[t], "no_line") for t in acc)
+    out = {
+        "paired": {m: paired(r3, r4, m) for m in ("cause", "no_line")},
+        "ws4": summarize(r4),
+        "ws3": summarize(r3),
+        "transitions": {
+            "ws3_ik_recovered": sum(a[t]["cause"] == "ik" and b[t]["cause"] == "ok" for t in a),
+            "ws3_ik_recovered_no_line": sum(a[t]["cause"] == "ik" and _ok(b[t], "no_line") for t in a),
+            "ws3_ok_lost": sum(a[t]["cause"] == "ok" and b[t]["cause"] != "ok" for t in a),
+            "same_source": sum(a[t].get("source") == b[t].get("source") for t in acc),
+        },
+        "gate": {  # fixed before the run (plan review 2026-12-14)
+            "coverage": [len(acc), 50, len(acc) >= 40],
+            "ik_accepted": [ik_n, ik_n <= 1],
+            "ik_tracking_accepted": [ik_n + trk_n, ik_n + trk_n <= 3],
+            "no_line_rate_accepted": [nl_acc, len(acc), bool(acc) and nl_acc / len(acc) >= 0.8],
+        },
+    }
+    if ik is not None:
+        fov = {}
+        for name, rows, d in (("ws3_ok", a, ws3_dir), ("ws4_ok", b, ws4_dir)):
+            ts = [t for t in rows if rows[t]["cause"] == "ok"]
+            vals = [measured_fov(Path(d) / f"trial_{t:03d}.npz", ik) for t in ts]
+            fov[name] = [sum(v is True for v in vals), len(ts)]
+        out["measured_fov"] = fov
+    return out
+
+
 def main(argv=None) -> None:
     import argparse
     import os
@@ -304,7 +405,20 @@ def main(argv=None) -> None:
     a.add_argument("out")
     a.add_argument("--seed", type=int, default=0)
     a.add_argument("--trials", type=int, default=50)
+    c = sub.add_parser("compare")
+    c.add_argument("ws3_dir")
+    c.add_argument("ws4_dir")
     args = p.parse_args(argv)
+    if args.cmd == "compare":
+        from g1_ik import G1IK
+
+        ik = G1IK(
+            Path(os.environ.get("GEAR_ROOT", "/gear"))
+            / "gear_sonic/data/robots/g1/g1_29dof_with_hand_rev_1_0.urdf"
+        )
+        res = compare(args.ws3_dir, args.ws4_dir, ik)
+        (Path(args.ws4_dir) / "ws4_compare.json").write_text(json.dumps(res, indent=1))
+        print(json.dumps(res, indent=1))
     if args.cmd == "stances":
         from g1_ik import G1IK
         from ws3_core import autodata_fns, load_sources
