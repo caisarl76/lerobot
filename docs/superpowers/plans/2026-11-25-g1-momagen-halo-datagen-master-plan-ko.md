@@ -167,7 +167,7 @@ MoMaGen에서 가져가는 것: 알고리즘(stance 샘플링, 이동 전에 팔
       주석을 단다(`MP_end_step` = pre-grasp, `subtask_term_step` = 들어 올림). 게이트: 저장한 데모를 재생하면 성공한다.
       주석이 WS0 핵심 코드에서 로드된다.
 
-- [ ] **WS3. Stage 2 조작 생성기 (SONIC을 거치는 G1용 AutoData DexMimicGen).**
+- [x] **WS3. Stage 2 조작 생성기 (SONIC을 거치는 G1용 AutoData DexMimicGen).** (2026-12-11: 보고 완료. D0 50번 중 27번 성공, 6 cm 부착 기준 없이 47번. D1 16번, 32번. D1은 x 0.65 m 너머에서 IK로 실패한다(stance, WS4). 설계 문서 "WS3 result")
 
   - AutoData용 G1 + Dex3 임바디먼트를 만든다. AutoData G1 예제의 로봇 대신 우리 `g1_sonic`을 쓰고,
     `SonicEmbodimentAdapter`를 붙인다.
@@ -218,6 +218,9 @@ MoMaGen에서 가져가는 것: 알고리즘(stance 샘플링, 이동 전에 팔
       stance, 장면 id, 소스 데모 id. GR00T `unitree_g1_sonic` 키로 LeRobot 내보내기. 시각 DR: HALO `cam_fx` 센서
       효과 + Isaac 조명 / 재질 / 카메라 외부 파라미터 지터(VIRAL 범위). 게이트: GR00T 로더에서 데이터셋이 로드된다.
       영상을 검토한다.
+      남은 데이터 품질 문제(WS3에서, 2026-12-11): WS3 데모는 손바닥을 보정하는 동안 9–12초 멈춰 있다. 이 멈춤
+      프레임은 SONIC의 시간 정렬로 자르기를 검증하기 전까지 지우지 않는다(저장된 라벨은 보낸 명령보다 46틱 늦다).
+      far_attach 데모는 데이터 품질 실험용으로 남기고, 기본 데이터셋에는 넣지 않는다.
 
 - [ ] **WS8. 통합과 확장.** 전체 에피소드(접근 + 조작), 샤딩, RTX 3060 / 5080 처리량, 데이터셋 통계. 그다음 실제
       텔레옵 데이터와 함께 학습하는 실험.

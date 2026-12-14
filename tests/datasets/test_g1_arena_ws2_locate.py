@@ -124,3 +124,11 @@ def test_gate_verdict_counts_demos_that_pass_both():
     assert gate_verdict(replay, load) == {"n_replay_run": 11, "n_replay_pass": 10, "n_both": 10, "pass": True}
     load["demo_0"] = False
     assert gate_verdict(replay, load)["pass"] is False
+
+
+def test_record_verdict_attach_line_is_a_parameter(tmp_path):
+    from ws2_sources import record_verdict
+
+    npz = _record_npz(tmp_path / "far.npz", [(100, 200)])  # palm 5 cm from the bottle at the attach
+    assert record_verdict(npz, 0.0, 0.03, 0.2, far_attach_m=0.04)["verdict"] == "far_attach"
+    assert record_verdict(npz, 0.0, 0.03, 0.2, far_attach_m=float("inf"))["verdict"] == "ok"

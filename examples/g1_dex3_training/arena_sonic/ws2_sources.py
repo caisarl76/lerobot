@@ -180,7 +180,9 @@ def _ref_root(npz):
     return REF_ROOT
 
 
-def record_verdict(npz, support_z: float, bottle_r: float, bottle_h: float) -> dict:
+def record_verdict(
+    npz, support_z: float, bottle_r: float, bottle_h: float, far_attach_m: float = FAR_ATTACH_M
+) -> dict:
     d, rows = _load(npz)
     att = d["det_attached"]
     if not att.any():
@@ -198,7 +200,7 @@ def record_verdict(npz, support_z: float, bottle_r: float, bottle_h: float) -> d
     out = {"side": ("left", "right")[side], "attach_row": a, "release_row": rel,
            "lift_row": int(a + lifted[0]) if len(lifted) else None, "max_lift_m": round(float(lift.max()), 4),
            "palm_bottle_m_at_attach": round(dist, 4), "tilt_deg_at_attach": round(tilt, 2)}  # fmt: skip
-    if dist > FAR_ATTACH_M:
+    if dist > far_attach_m:
         out["verdict"] = "far_attach"
     elif tilt > TILT_DEG:
         out["verdict"] = "tilted"

@@ -491,6 +491,163 @@ every attach). `record` keeps the same 23 episodes.
   from the source.
 - Expect 1–3 cm of run-to-run spread at contact when comparing runs; it can move a grasp across the 6 cm attach line.
 
+## WS3 result: generated grasps at new bottle positions, D0 and D1 (2026-12-11)
+
+**Setup.**
+
+- Sources: the 23 WS2 demos (right hand, assisted grasp).
+- AutoData 415b9fd transforms the source grasp into the new bottle frame and selects the source by nearest
+  neighbour (k 3). Plan parity with AutoData: 23/23 (`ws3_core.py check_plans`).
+- Our executor runs the plan through `g1_sonic_joint`. It stops before the grasp with the hand open, measures the palm,
+  and corrects it until it is within 1.5 cm and 10 deg. Then it closes the hand. Lift gate: the bottle must rise 5 cm
+  before the carry starts.
+- All IK solves use the pelvis frame at the placement tick. Re-solving at the current pelvis fed the sway back into
+  commands that act 46 ticks later, and the palm never settled.
+- One trial per Isaac process (user, 2026-12-11), so every trial is independent and replays exactly. Seed 0, 50
+  trials per mode, workstation GPU 1, 80 min for the 100 trials.
+- D0: bottle within ±15 cm and ±15 deg of the source spot. D1: anywhere on the table top (x 0.32–0.75 m forward of the
+  robot's reference root).
+
+**Result.** The primary metric is the fixed 6 cm attach line of the WS2 verdict: the palm must be within 6 cm of the
+bottle when the weld starts. The unrestricted assisted rate (same verdict without the line) is reported next to it
+(user, 2026-12-11 and 2026-12-14). `ws3_summary.json` holds both (`ok`, `ok_no_line`); each `trials.jsonl` row
+holds both verdicts (`verdict`, `verdict_no_line`). A rerun appends rows; the summary counts only the last row per
+trial.
+
+| mode | ok (6 cm line) | ok without the 6 cm line | MoMaGen D0 |
+|---|---|---|---|
+| D0 | 27/50 (54 %) | 47/50 (94 %) | 63 % |
+| D1 | 16/50 (32 %) | 32/50 (64 %) | – |
+
+The conditions differ from MoMaGen's: another robot, an assisted grasp, another scene, and 50 trials (1 trial = 2
+percentage points).
+
+**Causes.**
+
+| mode | ok | grasp (far_attach) | grasp (no_attach) | tracking | ik | lift_shortfall |
+|---|---|---|---|---|---|---|
+| D0 | 27 | 20 | 2 | 1 | 0 | 0 |
+| D1 | 16 | 16 | 0 | 5 | 11 | 2 |
+
+- **far_attach is a line effect, not a missed grasp.** Every far_attach trial lifted and released the bottle; with
+  the line removed, all 36 become ok. Attach distance p10/p50/p90: D0 5.71/5.92/6.48 cm (47 trials), D1
+  5.71/6.01/6.45 cm (34). The 23 sources attach at 5.68–6.00 cm (median 5.89 cm), so the line sits at
+  the sources' maximum. D0's median is 0.03 cm above the sources', and 1–3 cm of run-to-run spread at contact (WS2)
+  moves a grasp across the line.
+- The far_attach demos are kept (`ws3_d0`, `ws3_d1` npz files) for later data-quality experiments; they are not
+  training data under the primary metric.
+- **ik (D1, 11):** all at x > 0.65 m. The arm cannot reach there from the fixed stance. This is WS4's job (stance).
+- **tracking (D0 1, D1 5):** 4 of the 6 at x 0.54–0.58 m, near the reach edge; the palm stayed 1.5–3.4 cm off after the
+  last correction stop.
+- **lift_shortfall (D1, 2):** the bottle rose less than 5 cm in the lift gate.
+
+Success by distance (ok / trials, then ok without the line):
+
+| mode | x ≤ 0.40 m | 0.40–0.55 m | 0.55–0.65 m | > 0.65 m |
+|---|---|---|---|---|
+| D0 | 18/32, 30 | 9/18, 17 | – | – |
+| D1 | 5/13, 11 | 7/16, 14 | 4/9, 6 | 0/12, 1 |
+
+**Corrections and holds.**
+
+- Palm error at the first pre-grasp stop, median: D0 1.8 cm, D1 2.9 cm. Measurements per pre-grasp stop: 1–4 (D0
+  17/22/7/4 trials, D1 9/17/10/7).
+- At the close stop: first error median 1.05 cm (D0) and 1.09 cm (D1); final 0.87 and 0.94 cm.
+- Lift-gate corrections were needed in 29 of 47 finished D0 trials and 21 of 32 D1 trials. The gate is marginal: most
+  lifts reach 5 cm only after a height correction.
+- Hold ticks (stopped while the stream runs) p50/p90: D0 448/562, D1 438/583 (9–12 s at 50 Hz). This is a WS7
+  training-data quality issue: a policy trained on these demos learns long pauses before the grasp. The hold frames
+  stay in the demos until removing them is validated against SONIC's temporal alignment (the stored tokens and hands
+  lag the sent commands by 46 ticks, so a cut moves label rows relative to the observations). No IK misses in D0;
+  81 in D1, all in the 11 `ik` trials.
+- Largest joint step per tick: median 0.08 rad over the trials, at most 0.22 rad (limit 0.25).
+- `case_clear_min_cm` (closest palm to the case top, diagnostic only) p5/p50: D0 2.6/5.9 cm, D1 2.8/6.4 cm. The closest
+  approach in any trial was 2.1 cm.
+
+**Replay** (3 ok D0 trials, each in a fresh process, token mode): trials 1, 2 and 4 all
+pass. The labels the term received and the weld ticks are identical to the generation run, and the bottle height
+differs by 0.0 cm. With one trial per process, a stored demo replays exactly (needed for WS7).
+
+**Caveats.**
+
+- Assisted grasp (#66): the weld holds the bottle once the palm is close and the hand is closed. The yield is not a
+  physical grasp rate.
+- The rate without the 6 cm line is an upper bound: it accepts welds up to 6.9 cm from the bottle.
+- `target_eef_pose` in the sources is the measured wrist, so the transformed targets carry the source's SONIC tracking
+  error; the correction stops remove most of it.
+
+**For WS4 and the tolerances.**
+
+- Stance: keep the bottle within x ≈ 0.55 m of the stance root. Beyond 0.65 m nothing succeeds; 0.55–0.65 m is the
+  tracking edge.
+- Attach line: the open question for the user is whether to keep 6 cm or judge the attach relative to the source's
+  own attach distance.
+- Lift gate: 5 cm is reached mostly after a correction; the gate works as designed but costs one extra stop.
+
+<details><summary>Every failure (mode, trial, bottle position, source, cause)</summary>
+
+| mode | trial | x m | y m | yaw deg | source | cause | verdict | attach cm |
+|---|---|---|---|---|---|---|---|---|
+| D0 | 0 | 0.463 | 0.145 | 4.1 | demo_15 | grasp | far_attach | 6.50 |
+| D0 | 3 | 0.416 | -0.063 | 11.8 | demo_3 | grasp | far_attach | 6.42 |
+| D0 | 5 | 0.326 | -0.068 | -3.5 | demo_18 | grasp | far_attach | 6.16 |
+| D0 | 6 | 0.400 | -0.002 | -2.6 | demo_7 | grasp | far_attach | 6.43 |
+| D0 | 7 | 0.412 | -0.007 | -13.8 | demo_3 | grasp | far_attach | 6.24 |
+| D0 | 9 | 0.398 | 0.150 | 2.0 | demo_0 | grasp | no_attach |  |
+| D0 | 12 | 0.429 | 0.042 | -2.3 | demo_1 | grasp | far_attach | 6.90 |
+| D0 | 14 | 0.451 | -0.060 | 1.6 | demo_3 | grasp | far_attach | 6.75 |
+| D0 | 15 | 0.394 | -0.041 | 3.7 | demo_6 | grasp | far_attach | 6.47 |
+| D0 | 16 | 0.388 | 0.130 | 8.4 | demo_0 | grasp | far_attach | 6.22 |
+| D0 | 18 | 0.336 | -0.095 | 12.0 | demo_9 | grasp | far_attach | 6.36 |
+| D0 | 19 | 0.410 | 0.017 | -10.7 | demo_1 | grasp | far_attach | 6.05 |
+| D0 | 21 | 0.308 | -0.046 | -2.8 | demo_18 | grasp | far_attach | 6.22 |
+| D0 | 26 | 0.448 | 0.021 | 14.3 | demo_14 | tracking | no_attach |  |
+| D0 | 32 | 0.537 | 0.024 | -10.9 | demo_14 | grasp | far_attach | 6.28 |
+| D0 | 37 | 0.350 | -0.094 | -1.6 | demo_10 | grasp | far_attach | 6.03 |
+| D0 | 39 | 0.400 | 0.051 | 7.5 | demo_12 | grasp | far_attach | 6.35 |
+| D0 | 40 | 0.327 | -0.013 | 4.1 | demo_22 | grasp | no_attach |  |
+| D0 | 41 | 0.378 | -0.108 | -7.3 | demo_10 | grasp | far_attach | 6.02 |
+| D0 | 43 | 0.302 | 0.069 | 3.5 | demo_20 | grasp | far_attach | 6.50 |
+| D0 | 44 | 0.320 | -0.032 | 9.2 | demo_22 | grasp | far_attach | 6.04 |
+| D0 | 47 | 0.443 | -0.092 | 2.5 | demo_9 | grasp | far_attach | 6.11 |
+| D0 | 48 | 0.329 | 0.083 | 12.2 | demo_17 | grasp | far_attach | 6.59 |
+| D1 | 0 | 0.423 | -0.161 | 4.1 | demo_11 | grasp | far_attach | 6.05 |
+| D1 | 1 | 0.553 | 0.090 | 11.7 | demo_2 | tracking | no_attach |  |
+| D1 | 2 | 0.483 | 0.024 | -12.6 | demo_1 | grasp | far_attach | 6.19 |
+| D1 | 3 | 0.692 | -0.068 | 11.8 | demo_16 | ik | no_attach |  |
+| D1 | 4 | 0.404 | -0.038 | 11.5 | demo_3 | grasp | far_attach | 6.09 |
+| D1 | 5 | 0.549 | -0.038 | -3.5 | demo_3 | grasp | far_attach | 6.45 |
+| D1 | 6 | 0.397 | 0.067 | -2.6 | demo_2 | grasp | far_attach | 6.15 |
+| D1 | 7 | 0.654 | 0.090 | -13.8 | demo_3 | ik | no_attach |  |
+| D1 | 8 | 0.653 | -0.124 | 7.8 | demo_11 | ik | no_attach |  |
+| D1 | 9 | 0.748 | -0.096 | 2.0 | demo_11 | ik | no_attach |  |
+| D1 | 11 | 0.381 | -0.051 | 0.6 | demo_7 | lift_shortfall | no_lift | 5.65 |
+| D1 | 13 | 0.351 | -0.034 | 2.3 | demo_19 | tracking | no_attach |  |
+| D1 | 14 | 0.373 | 0.106 | 1.6 | demo_0 | grasp | far_attach | 6.08 |
+| D1 | 16 | 0.560 | 0.064 | 8.4 | demo_3 | tracking | no_attach |  |
+| D1 | 17 | 0.699 | 0.092 | -4.2 | demo_0 | ik | no_attach |  |
+| D1 | 18 | 0.391 | -0.028 | 12.0 | demo_3 | grasp | far_attach | 6.05 |
+| D1 | 21 | 0.730 | -0.127 | -2.8 | demo_11 | ik | no_attach |  |
+| D1 | 25 | 0.456 | 0.118 | -4.9 | demo_8 | grasp | far_attach | 6.13 |
+| D1 | 26 | 0.682 | 0.078 | 14.3 | demo_14 | ik | no_attach |  |
+| D1 | 27 | 0.543 | -0.108 | 8.2 | demo_16 | grasp | far_attach | 6.44 |
+| D1 | 28 | 0.749 | -0.123 | 14.8 | demo_11 | ik | no_attach |  |
+| D1 | 29 | 0.519 | -0.114 | -14.9 | demo_11 | grasp | far_attach | 6.04 |
+| D1 | 30 | 0.655 | -0.060 | -11.0 | demo_3 | grasp | far_attach | 6.92 |
+| D1 | 32 | 0.733 | 0.147 | -10.9 | demo_14 | ik | no_attach |  |
+| D1 | 33 | 0.562 | -0.006 | -1.8 | demo_14 | grasp | far_attach | 6.02 |
+| D1 | 37 | 0.375 | -0.031 | -1.6 | demo_19 | grasp | far_attach | 6.05 |
+| D1 | 38 | 0.315 | 0.002 | -14.4 | demo_18 | grasp | far_attach | 6.87 |
+| D1 | 41 | 0.674 | 0.052 | -7.3 | demo_3 | ik | no_attach |  |
+| D1 | 42 | 0.332 | 0.116 | 12.8 | demo_21 | grasp | far_attach | 6.27 |
+| D1 | 43 | 0.703 | -0.008 | 3.5 | demo_14 | ik | no_attach |  |
+| D1 | 44 | 0.612 | -0.022 | 9.2 | demo_11 | grasp | far_attach | 6.77 |
+| D1 | 46 | 0.540 | 0.062 | 13.0 | demo_2 | tracking | no_attach |  |
+| D1 | 48 | 0.504 | -0.126 | 12.2 | demo_11 | lift_shortfall | far_attach | 6.25 |
+| D1 | 49 | 0.580 | 0.132 | -0.9 | demo_12 | tracking | no_attach |  |
+
+</details>
+
 ## Survey (2026-11-25, four parallel searches; claims spot-checked where marked)
 
 Approach / stop-pose generation:

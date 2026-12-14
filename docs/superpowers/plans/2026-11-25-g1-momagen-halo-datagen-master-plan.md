@@ -146,7 +146,7 @@ object-frame replay).
       Dex3 joints, joint state; annotate phases (`MP_end_step` = pre-grasp, `subtask_term_step` = lifted). Gate: the
       stored demo replays to success; annotations load in the WS0 core.
 
-- [ ] **WS3. Stage 2 manipulation generator (AutoData DexMimicGen on the G1 through SONIC).** G1 + Dex3 embodiment
+- [x] **WS3. Stage 2 manipulation generator (AutoData DexMimicGen on the G1 through SONIC).** (2026-12-11: reported; D0 27/50 ok, 47/50 without the 6 cm attach line; D1 16/50, 32/50; D1 fails past x 0.65 m on IK (stance, WS4); design doc "WS3 result") G1 + Dex3 embodiment
       for AutoData (our `g1_sonic` instead of its G1 example's robot) with `SonicEmbodimentAdapter`; AutoData transforms
       the source subtask into the new object frame and interpolates to the transformed pre-grasp; the adapter runs IK
       per frame -> `JointTargetExecutor`; Dex3 from the source; success only on physical `holding` (WS1.4 settings);
@@ -187,6 +187,9 @@ object-frame replay).
       gravity, sent token and sent Dex3 targets (the `sonic78` label, not the decoded token), phase and subtask labels; per episode: stance, scene and source-demo ids.
       LeRobot export with GR00T `unitree_g1_sonic` keys. Visual DR: HALO `cam_fx` sensor effects + Isaac lighting /
       material / camera-extrinsics jitter (VIRAL ranges). Gate: dataset loads in GR00T's loader; videos reviewed.
+      Open data-quality issue (from WS3, 2026-12-11): WS3 demos hold still for 9–12 s while the palm is corrected.
+      Keep the hold frames until a cut is validated against SONIC's temporal alignment (the stored labels lag the
+      sent commands by 46 ticks). far_attach demos are kept for data-quality experiments, outside the primary set.
 
 - [ ] **WS8. Integration and scale.** Full episodes (approach + manipulation), sharding, throughput on RTX 3060 / 5080,
       dataset statistics; then the co-training experiment with real teleop data.
