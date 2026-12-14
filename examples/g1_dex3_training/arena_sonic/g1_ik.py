@@ -84,6 +84,12 @@ class G1IK:
             out[f"{s}_palm"] = np.mean([self.data.oMf[f].translation for f in self._palm[s]], axis=0)
         return out
 
+    def frame(self, q_motor29, name: str) -> np.ndarray:
+        """4x4 pose of a URDF frame (e.g. torso_link) in the pelvis frame."""
+        pin = self._pin
+        pin.framesForwardKinematics(self.model, self.data, self._red(q_motor29))
+        return self.data.oMf[self.model.getFrameId(name)].homogeneous.copy()
+
     def _errors(self, tf, targets):
         pos = rot = 0.0
         for s, tgt in targets.items():

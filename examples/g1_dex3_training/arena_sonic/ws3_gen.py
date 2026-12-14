@@ -119,6 +119,27 @@ def received_row(action) -> np.ndarray:
     return action[0].detach().cpu().numpy().astype(np.float32, copy=True)
 
 
+def check_stance_row(srow, trial, x, y, yaw) -> None:
+    """A stances row must hold the placement this run sampled (rounded as trials.jsonl stores it)."""
+    if srow["xy_ref"] != [round(x, 4), round(y, 4)] or srow["yaw_deg"] != round(float(np.degrees(yaw)), 3):
+        raise ValueError(f"trial {trial}: stances row placement differs from the sampled one")
+
+
+def pick_source(stance_row, srcs, fns, bottle, rng) -> int:
+    """WS4 (--stances): the source the stance checker verified, no reselection. Otherwise WS3's AutoData selection."""
+    if stance_row is not None:
+        return next(i for i, s in enumerate(srcs) if s.name == stance_row["source"])
+    return fns.select(srcs, bottle, rng)
+
+
+def _stance_rows(path, ws3_path) -> tuple[dict, dict]:
+    rows = {r["trial"]: r for r in map(json.loads, Path(path).read_text().splitlines())}
+    ws3 = (
+        {r["trial"]: r for r in map(json.loads, Path(ws3_path).read_text().splitlines())} if ws3_path else {}
+    )
+    return rows, ws3
+
+
 def cause_of(outcome: str, verdict: str | None) -> str:
     return _VERDICT_CAUSE[verdict] if outcome == "done" else outcome
 
@@ -205,6 +226,10 @@ def _arena_parser():
     p.add_argument("--source", type=int, default=0, help="run --mode source: the demo index")
     p.add_argument("--trials", type=int, default=1)
     p.add_argument(
+        "--stances", help="run (WS4): stances.jsonl from ws4_stance.py; no stance -> a no_stance row"
+    )
+    p.add_argument("--ws3", help="run --stances: WS3 trials.jsonl, to log each trial's WS3 source")
+    p.add_argument(
         "--first",
         type=int,
         default=0,
@@ -270,6 +295,7 @@ def run(argv) -> None:
         srcs, fns = load_sources(Path(args.sources)), autodata_fns()
         out = Path(args.out)
         out.mkdir(parents=True, exist_ok=True)
+        st_rows, ws3_rows = _stance_rows(args.stances, args.ws3) if args.stances else ({}, {})
         for trial in range(args.first, args.first + args.trials):
             rng = np.random.default_rng(
                 [args.seed, trial]
@@ -278,6 +304,21 @@ def run(argv) -> None:
                 x, y, yaw = (*srcs[args.source].xy_ref, 0.0)
             else:
                 x, y, yaw = sample_placement(rng, srcs, args.mode)
+            srow, extra = None, {}
+            if args.stances:
+                srow = st_rows[trial]
+                check_stance_row(srow, trial, x, y, yaw)
+                extra = {"stance": srow["stance"], "stance_reason": srow["reason"],
+                         "ws3_source": ws3_rows.get(trial, {}).get("source")}  # fmt: skip
+                if srow["stance"] is None:
+                    row = {"trial": trial, "mode": args.mode, "xy_ref": srow["xy_ref"], "yaw_deg": srow["yaw_deg"],
+                           "source": None, "outcome": "no_stance", "verdict": "no_attach",
+                           "verdict_no_line": "no_attach", "cause": "no_stance", **extra}  # fmt: skip
+                    with open(out / "trials.jsonl", "a") as f:
+                        f.write(json.dumps(row) + "\n")
+                    print(f"[ws3] {json.dumps(row)}", flush=True)
+                    continue
+                sim.stance = tuple(srow["stance"])
             env.reset()
             sim.park()
             rec = {}
@@ -289,7 +330,7 @@ def run(argv) -> None:
             case7, bottle7 = _pose7(sim, sim.case), _pose7(sim, sim.bottle)
             robot.place_done(sim.hold_detectors())
             bottle = _mat(bottle7)
-            k = args.source if args.mode == "source" else fns.select(srcs, bottle, rng)
+            k = args.source if args.mode == "source" else pick_source(srow, srcs, fns, bottle, rng)
             root7 = _pose7(sim, sim.robot)
             plan = build_plan(
                 srcs[k], bottle, robot.wrist("right"), robot.wrist("left"), fns, root=planar(root7)
@@ -297,7 +338,7 @@ def run(argv) -> None:
             res = execute(plan, robot, palm_off)
             info = {"trial": trial, "mode": args.mode, "xy_ref": [x, y], "yaw_deg": round(float(np.degrees(yaw)), 3),
                     "source": srcs[k].name, "case_pose": case7, "bottle_pose": bottle7, "root_pose": root7,
-                    "placed_tick": robot.placed_tick, "plan_len": len(plan.right), **res}  # fmt: skip
+                    "placed_tick": robot.placed_tick, "plan_len": len(plan.right), **res, **extra}  # fmt: skip
             npz = out / f"trial_{trial:03d}.npz"
             np.savez_compressed(npz, **{kk: np.asarray(v) for kk, v in rec.items()},
                                 label78_all=np.asarray(robot.label78_all), info=json.dumps(info))  # fmt: skip
@@ -310,7 +351,7 @@ def run(argv) -> None:
                    "verdict": v["verdict"], "verdict_no_line": v_no_line["verdict"], "cause": cause_of(res["outcome"], v["verdict"]), "stop": res["stop"],
                    "corr_cm": res["corr_cm"], "ik_miss": res["ik_miss"], "hold_ticks": res["hold_ticks"],
                    "case_clear_min_cm": case_clear_min_cm(np.asarray(rec["palm"])[:, 1], case7, isc.CASE[:2],
-                                                          isc.TABLE_TOP_Z), "verdict_detail": v}  # fmt: skip
+                                                          isc.TABLE_TOP_Z), "verdict_detail": v, **extra}  # fmt: skip
             with open(out / "trials.jsonl", "a") as f:
                 f.write(json.dumps(row) + "\n")
             print(f"[ws3] {json.dumps(row)}", flush=True)

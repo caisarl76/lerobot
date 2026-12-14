@@ -157,7 +157,7 @@ object-frame replay).
       D0 (+-15 cm, +-15 deg, same table) and D1 (anywhere on the table), reported with failure causes (IK, tracking, grasp,
       sim instability), compared with MoMaGen's 63 % at D0.
 
-- [ ] **WS4. Stage 1 stance sampling and feasibility (port of MoMaGen's base-pose sampling).** This is the part
+- [ ] **WS4. Stage 1 stance sampling and feasibility (port of MoMaGen's base-pose sampling).** (2026-12-14: reported, coverage gate failed 21/50 (37/50 before the arm-case hits); accepted stances 21/21 ok without the 6 cm line, 0 ik/tracking; over 50: 10/50 and 21/50 vs WS3 16/50 and 32/50; close stances need an arm-motion planner; design doc "WS4 result") This is the part
       neither AutoData nor Isaac Lab's locomanipulation SDG has (the SDG copies the stop pose from the source demo).
       Port the algorithm from `momagen/datagen/data_generator.py` / `waypoint.py` and the BEHAVIOR primitives
       (reachability + visibility check), rewritten on Arena with `G1IK` and the head camera. Ring/band sampling in

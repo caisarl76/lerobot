@@ -132,6 +132,7 @@ class Sim:
         if args.ref_root:
             x, y, yaw = (float(v) for v in args.ref_root.split(","))
             self.ref_root = (x, y, np.radians(yaw))
+        self.stance = self.ref_root  # WS4: the pose the case and bottle are placed for (reference world)
         self.t, self.dev = 0.0, self.u.device
         self.bg = None
         self.assist, self.last_hands = None, np.zeros(14)
@@ -325,8 +326,9 @@ class Sim:
         return pel[0], pel[1], float(np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
 
     def from_ref(self, xy):
-        """A point of the reference run's world, in the same pose relative to this robot as to the reference robot."""
-        rx, ry, ryaw = self.ref_root
+        """A point of the reference run's world, in the same pose relative to this robot as to a robot standing at
+        self.stance (default: the reference robot's root; WS4 teleports by moving the scene, not the robot)."""
+        rx, ry, ryaw = self.stance
         ax, ay, ayaw = self.root_pose2d()
         c, s = np.cos(-ryaw), np.sin(-ryaw)
         rel = np.array([c * (xy[0] - rx) - s * (xy[1] - ry), s * (xy[0] - rx) + c * (xy[1] - ry)])
