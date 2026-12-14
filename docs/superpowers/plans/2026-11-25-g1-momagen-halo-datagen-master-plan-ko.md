@@ -182,7 +182,7 @@ MoMaGen에서 가져가는 것: 알고리즘(stance 샘플링, 이동 전에 팔
   게이트: D0(+-15 cm, +-15도, 같은 테이블)와 D1(테이블 위 어디든)에서 생성 성공률을 낸다. 실패 원인(IK, 추종, 잡기,
   sim 불안정)과 함께 보고하고, MoMaGen의 D0 63 %와 비교한다.
 
-- [ ] **WS4. Stage 1 stance 샘플링과 실행 가능성 판정 (MoMaGen 베이스 포즈 샘플링 이식).**
+- [ ] **WS4. Stage 1 stance 샘플링과 실행 가능성 판정 (MoMaGen 베이스 포즈 샘플링 이식).** (2026-12-14: 보고 완료. 커버리지 게이트 실패 21/50(팔-케이스 충돌을 알기 전 37/50). 채택된 stance는 6 cm 기준 없이 21/21 성공, ik/tracking 실패 0. 50개 전체: 10/50, 21/50 (WS3 16/50, 32/50). 가까운 stance는 팔 동작 플래너가 필요하다. 설계 문서 "WS4 result")
 
   AutoData에도, Isaac Lab locomanipulation SDG에도 없는 부분이다(SDG는 멈춤 자세를 소스 데모에서 그대로 복사한다).
   `momagen/datagen/data_generator.py` / `waypoint.py`의 알고리즘과 BEHAVIOR 프리미티브(도달 + 시야 확인)를 가져와,

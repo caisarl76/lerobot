@@ -648,6 +648,154 @@ differs by 0.0 cm. With one trial per process, a stored demo replays exactly (ne
 
 </details>
 
+## WS4 result: stance sampling on WS3's 50 D1 placements (2026-12-14)
+
+**Setup.** Plan `docs/superpowers/plans/2026-12-14-g1-ws4-stance-sampling.md` (Tasks 1–4, amendments 3b–3d).
+
+- **Same placements:** WS3's 50 D1 bottle placements (seed 0). The bottle xy and yaw match WS3 for all 50 trials.
+- **Stance search:** for each placement, `ws4_stance.py` draws 64 stances in front of the near edge.
+  - It keeps the stances whose foot box clears the case. The box front sits at the toe spheres, 0.124 m ahead of the
+    pelvis.
+  - It ranks them by how close the bottle, as seen from the stance, is to a source demo's bottle.
+  - It tries the 8 best: IK reach of the WS3 plan, then camera FOV inclusion of the bottle centre and top at the
+    pre-grasp IK pose (occlusion is not checked), then IK reach again at stride 1.
+- **Teleport:** the robot settles where it does in WS3. The case and the bottle are placed relative to the stance
+  (`Sim.stance`). In Isaac, the bottle pose relative to the robot matched the checker at 0.0 cm / 0.0 deg.
+- **No stance:** a placement without a stance is a failure (cause `no_stance`), so all 50 stay in the denominator.
+- **Combined effect:** the run uses the source the checker verified. 20 of the 21 accepted placements use a different
+  source than WS3, so the comparison measures stance and source selection together.
+
+**Close stances are blocked by the arm motion (amendments 3b–3c).** The first stance space allowed a torso gap of
+5–20 cm. Three findings followed:
+
+1. **Spawn hit.** In the settle pose the fingertips are 0.233 m ahead of the pelvis, below the case top. A case
+   placed at a gap under about 15 cm appeared on the hands. In smoke trial 49 the first tick ran at 9 rad/s, the
+   pelvis was pushed 4 cm, and a foot stepped 10 cm.
+2. **Approach hit.** Tucked arms (all arm points 0.10 m ahead of the pelvis at most) fixed the spawn hit. But the
+   replayed source approach moves the hand low in front of the body and then up over the table edge. At a close
+   stance it scraped the edge: the pelvis moved 12 cm and a foot stepped 8 cm.
+3. **Torso lean.** An approach waypoint over the edge fixed the scrape. But from tucked arms the stream IK reaches
+   with the waist (pitch at its 29.8 deg limit, yaw 15 deg), so the head camera lost the bottle: coverage fell to
+   1/50. An upright-waist IK cost gave 21/50, but 14 of the failures then hit the case.
+
+Close stances need collision-aware arm motion with a posture limit. That work is deferred to a planner, and the code
+for these attempts stays in git history (5bc838492).
+
+**Narrow WS4 (user, 2026-12-14).** WS4 keeps WS3's arms and plan. The torso gap is 20–25 cm (WS3: 20 cm), with lateral
+and yaw freedom. A stance is also rejected if the settle-pose arm points come within 3 cm of the case.
+
+**Gate** (thresholds fixed before the run):
+
+| measure | threshold | result |
+|---|---|---|
+| stance coverage | ≥ 40/50 | **failed**: 21/50 narrow (37/50 in the first, 5–20 cm space, before the hits were known) |
+| `ik` among accepted stances | ≤ 1 | 0 |
+| `ik` + `tracking` among accepted stances | ≤ 3 | 0 |
+| `ok_no_line` among accepted stances | ≥ 80 % | 21/21 (100 %) |
+| `ok` (6 cm line) over all 50 | next to WS3 16/50 | 10/50 (20 %) |
+| `ok_no_line` over all 50 | next to WS3 32/50 | 21/50 (42 %) |
+
+- **Placements without a stance:** 21 fail the camera FOV check (all at x_ref ≥ 0.48 m) and 8 fail reach (all at
+  x_ref ≥ 0.65 m). At 20–25 cm the reaching IK leans the torso, and the bottle top leaves the image. The reason
+  recorded is the best-ranked candidate's; the search covered 64 candidates and 8 reach tries per placement.
+- **Accepted stances:** gap 20.0–23.8 cm (median 20.6), lateral offset −9 to +3 cm (p5/p95), yaw −2 to +16 deg.
+
+**Paired comparison** (same placement in both runs; two-sided exact McNemar):
+
+| metric | both ok | WS4 only | WS3 only | neither | p |
+|---|---|---|---|---|---|
+| `ok` (6 cm line) | 3 | 7 | 13 | 27 | 0.26 |
+| `ok_no_line` | 19 | 2 | 13 | 16 | 0.007 |
+
+- **WS3 `ik` placements recovered:** 0 of 11. All 11 are `no_stance`.
+- **WS3 `ok` lost:** 13 of 16. 6 became `no_stance` (FOV), and 7 attached just past the 6 cm line (WS4 attach median
+  6.03 cm, against 6.00 cm for WS3 on the same placements).
+- **On the 21 accepted placements:** WS3 had 10 `ok`, and WS4 has 10 `ok`, but a different set. Without the line,
+  WS3 had 19/21 and WS4 has 21/21.
+
+**Camera view during execution** (bottle centre and top in the image at the end of the pre-grasp hold, from the
+measured pelvis and joints):
+
+| run | in view |
+|---|---|
+| WS3 `ok` | 6/16 |
+| WS3 `ok_no_line` | 13/32 (none past x_ref 0.45 m) |
+| WS4 `ok` | 9/10 |
+| WS4 accepted | 19/21 |
+
+So most of WS3's successes are demos in which the head camera does not see the bottle at the grasp. This matters for
+WS7's visual policy data.
+
+**What it means.**
+
+- Narrow WS4 does not raise yield: 10/50 and 21/50, against WS3's 16/50 and 32/50.
+- Its value is selection. The checker predicts manipulability exactly: no `ik` or `tracking` failure among accepted
+  stances, and 21/21 without the line.
+- It keeps the bottle in the camera view, which WS3's fixed stance does not for most far placements.
+- The far third of D1 (x_ref ≥ 0.48 m) cannot be grasped in view from a standing stance at ≥ 20 cm. It needs either
+  close stances (a planner for the arm motion) or a torso-posture limit in the IK.
+- The 6 cm line decides 7 of WS4's 11 failures. The attach distance sits at the line in both runs.
+
+**Next step:** decided with the user. Options: a collision-aware approach planner (cuRobo G1 config) for close stances;
+a torso-pitch limit in the stream IK; or use WS4's in-view filter as the WS7 data selection.
+
+<details><summary>Every placement (stance, sources, outcomes)</summary>
+
+| trial | x m | y m | stance (gap cm, yaw deg) or reason | WS3 source | WS3 cause | WS4 source | WS4 cause |
+|---|---|---|---|---|---|---|---|
+| 0 | 0.423 | -0.161 | 20.6, 15.6 | demo_11 | grasp | demo_3 | grasp |
+| 1 | 0.553 | 0.090 | not_in_fov | demo_2 | tracking | – | no_stance |
+| 2 | 0.483 | 0.024 | not_in_fov | demo_1 | grasp | – | no_stance |
+| 3 | 0.692 | -0.068 | not_in_fov | demo_16 | ik | – | no_stance |
+| 4 | 0.404 | -0.038 | 20.1, 13.3 | demo_3 | grasp | demo_7 | ok |
+| 5 | 0.549 | -0.038 | not_in_fov | demo_3 | grasp | – | no_stance |
+| 6 | 0.397 | 0.067 | 21.4, 0.9 | demo_2 | grasp | demo_7 | grasp |
+| 7 | 0.654 | 0.090 | not_in_fov | demo_3 | ik | – | no_stance |
+| 8 | 0.653 | -0.124 | no_reach | demo_11 | ik | – | no_stance |
+| 9 | 0.748 | -0.096 | no_reach | demo_11 | ik | – | no_stance |
+| 10 | 0.393 | 0.030 | 20.0, 12.3 | demo_14 | ok | demo_3 | grasp |
+| 11 | 0.381 | -0.051 | 20.4, 16.5 | demo_7 | lift_shortfall | demo_7 | ok |
+| 12 | 0.587 | -0.079 | not_in_fov | demo_11 | ok | – | no_stance |
+| 13 | 0.351 | -0.034 | 20.6, 14.3 | demo_19 | tracking | demo_4 | ok |
+| 14 | 0.373 | 0.106 | 20.6, 4.8 | demo_0 | grasp | demo_6 | ok |
+| 15 | 0.432 | 0.082 | 21.3, 1.3 | demo_2 | ok | demo_7 | ok |
+| 16 | 0.560 | 0.064 | not_in_fov | demo_3 | tracking | – | no_stance |
+| 17 | 0.699 | 0.092 | no_reach | demo_0 | ik | – | no_stance |
+| 18 | 0.391 | -0.028 | 20.5, -2.1 | demo_3 | grasp | demo_7 | ok |
+| 19 | 0.570 | -0.116 | not_in_fov | demo_5 | ok | – | no_stance |
+| 20 | 0.368 | -0.126 | 20.4, 13.7 | demo_10 | ok | demo_19 | grasp |
+| 21 | 0.730 | -0.127 | no_reach | demo_11 | ik | – | no_stance |
+| 22 | 0.345 | -0.077 | 20.7, 7.7 | demo_22 | ok | demo_19 | grasp |
+| 23 | 0.449 | -0.153 | 20.4, 9.2 | demo_10 | ok | demo_3 | grasp |
+| 24 | 0.369 | -0.044 | 20.6, 0.8 | demo_6 | ok | demo_7 | ok |
+| 25 | 0.456 | 0.118 | 21.1, 4.7 | demo_8 | grasp | demo_3 | ok |
+| 26 | 0.682 | 0.078 | no_reach | demo_14 | ik | – | no_stance |
+| 27 | 0.543 | -0.108 | not_in_fov | demo_16 | grasp | – | no_stance |
+| 28 | 0.749 | -0.123 | no_reach | demo_11 | ik | – | no_stance |
+| 29 | 0.519 | -0.114 | not_in_fov | demo_11 | grasp | – | no_stance |
+| 30 | 0.655 | -0.060 | not_in_fov | demo_3 | grasp | – | no_stance |
+| 31 | 0.448 | 0.048 | 21.5, 6.3 | demo_14 | ok | demo_3 | grasp |
+| 32 | 0.733 | 0.147 | no_reach | demo_14 | ik | – | no_stance |
+| 33 | 0.562 | -0.006 | not_in_fov | demo_14 | grasp | – | no_stance |
+| 34 | 0.467 | -0.068 | 20.2, 4.2 | demo_16 | ok | demo_3 | grasp |
+| 35 | 0.562 | 0.030 | not_in_fov | demo_16 | ok | – | no_stance |
+| 36 | 0.542 | -0.145 | not_in_fov | demo_9 | ok | – | no_stance |
+| 37 | 0.375 | -0.031 | 21.2, 0.7 | demo_19 | grasp | demo_4 | grasp |
+| 38 | 0.315 | 0.002 | 20.3, 0.3 | demo_18 | grasp | demo_13 | ok |
+| 39 | 0.446 | 0.044 | 20.3, 1.9 | demo_2 | ok | demo_3 | grasp |
+| 40 | 0.569 | -0.158 | not_in_fov | demo_5 | ok | – | no_stance |
+| 41 | 0.674 | 0.052 | not_in_fov | demo_3 | ik | – | no_stance |
+| 42 | 0.332 | 0.116 | 23.8, -8.7 | demo_21 | grasp | demo_1 | grasp |
+| 43 | 0.703 | -0.008 | no_reach | demo_14 | ik | – | no_stance |
+| 44 | 0.612 | -0.022 | not_in_fov | demo_11 | grasp | – | no_stance |
+| 45 | 0.348 | -0.156 | 22.3, 11.4 | demo_5 | ok | demo_16 | ok |
+| 46 | 0.540 | 0.062 | not_in_fov | demo_2 | tracking | – | no_stance |
+| 47 | 0.496 | 0.147 | not_in_fov | demo_8 | ok | – | no_stance |
+| 48 | 0.504 | -0.126 | not_in_fov | demo_11 | lift_shortfall | – | no_stance |
+| 49 | 0.580 | 0.132 | not_in_fov | demo_12 | tracking | – | no_stance |
+
+</details>
+
 ## Survey (2026-11-25, four parallel searches; claims spot-checked where marked)
 
 Approach / stop-pose generation:
