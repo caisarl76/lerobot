@@ -1162,6 +1162,24 @@ class SceneTests(unittest.TestCase):
         ):
             self.amp.validate(req, scene)
 
+    def test_vr3pt_of_the_init_pose(self):
+        """User 12-14: the VR 3-point target (pelvis frame) of the goal pose: wrists in front of the pelvis, left at +y,
+        the torso point above the pelvis; unit quaternions; a waist yaw turns the wrist points with it."""
+        scene = self.amp.Scene(TableBox.from_gap(0.25))
+        req = self.deploy_request("startup", DEPLOY_BODY[15:29])
+        q = self.amp.request_ends(req, scene)[1]
+        pos, quat = self.amp.vr3pt(scene, q)
+        self.assertEqual((pos.shape, quat.shape), ((9,), (12,)))
+        lw, rw, torso = pos.reshape(3, 3)
+        self.assertGreater(lw[1], rw[1])
+        self.assertGreater(torso[2], 0.3)
+        np.testing.assert_allclose(np.linalg.norm(quat.reshape(3, 4), axis=1), 1.0, atol=1e-9)
+        q2 = q.copy()
+        q2[scene.robot.qadr[12]] += 0.3  # waist yaw
+        lw2 = self.amp.vr3pt(scene, q2)[0][:3]
+        self.assertGreater(np.linalg.norm(lw2 - lw), 0.05)
+        np.testing.assert_allclose(self.amp.vr3pt(scene, q2)[0][6:], torso, atol=0.02)  # the torso point barely moves
+
 
 @unittest.skipUnless(HAS_SCENE, "GEAR_ROOT has no scene_43dof.xml")
 class PathTests(unittest.TestCase):
@@ -1293,36 +1311,3 @@ def test_encoder_inputs_hold_the_take_over_lower_body():
     np.testing.assert_allclose(first(held), body[ISAAC_FROM_MOTOR], atol=1e-6)
     np.testing.assert_allclose(first(nom), np.r_[NOMINAL_BODY[:15], body[15:29]][ISAAC_FROM_MOTOR], atol=1e-6)
 
-
-def test_hold_token_for_uses_the_request_token_or_encodes_the_measured_waist():
-    """User 12-11: a startup with no hold_token encodes the last row with the take-over legs and the measured waist; a
-    return reuses the request's token (the startup's); a bad one is refused."""
-    import arm_motion_planner as amp
-
-    from sonic_targets import NOMINAL_BODY
-
-    body = NOMINAL_BODY.copy()
-    body[12:15] = [-0.01, 0.0, 0.15]
-    state = amp.RobotState(body, np.zeros(14), np.zeros(14), np.array([1.0, 0, 0, 0]), 0.0)
-    take = amp.Takeover(body[:12].copy(), 0.0)
-    arms, hands = np.tile(body[15:29], (3, 1)), np.zeros((3, 14))
-    calls = []
-
-    def fake_encode(a, h, enc, lower):
-        calls.append(lower)
-        return np.full((len(a), 64), 7.0, np.float32), {}
-
-    req = amp.PlanRequest(1, "startup", state, np.zeros(14), None, take, amp.Limits())
-    orig = amp.encode_path
-    amp.encode_path = fake_encode
-    try:
-        assert np.all(amp.hold_token_for(req, arms, hands, None) == 7.0)
-        np.testing.assert_allclose(calls[0], body[:15])
-        given = np.arange(64, dtype=np.float32)
-        req.hold_token = given
-        assert np.array_equal(amp.hold_token_for(req, arms, hands, None), given) and len(calls) == 1
-        req.hold_token = np.full(64, np.nan)
-        with pytest.raises(amp.Refused, match="hold_token"):
-            amp.hold_token_for(req, arms, hands, None)
-    finally:
-        amp.encode_path = orig

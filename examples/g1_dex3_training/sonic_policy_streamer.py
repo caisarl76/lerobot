@@ -867,6 +867,13 @@ def main():
         help="--plan-server: init pose .npz (make_init_pose.py), the pose between trials",
     )
     p.add_argument(
+        "--hold-capture-s",
+        type=float,
+        default=6.0,
+        help="--plan-server: after each path to the init pose, hold the pose this long in PLANNER mode (VR 3-point) and "
+        "then hold the deploy's own token in POSE mode (user 12-14: offline tokens turned the robot in place); 0 = off",
+    )
+    p.add_argument(
         "--table",
         metavar="NEAR_X,TOP_Z[,Y,WIDTH,DEPTH]",
         help="--plan-server: the table box in metres in the take-over frame (measured with the robot standing at "

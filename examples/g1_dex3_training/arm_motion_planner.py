@@ -126,7 +126,6 @@ class PlanRequest:
     takeover: Takeover
     limits: Limits
     held_token: np.ndarray | None = None  # 64: the token the streamer holds now (closed-loop gate start)
-    hold_token: np.ndarray | None = None  # 64: the hold token of this session's startup (hold_token_for)
 
 
 class Refused(Exception):  # noqa: N818 - name fixed by the plan
@@ -1214,26 +1213,34 @@ def stance_lower(req: PlanRequest, waist=None) -> np.ndarray:
     """Lower body (15, motor order) a planned token holds: the take-over legs and an upright (nominal) waist, or the given
     waist. User 12-11: with nominal legs NVIDIA's stance (a leg 0.38 rad off) made a held token turn the planted robot in
     place (gate sim -0.49 deg/s, deploy sim -0.65 deg/s at the init pose). The measured waist on the path (+0.15 rad,
-    leaned) brought the fingers under their hip floors (deploy sim c3), so the path keeps the waist upright and only the
-    hold token after the path takes the measured waist (hold_token_for)."""
+    leaned) brought the fingers under their hip floors (deploy sim c3), so the path keeps the waist upright. At the init
+    pose the streamer then holds the deploy's own captured token (vr3pt)."""
     from sonic_targets import NOMINAL_BODY
 
     return np.r_[req.takeover.legs, NOMINAL_BODY[12:15] if waist is None else waist]
 
 
-HOLD_SWITCH_S = 1.0  # s, linear token blend from an arm path's last token to the hold token
+VR3PT_BODIES = ("left_wrist_yaw_link", "right_wrist_yaw_link", "torso_link")
+VR3PT_OFFSETS = np.array([[0.18, -0.025, 0.0], [0.18, 0.025, 0.0], [0.0, 0.0, 0.35]])  # gear_sonic vr3pt_pose_visualizer
 
 
-def hold_token_for(req: PlanRequest, arms, hands, encoder) -> np.ndarray:
-    """Hold token at the end of a startup or return (64): the request's hold_token (the streamer sends the one of its
-    startup), else the path's last row encoded with the take-over legs and the measured waist. Gate sim, deploy-sim c5
-    start, 30 s hold at the init pose: -0.08 deg/s (upright-waist path token: +0.36, nominal legs+waist: -0.34)."""
-    if req.hold_token is not None:
-        hold = np.asarray(req.hold_token, np.float32)
-        if hold.shape != (64,) or not np.isfinite(hold).all():
-            raise Refused("hold_token: must be 64 finite values")
-        return hold
-    return encode_path(arms[-1:], hands[-1:], encoder, stance_lower(req, req.state.body_q[12:15]))[0][-1]
+def vr3pt(scene: "Scene", q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The deploy's VR 3-point target of qpos q (9 positions m, 12 quaternions wxyz; left wrist, right wrist, torso;
+    pelvis frame, each body point at its official offset): what the streamer holds in PLANNER mode to capture the
+    deploy's own token at a pose (user 12-14, the Tips tokcap method)."""
+    mj, k, m = scene._mj, scene.robot.kin, scene.m
+    k.qpos[:] = q
+    mj.mj_kinematics(m, k)
+    bid = lambda n: mj.mj_name2id(m, mj.mjtObj.mjOBJ_BODY, n)  # noqa: E731
+    Rp, pp = k.xmat[bid("pelvis")].reshape(3, 3), k.xpos[bid("pelvis")]
+    pos, quat = [], []
+    for name, off in zip(VR3PT_BODIES, VR3PT_OFFSETS, strict=True):
+        R = Rp.T @ k.xmat[bid(name)].reshape(3, 3)
+        pos.append(R @ off + Rp.T @ (k.xpos[bid(name)] - pp))
+        qt = np.zeros(4)
+        mj.mju_mat2Quat(qt, R.reshape(-1))
+        quat.append(qt)
+    return np.concatenate(pos), np.concatenate(quat)
 
 
 def encode_path(arms, hands, encoder=None, lower=None):
@@ -1353,9 +1360,9 @@ def plan(req: PlanRequest, encoder=None, allow_v_max: float = Limits.v_max, gate
         if req.kind != "hands":
             t = time.monotonic()
             tokens, report = encode_path(arms, hands, encoder, stance_lower(req))
-            if req.kind in ("startup", "return"):
-                hold = hold_token_for(req, arms, hands, encoder)
-                stats.update(hold_token=hold.tolist(), hold_switch_s=HOLD_SWITCH_S)
+            if req.kind in ("startup", "return"):  # user 12-14: the VR 3-point of the goal pose, for the token capture
+                pos, quat = vr3pt(scene, request_ends(req, scene)[1])
+                stats["hold_vr"] = [pos.tolist(), quat.tolist()]
             stats["encode_s"] = time.monotonic() - t
             stats["encoder_clipped"] = report[
                 "clipped_values"
