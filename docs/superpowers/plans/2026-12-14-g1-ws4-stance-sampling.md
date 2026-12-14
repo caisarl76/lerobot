@@ -3,11 +3,11 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** For each of WS3's 50 D1 bottle placements, choose a robot stance in front of the case that passes
-collision, head-camera visibility and IK-reach checks (MoMaGen's base-pose sampling, ported), then run the WS3
+collision, head-camera FOV inclusion and IK-reach checks (MoMaGen's base-pose sampling, ported), then run the WS3
 generator from that stance and compare the outcome with WS3's fixed stance, placement by placement.
 
 **Architecture:** An offline checker (`ws4_stance.py`, no Isaac) samples stance candidates on a band in front of the
-near edge, filters them by footprint collision and head-camera visibility, ranks them by how close the bottle
+near edge, filters them by footprint collision and head-camera FOV inclusion, ranks them by how close the bottle
 lands to a source demo's bottle (relative to the robot), and accepts the first one whose WS3 plan solves by IK. It
 writes one row per placement to `stances.jsonl`. The Isaac run is `ws3_gen.py run --stances stances.jsonl`. It
 applies a stance by placing the case and the bottle relative to the stance (`Sim.stance`) instead of moving the robot,
@@ -18,7 +18,7 @@ simulation runs for it. A `compare` command pairs the WS4 and WS3 rows by trial.
 (`g1_sonic_handover`, `g1_sonic_joint`), pytest.
 
 **Spec:** `docs/superpowers/plans/2026-11-25-g1-momagen-halo-datagen-master-plan.md` (WS4 entry) and the user's
-2026-12-14 decisions (below). Results so far: `docs/research/2026-11-25-g1-staged-synthetic-data-design.md`, "WS3
+2026-12-14 decisions and the plan review of 2026-12-14 (below). Results so far: `docs/research/2026-11-25-g1-staged-synthetic-data-design.md`, "WS3
 result".
 
 ## Global Constraints
@@ -34,7 +34,16 @@ result".
   others). No personal paths, names or hosts in committed files.
 - Commit or push only as the plan's commit steps say; issues and PRs go to caisarl76/lerobot only, never `origin`.
 - Python through `uv run`; Isaac and AutoData code in the `isaaclab_arena` container, as in WS3.
-- Base branch: `feat/g1-arena-ws3-gen` (PR #68, not merged yet). New branch `feat/g1-arena-ws4-stance`.
+- Base branch: `feat/g1-arena-ws3-gen` (PR #68, not merged yet; keep it separate and unmerged until its code review
+  is complete). New branch `feat/g1-arena-ws4-stance`.
+- The bottle and the case move with the stance as full planar poses: position and yaw. The bottle yaw seen by the
+  robot is `bottle_yaw_ref + REF_ROOT_yaw − stance_yaw` (in the reference-robot view the checker uses).
+- The camera check is **camera FOV inclusion** (the bottle centre and top project inside the image). Occlusion by
+  the hand or arm is not checked; reports use this name.
+- The result is the combined effect of stance and source selection: every WS4 row records `ws3_source` (from the WS3
+  row) and `source` (the checker's).
+- Execution stop: after Task 3's Isaac smoke, stop and report for review before the Task 4 gate run.
+- Gate thresholds (Task 4) are fixed before the first gate run and not changed after it.
 
 ## Review Focus
 
@@ -49,6 +58,9 @@ result".
    `test_no_stance_counts_as_failure` (Task 3) and `test_paired_counts_every_trial` (Task 4).
 5. The run re-selecting a source that differs from the one the checker verified. Pinned by
    `test_run_uses_the_checked_source` (Task 3).
+6. A turned stance: at ±30 deg the checker's bottle and case poses (xy and yaw) must equal what the Sim places, and
+   the wrist targets must follow the turned bottle. Pinned by `test_checker_and_sim_agree_on_turned_stance` (Task 3)
+   and `test_wrist_targets_follow_the_turned_bottle` (Task 2).
 
 ---
 
@@ -88,11 +100,13 @@ Frames: the **reference world** is the frame of WS3's `xy_ref` (case fixed in it
     U(GAP_MIN_M, GAP_MAX_M); y = bottle y + U(±Y_SPREAD_M); yaw = heading to the bottle + U(±YAW_NOISE_DEG), clipped
     to ±YAW_MAX_DEG.
   - `footprint_clear(stance) -> bool`: the FOOT_BOX turned by the stance yaw keeps ≥ GAP_MIN_M from the case rectangle.
-  - `bottle_seen_from(stance, bottle_xy, ref_xy_root) -> np.ndarray`: the bottle xy as the robot at REF_ROOT would see
-    it if it stood at `stance` (`T_ref @ inv(T_stance) @ p`).
+  - `seen_from(stance, pose_xyyaw, ref=REF_ROOT) -> np.ndarray` (x, y, yaw): a planar pose of the reference world
+    as the robot at `ref` would see it if it stood at `stance` (`T_ref @ inv(T_stance) @ T_pose`); the yaw is
+    `yaw + ref_yaw − stance_yaw`. Used for the bottle (with its sampled yaw) and the case.
   - `rank(stances, bottle_xy, sources) -> np.ndarray`: candidate indices sorted by
-    `min_s ||bottle_seen_from(stance) − s.xy_ref||`.
-  - `visible(T_cam_world, points_world) -> bool`: every point in front of the camera and inside the 640x480 image with
+    `min_s ||seen_from(stance, (bottle_xy, 0))[:2] − s.xy_ref||`.
+  - `in_fov(T_cam_world, points_world) -> bool` (camera FOV inclusion, no occlusion): every point in front of the
+    camera and inside the 640x480 image with
     VIS_MARGIN_PX. `T_cam_world` is the camera pose: `torso_link` pose @ the JSON mount (`pos`, `rot_wxyz`), Isaac's
     `convention="world"` as in `g1_sonic.py` (camera looks along its +x, +z up; the mount pitches it 47.6 deg down).
     A point (x, y, z) in the camera frame projects to `u = cx − fx·y/x`, `v = cy − fy·z/x`; it is seen when
@@ -124,19 +138,27 @@ def test_footprint_rejects_a_stance_inside_the_case():
     assert not footprint_clear((x0 - TORSO_FRONT_M - 0.06, 0.0, np.radians(30)))  # turned: the box corner reaches in
 
 def test_stance_closer_moves_bottle_closer():
-    ref = (REF_ROOT[0], REF_ROOT[1], REF_ROOT[2])
-    a = bottle_seen_from(ref, (0.6, 0.0), ref)
-    b = bottle_seen_from((ref[0] + 0.10, ref[1], ref[2]), (0.6, 0.0), ref)
-    assert np.allclose(a, (0.6, 0.0)) and b[0] == pytest.approx(a[0] - 0.10, abs=1e-9)
+    ref = tuple(REF_ROOT)
+    a = seen_from(ref, (0.6, 0.0, 0.2), ref)
+    b = seen_from((ref[0] + 0.10, ref[1], ref[2]), (0.6, 0.0, 0.2), ref)
+    assert np.allclose(a, (0.6, 0.0, 0.2)) and b[0] == pytest.approx(0.5, abs=1e-9) and b[2] == pytest.approx(0.2)
+
+@pytest.mark.parametrize("deg", [-30.0, 30.0])
+def test_turned_stance_turns_the_bottle(deg):
+    ref = tuple(REF_ROOT)
+    st = (ref[0], ref[1], ref[2] + np.radians(deg))
+    s = seen_from(st, (0.6, 0.1, 0.2), ref)
+    assert s[2] == pytest.approx(0.2 - np.radians(deg))  # bottle_yaw_ref + ref_yaw - stance_yaw
+    assert np.hypot(*(s[:2] - ref[:2])) == pytest.approx(np.hypot(0.6 - ref[0], 0.1 - ref[1]))  # distance kept
 
 def test_rank_prefers_the_source_like_view():
     srcs = [SimpleNamespace(xy_ref=np.array([0.40, 0.0]))]
     near = (REF_ROOT[0] + 0.20, REF_ROOT[1], REF_ROOT[2])  # bottle at 0.6 seen at 0.4: matches the source
     assert list(rank(np.array([REF_ROOT, near]), (0.6, 0.0), srcs)) == [1, 0]
 
-def test_visible_rejects_points_behind_or_outside():
+def test_in_fov_rejects_points_behind_or_outside():
     T = np.eye(4)
-    assert visible(T, [_ahead(1.0)]) and not visible(T, [_ahead(-1.0)]) and not visible(T, [_ahead(1.0, side=5.0)])
+    assert in_fov(T, [_ahead(1.0)]) and not in_fov(T, [_ahead(-1.0)]) and not in_fov(T, [_ahead(1.0, side=5.0)])
 
 def test_frame_torso_moves_with_the_waist(ik):
     q = DEFAULT_Q29.copy(); a = ik.frame(q, "torso_link"); q[12] += 0.3  # waist yaw
@@ -176,20 +198,30 @@ git commit -m "g1 arena WS4: stance candidates, footprint and head-camera checks
 - Consumes: Task 1; `ws3_core.build_plan`, `ws3_core.autodata_fns`, `ws3_core.load_sources`, `ws3_core.planar`,
   `G1IK.solve(..., stream=True)`, `G1IK.fk`.
 - Produces:
-  - `SETTLED_Q29`: `q43[0, :29]` of `/eval/ws3_d1/trial_000.npz` rounded to 4 decimals (the arm pose at placement):
-    `(-0.312, 0.0, 0.0, 0.669, -0.363, 0.0, -0.312, 0.0, 0.0, 0.669, -0.363, 0.0, 0.0049, -0.0064, -0.0046, 0.1969,
-    0.1959, 0.0008, 0.5936, -0.017, -0.0093, -0.0276, 0.2061, -0.1999, 0.005, 0.605, 0.002, -0.0012, 0.0139)`.
-  - `N_IK = 8`, `REACH_STRIDE = 5`.
-  - `reach(plan, ik) -> tuple[bool, np.ndarray | None]`: streamed IK over plan rows `0..lift_end` with stride
-    REACH_STRIDE plus rows `pre`, `close`, `lift_end`, from `SETTLED_Q29`; every solve must meet G1IK's success
-    (5 mm / 0.05 rad). Returns (ok, q at row `pre`). Targets go to the pelvis frame of the reference robot
-    (pelvis at `(REF_ROOT[0], REF_ROOT[1], PELVIS_Z)`, yaw `REF_ROOT[2]`).
+  - Initialisation as in the executor: IK starts from `DEFAULT_Q29`; the plan's start wrists are
+    `fk(DEFAULT_Q29)` placed at the reference pelvis (the robot settles on `DEFAULT_Q29`; WS3 measures them at
+    placement).
+  - `N_IK = 8`, `REACH_STRIDE = 5`, `MAX_DQ` from `ws3_exec` (0.25 rad).
+  - `reach(plan, ik, stride) -> tuple[bool, np.ndarray | None, int | None]`: streamed IK (`stream=True`) over plan
+    rows `0..lift_end` with the given stride, always including rows `pre`, `close − 1`, `close` and `lift_end`, from
+    `DEFAULT_Q29`. Every solve must meet G1IK's success (5 mm / 0.05 rad); with `stride == 1` a joint step above
+    MAX_DQ also fails (the executor counts it as an IK miss). Returns (ok, q at row `pre`, first failing row). Targets
+    go to the pelvis frame of the reference robot (pelvis at `(REF_ROOT[0], REF_ROOT[1], PELVIS_Z)`, yaw
+    `REF_ROOT[2]`).
+  - Screening uses `stride=REACH_STRIDE`; the first candidate that passes screening and FOV is re-checked with
+    `stride=1` before it is accepted; a failed re-check moves on to the next candidate (counted in N_IK).
+  - What the checker does not model (stated in the report): the executor's feedback corrections (palm and height
+    stops) and SONIC tracking. A passing check means the open-loop plan is reachable, not that the executed joint path
+    matches.
   - `choose(bottle_xy, bottle_yaw, srcs, fns, ik, rng) -> dict`: candidates → `footprint_clear` → `rank` → for the
     first N_IK in rank order: source = `fns.select(srcs, bottle_pose_seen, rng)`, `build_plan(..., root=planar(REF))`,
-    `reach`, then `visible` of the bottle centre and top centre from the head camera at the `pre` solution. Returns
-    `{"stance": [x, y, yaw] | None, "source": name | None, "reason": "ok" | "no_clear" | "no_reach" | "not_visible",
-    "n_clear": int, "n_tried": int}`. The reason of a failed placement is the last check that the best candidate
-    failed.
+    `reach(stride=REACH_STRIDE)`, `in_fov` of the bottle centre and top centre from the head camera at the `pre`
+    solution, then `reach(stride=1)`. The bottle pose given to `fns.select` and `build_plan` is the full
+    `seen_from(stance, (x, y, yaw))` pose at the table-top height. Returns
+    `{"stance": [x, y, yaw] | None, "source": name | None, "reason": "ok" | "no_clear" | "no_reach" | "not_in_fov"
+    | "no_reach_stride1", "n_clear": int, "n_tried": int, "fail_row": int | None}`. The reason of a failed placement
+    is the check the best-ranked candidate failed, and the row records that the search covered N_CAND candidates
+    and N_IK reach tries ("no stance within the searched candidates", not "no stance exists").
   - `write_stances(srcs, out: Path, seed: int, trials: list[int], choose_fn) -> None` (`choose_fn(bottle_xy,
     bottle_yaw, rng)`, `choose` with `srcs, fns, ik` bound) and the CLI
     `python ws4_stance.py stances SOURCES_H5 OUT_JSONL --seed 0 --trials 50` around it: per trial
@@ -200,8 +232,23 @@ git commit -m "g1 arena WS4: stance candidates, footprint and head-camera checks
 
 ```python
 def test_reach_fails_far_and_passes_near(ik, plan_at):
-    assert not reach(plan_at(0.75), ik)[0]   # WS3 D1 trial 9 region: all ik failures were past x 0.65
-    assert reach(plan_at(0.40), ik)[0]
+    assert not reach(plan_at(0.75), ik, REACH_STRIDE)[0]   # WS3 D1 trial 9 region: all ik failures were past x 0.65
+    assert reach(plan_at(0.40), ik, 1)[0]
+
+def test_reach_always_checks_the_stop_rows(ik, plan_at, monkeypatch):
+    plan = plan_at(0.40)
+    rows = []
+    monkeypatch.setattr(ik, "solve", _recording_solve(ik.solve, rows))
+    reach(plan, ik, REACH_STRIDE)
+    assert {plan.pre, plan.close - 1, plan.close, plan.lift_end} <= set(rows)
+
+@pytest.mark.parametrize("deg", [-30.0, 30.0])
+def test_wrist_targets_follow_the_turned_bottle(deg, plan_at_pose):
+    # the pre-grasp wrist target in the bottle frame is the same whatever the stance yaw
+    a = plan_at_pose((0.45, 0.0, 0.0))
+    b = plan_at_pose((0.45, 0.0, np.radians(deg)))
+    rel = lambda p, yaw: np.linalg.inv(_bottle_T(0.45, 0.0, yaw)) @ p.right[p.pre]
+    assert np.allclose(rel(a, 0.0), rel(b, np.radians(deg)), atol=1e-6)
 
 def test_choose_reports_no_stance_for_an_unreachable_bottle(ik, srcs_fns):
     out = choose((10.0, 0.0), 0.0, *srcs_fns, ik, np.random.default_rng(0))
@@ -219,16 +266,19 @@ def test_stances_rows_keep_the_ws3_placement(tmp_path):
         (0, [0.4228, -0.1605], 4.109), (9, [0.7482, -0.0964], 2.013)]
 ```
 
-(`plan_at(x)` builds a WS3 plan for a source demo moved to bottle x with the doubles of `test_g1_arena_ws3.py`;
-needs pinocchio — skip without it.)
+(`plan_at(x)` and `plan_at_pose((x, y, yaw))` build a WS3 plan for a source demo moved to that bottle pose with the
+real AutoData transform when importable, else the doubles of `test_g1_arena_ws3.py`; `_recording_solve` wraps
+`solve` and records the row index the caller passes through a contextvar or a row counter; needs pinocchio — skip
+without it.)
 
 - [ ] **Step 2: Run to verify they fail.** Expected: FAIL (`reach`, `choose` not defined).
 - [ ] **Step 3: Implement** `reach`, `choose`, the `stances` CLI.
 - [ ] **Step 4: Run the tests.** Expected: PASS; arena set all pass.
 - [ ] **Step 5: Offline run in the container** (no GPU; the `check_plans` command of WS3 with
   `python /code/arena_sonic/ws4_stance.py stances /eval/ws2_record/bottle_right.hdf5 /eval/ws4_d1/stances.jsonl --seed 0 --trials 50`).
-  Expected: 50 rows; `xy_ref`/`yaw_deg` equal `/eval/ws3_d1/trials.jsonl` per trial; counts per reason printed. A
-  trial with x_ref ≤ 0.55 that has no stance is a bug to debug before Task 3.
+  Expected: 50 rows; `xy_ref`/`yaw_deg` equal `/eval/ws3_d1/trials.jsonl` per trial; counts per reason printed;
+  stance coverage reported (accepted / 50). A trial with x_ref ≤ 0.55 that has no stance is a bug to debug before
+  Task 3.
 - [ ] **Step 6: Commit**
 
 ```bash
@@ -250,10 +300,12 @@ git commit -m "g1 arena WS4: IK reach over the WS3 plan, stance chooser, stances
     reference-world point to the robot as if the robot stood at `stance` (replace `ref_root` by `stance` in its
     relative step). `place_case` keeps the case at the reference robot's table (`edge = self.ref_root[0] + 0.08 +
     GAP_M`) and places it with `from_ref`, so the case moves with the stance exactly like the bottle.
-  - `run --stances PATH`: per trial, the row with that trial number. `stance is None` → no simulation; write a
+  - `run --stances PATH [--ws3 WS3_TRIALS_JSONL]`: per trial, the row with that trial number; the run refuses a row
+    whose `xy_ref`/`yaw_deg` differ from the sampled placement. `stance is None` → no simulation; write a
     `trials.jsonl` row with `outcome "no_stance"`, `verdict "no_attach"`, `verdict_no_line "no_attach"`,
     `cause "no_stance"` and the placement. Otherwise set `sim.stance`, use the row's `source` (no `fns.select`
-    call), and run the trial as in WS3. Every row gets `"stance"` and `"stance_reason"`.
+    call), and run the trial as in WS3. Every row gets `"stance"`, `"stance_reason"` and `"ws3_source"` (from the
+    WS3 row of that trial when `--ws3` is given).
   - `cause_of("no_stance", ...) == "no_stance"`.
 
 - [ ] **Step 1: Write the failing tests**
@@ -280,6 +332,18 @@ def test_no_stance_counts_as_failure():
     s = summarize(rows)["D1"]
     assert s["n"] == 2 and s["ok"] == 1 and s["ok_no_line"] == 1 and s["causes"]["no_stance"] == 1
 
+@pytest.mark.parametrize("deg", [-30.0, 30.0])
+def test_checker_and_sim_agree_on_turned_stance(deg):
+    # robot settled slightly off the reference root, as in the sim
+    sim = _sim_stub(root=(REF_ROOT[0] + 0.004, REF_ROOT[1] - 0.003, REF_ROOT[2] + np.radians(0.5)))
+    st = (REF_ROOT[0] + 0.05, REF_ROOT[1] + 0.08, REF_ROOT[2] + np.radians(deg))
+    sim.stance = st
+    for pose in [(0.6, 0.1, 0.2), (case_rect_ref()[0] + CASE[0] / 2, REF_ROOT[1], 0.0)]:  # bottle, case
+        xy, dyaw = sim.from_ref(pose[:2])
+        got = _relative_to_root(sim.root_pose2d(), (xy[0], xy[1], pose[2] + dyaw))  # what the sim robot sees
+        want = _relative_to_root(REF_ROOT, seen_from(st, pose))                       # what the checker used
+        assert np.allclose(got, want, atol=1e-9)
+
 def test_run_uses_the_checked_source():
     srcs = [SimpleNamespace(name="demo_0"), SimpleNamespace(name="demo_7")]
     fns = SimpleNamespace(select=lambda *a: pytest.fail("select must not run with a stance row"))
@@ -298,9 +362,12 @@ patched. `ws3_gen.pick_source(row, srcs, fns, bottle, rng) -> int` is the source
   --first T --trials 1 --seed 0 --out /eval/ws4_smoke` for T = 9 (WS3 `ik`), 49 (WS3 `tracking`) and 0 (WS3
   `grasp`), then `replay` of one finished trial.
   Expected: each finished row has a cause; the bottle in the robot frame at placement equals the checker's
-  `bottle_seen_from` within 1 cm (log the root and bottle poses, as WS3 does); the replay passes
+  `seen_from` within 1 cm and 1 deg (from the logged root and bottle poses, as WS3 logs them); the replay passes
   (`labels_identical`, `weld_identical`).
-- [ ] **Step 6: Commit**
+- [ ] **Step 6: Stop for review.** Report the offline stance results (coverage, reasons, stance spread) and the
+  smoke results, with a fresh whole-branch reviewer's findings. The Task 4 gate run starts only after the user's
+  review.
+- [ ] **Step 7: Commit** (before Step 6's report)
 
 ```bash
 git add examples/g1_dex3_training/arena_sonic/handover_trials.py examples/g1_dex3_training/arena_sonic/ws3_gen.py tests/datasets/test_g1_arena_ws4.py
@@ -315,11 +382,11 @@ git commit -m "g1 arena WS4: teleport stance (case and bottle placed relative to
 - Test: `tests/datasets/test_g1_arena_ws4.py`
 
 **Interfaces:**
-- Produces: `paired(ws3_rows, ws4_rows, metric="cause") -> dict` with `n`, `both_ok`, `ws4_only`, `ws3_only`,
+- Produces: `paired(ws3_rows, ws4_rows, metric="cause", trials=range(50)) -> dict` with `n`, `both_ok`, `ws4_only`, `ws3_only`,
   `neither`, `p_exact` (two-sided exact McNemar on the discordant pairs: `min(1, 2 * sum(C(b+c, k) for k <=
   min(b, c)) / 2**(b+c))`; 1.0 when b + c = 0). `metric="no_line"` judges ok by
-  `cause_of(outcome, verdict_no_line) == "ok"`. Rows pair by `trial` (last row per trial, as `summarize`); a trial
-  missing on either side is an error. CLI `python ws4_stance.py compare WS3_DIR WS4_DIR` prints both metrics and the
+  `cause_of(outcome, verdict_no_line) == "ok"`. Rows pair by `trial` (last row per trial, as `summarize`). The trials
+  must be exactly `trials` (0–49 for the gate) on both sides with equal `xy_ref` and `yaw_deg`; anything else is a `ValueError`. CLI `python ws4_stance.py compare WS3_DIR WS4_DIR` prints both metrics and the
   per-x-band split of `summarize`.
 
 - [ ] **Step 1: Write the failing tests**
@@ -328,14 +395,23 @@ git commit -m "g1 arena WS4: teleport stance (case and bottle placed relative to
 def test_paired_counts_every_trial():
     ws3 = [_row(t, "ik") for t in range(10)]
     ws4 = [_row(t, "ok") for t in range(8)] + [_row(8, "no_stance"), _row(9, "ik")]
-    p = paired(ws3, ws4)
+    p = paired(ws3, ws4, trials=range(10))
     assert (p["n"], p["both_ok"], p["ws4_only"], p["ws3_only"], p["neither"]) == (10, 0, 8, 0, 2)
     assert p["p_exact"] == pytest.approx(2 / 2**8)
 
 def test_paired_refuses_a_missing_trial():
     with pytest.raises(ValueError):
-        paired([_row(0, "ok"), _row(1, "ok")], [_row(0, "ok")])
+        paired([_row(0, "ok"), _row(1, "ok")], [_row(0, "ok")], trials=[0, 1])
+
+def test_paired_refuses_a_moved_placement():
+    a, b = _row(0, "ok"), _row(0, "ok")
+    b["xy_ref"] = [b["xy_ref"][0] + 0.01, b["xy_ref"][1]]
+    with pytest.raises(ValueError):
+        paired([a], [b], trials=[0])
 ```
+
+(`_row(trial, cause)` gives a row with `trial`, `cause`, `outcome`, `verdict_no_line` and a fixed `xy_ref`/`yaw_deg`
+per trial.)
 
 - [ ] **Step 2: Run to verify they fail.** Expected: FAIL (`paired` not defined).
 - [ ] **Step 3: Implement** `paired` and `compare`.
@@ -345,13 +421,26 @@ def test_paired_refuses_a_missing_trial():
   Expected: 50 rows (no_stance rows included); every cause in {ok, ik, tracking, grasp, lift_shortfall, release, sim,
   no_stance}; replays pass.
 - [ ] **Step 6: Write the report** ("WS4 result", same style as "WS3 result"):
-  - per placement: stance or no_stance with reason, and both outcomes;
+  - per placement: stance or no_stance with reason (within the searched candidates), both sources and both outcomes;
   - the 2x2 paired table and `p_exact` for both metrics; WS4 D1 rates over all 50 next to WS3 D1 (16/50, 32/50) and
     WS3 D0 (27/50, 47/50);
   - the checker's prediction: among accepted stances, the count of `ik` and `tracking` failures;
   - stance distribution (gap, lateral offset, yaw) and reasons for no_stance.
-  - Gate: among accepted stances, `ik` ≤ 1 and `ik + tracking` ≤ 3 of 50 (the checker predicts reach; WS3 D0 had 1
-    tracking). The next step (WS5 or a checker change) is decided with the user.
+  - Gate (fixed before the run, review 2026-12-14):
+
+    | measure | threshold |
+    |---|---|
+    | stance coverage (accepted / 50) | ≥ 40/50 |
+    | `ik` failures among accepted stances | ≤ 1 |
+    | `ik` + `tracking` among accepted stances | ≤ 3 |
+    | `ok_no_line` among accepted stances | ≥ 80 % |
+    | `ok` (6 cm) over all 50 | reported next to WS3's 16/50 |
+    | `ok_no_line` over all 50 | reported next to WS3's 32/50 |
+
+  - Transitions: how many of WS3's 11 `ik` placements WS4 recovers, and how many of WS3's 16 `ok` it loses; each row
+    with `ws3_source` and `source`. The comparison is the combined effect of stance and source selection.
+  - The camera check is reported as camera FOV inclusion; occlusion is unverified.
+  - The next step (WS5 or a checker change) is decided with the user.
   - Master plan WS4 line: `[x]` with the two rates and the paired result, as for WS3.
 - [ ] **Step 7: Commit**
 
