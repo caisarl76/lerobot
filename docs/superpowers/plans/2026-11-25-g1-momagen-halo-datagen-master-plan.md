@@ -187,6 +187,9 @@ object-frame replay).
       gravity, sent token and sent Dex3 targets (the `sonic78` label, not the decoded token), phase and subtask labels; per episode: stance, scene and source-demo ids.
       LeRobot export with GR00T `unitree_g1_sonic` keys. Visual DR: HALO `cam_fx` sensor effects + Isaac lighting /
       material / camera-extrinsics jitter (VIRAL ranges). Gate: dataset loads in GR00T's loader; videos reviewed.
+      Open data-quality issue (from WS3, 2026-12-11): WS3 demos hold still for 9–12 s while the palm is corrected.
+      Keep the hold frames until a cut is validated against SONIC's temporal alignment (the stored labels lag the
+      sent commands by 46 ticks). far_attach demos are kept for data-quality experiments, outside the primary set.
 
 - [ ] **WS8. Integration and scale.** Full episodes (approach + manipulation), sharding, throughput on RTX 3060 / 5080,
       dataset statistics; then the co-training experiment with real teleop data.

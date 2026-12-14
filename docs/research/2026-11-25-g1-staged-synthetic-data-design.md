@@ -508,8 +508,11 @@ every attach). `record` keeps the same 23 episodes.
 - D0: bottle within ±15 cm and ±15 deg of the source spot. D1: anywhere on the table top (x 0.32–0.75 m forward of the
   robot's reference root).
 
-**Result.** The 6 cm attach line is the WS2 verdict: the palm must be within 6 cm of the bottle when the weld starts
-(user, 2026-12-11: keep it and also report the rate without it).
+**Result.** The primary metric is the fixed 6 cm attach line of the WS2 verdict: the palm must be within 6 cm of the
+bottle when the weld starts. The unrestricted assisted rate (same verdict without the line) is reported next to it
+(user, 2026-12-11 and 2026-12-14). `ws3_summary.json` holds both (`ok`, `ok_no_line`); each `trials.jsonl` row
+holds both verdicts (`verdict`, `verdict_no_line`). A rerun appends rows; the summary counts only the last row per
+trial.
 
 | mode | ok (6 cm line) | ok without the 6 cm line | MoMaGen D0 |
 |---|---|---|---|
@@ -528,8 +531,11 @@ percentage points).
 
 - **far_attach is a line effect, not a missed grasp.** Every far_attach trial lifted and released the bottle; with
   the line removed, all 36 become ok. Attach distance p10/p50/p90: D0 5.71/5.92/6.48 cm (47 trials), D1
-  5.71/6.01/6.45 cm (34). The sources themselves attach at 5.68–6.00 cm, so the line sits at the sources' own
-  median, and 1–3 cm of run-to-run spread at contact (WS2) moves a grasp across it.
+  5.71/6.01/6.45 cm (34). The 23 sources attach at 5.68–6.00 cm (median 5.89 cm), so the line sits at
+  the sources' maximum. D0's median is 0.03 cm above the sources', and 1–3 cm of run-to-run spread at contact (WS2)
+  moves a grasp across the line.
+- The far_attach demos are kept (`ws3_d0`, `ws3_d1` npz files) for later data-quality experiments; they are not
+  training data under the primary metric.
 - **ik (D1, 11):** all at x > 0.65 m. The arm cannot reach there from the fixed stance. This is WS4's job (stance).
 - **tracking (D0 1, D1 5):** 4 of the 6 at x 0.54–0.58 m, near the reach edge; the palm stayed 1.5–3.4 cm off after the
   last correction stop.
@@ -549,7 +555,10 @@ Success by distance (ok / trials, then ok without the line):
 - At the close stop: first error median 1.05 cm (D0) and 1.09 cm (D1); final 0.87 and 0.94 cm.
 - Lift-gate corrections were needed in 29 of 47 finished D0 trials and 21 of 32 D1 trials. The gate is marginal: most
   lifts reach 5 cm only after a height correction.
-- Hold ticks (stopped while the stream runs) p50/p90: D0 448/562, D1 438/583 (9–12 s at 50 Hz). No IK misses in D0;
+- Hold ticks (stopped while the stream runs) p50/p90: D0 448/562, D1 438/583 (9–12 s at 50 Hz). This is a WS7
+  training-data quality issue: a policy trained on these demos learns long pauses before the grasp. The hold frames
+  stay in the demos until removing them is validated against SONIC's temporal alignment (the stored tokens and hands
+  lag the sent commands by 46 ticks, so a cut moves label rows relative to the observations). No IK misses in D0;
   81 in D1, all in the 11 `ik` trials.
 - Largest joint step per tick: median 0.08 rad over the trials, at most 0.22 rad (limit 0.25).
 - `case_clear_min_cm` (closest palm to the case top, diagnostic only) p5/p50: D0 2.6/5.9 cm, D1 2.8/6.4 cm. The closest

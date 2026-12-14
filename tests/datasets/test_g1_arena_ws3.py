@@ -469,3 +469,32 @@ def test_received_row_is_a_copy():
     row = received_row(buf)
     buf[0, 0] = 1.0  # the action manager reuses its buffer every step
     assert row[0] == 0.0
+
+
+def test_summarize_counts_a_rerun_trial_once():
+    first = {"mode": "D0", "trial": 3, "cause": "ik", "verdict": "no_attach", "xy_ref": [0.5, 0]}
+    rerun = {"mode": "D0", "trial": 3, "cause": "ok", "verdict": "ok", "xy_ref": [0.5, 0]}
+    other = {"mode": "D0", "trial": 4, "cause": "grasp", "verdict": "far_attach", "xy_ref": [0.3, 0]}
+    s = summarize(
+        [first, other, rerun]
+    )  # trials.jsonl appends: the last row of a trial is the one its npz holds
+    assert s["D0"]["n"] == 2 and s["D0"]["ok"] == 1 and s["D0"]["causes"] == {"ok": 1, "grasp": 1}
+
+
+def test_summarize_reports_the_rate_without_the_attach_line():
+    rows = [
+        {"mode": "D0", "trial": 0, "outcome": "done", "cause": "ok", "verdict": "ok", "verdict_no_line": "ok",
+         "xy_ref": [0.3, 0]},
+        {"mode": "D0", "trial": 1, "outcome": "done", "cause": "grasp", "verdict": "far_attach",
+         "verdict_no_line": "ok", "xy_ref": [0.3, 0]},
+        {"mode": "D0", "trial": 2, "outcome": "done", "cause": "grasp", "verdict": "far_attach",
+         "verdict_no_line": "no_lift", "xy_ref": [0.3, 0]},
+        {"mode": "D0", "trial": 3, "outcome": "ik", "cause": "ik", "verdict": "no_attach",
+         "verdict_no_line": "no_attach", "xy_ref": [0.7, 0]},
+    ]  # fmt: skip
+    s = summarize(rows)["D0"]
+    assert s["ok"] == 1 and s["ok_no_line"] == 2 and s["rate_no_line"] == 0.5
+    assert (
+        summarize([{k: v for k, v in r.items() if k != "verdict_no_line"} for r in rows])["D0"]["ok_no_line"]
+        is None
+    )

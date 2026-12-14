@@ -136,6 +136,9 @@ def case_clear_min_cm(palms, case_pose, case_xy, top_z: float) -> float | None:
 
 
 def summarize(rows: list[dict]) -> dict:
+    """Per mode. A rerun appends to trials.jsonl and overwrites the trial's npz, so the last row per (mode, trial)
+    counts. ok_no_line: assisted successes without the 6 cm attach line (secondary metric; None for older rows)."""
+    rows = list({(r["mode"], r.get("trial", i)): r for i, r in enumerate(rows)}.values())
     out = {}
     for mode in sorted({r["mode"] for r in rows}):
         rs = [r for r in rows if r["mode"] == mode]
@@ -146,7 +149,11 @@ def summarize(rows: list[dict]) -> dict:
             verdicts[r["verdict"]] = verdicts.get(r["verdict"], 0) + 1
         near = [r["xy_ref"][0] <= X_BAND_M for r in rs]
         clear = [r["case_clear_min_cm"] for r in rs if r.get("case_clear_min_cm") is not None]
-        out[mode] = {"n": len(rs), "ok": sum(ok), "rate": round(sum(ok) / len(rs), 4), "causes": causes, "verdicts": verdicts,
+        nl = None
+        if all("verdict_no_line" in r for r in rs):
+            nl = sum(cause_of(r["outcome"], r["verdict_no_line"]) == "ok" for r in rs)
+        out[mode] = {"n": len(rs), "ok": sum(ok), "rate": round(sum(ok) / len(rs), 4), "ok_no_line": nl,
+                     "rate_no_line": None if nl is None else round(nl / len(rs), 4), "causes": causes, "verdicts": verdicts,
                      "by_x": {"x<=0.40": [sum(o for o, n in zip(ok, near, strict=True) if n), sum(near)],
                               "x>0.40": [sum(o for o, n in zip(ok, near, strict=True) if not n), len(rs) - sum(near)]},
                      "case_clear_min_cm": [float(np.percentile(clear, 5)), float(np.percentile(clear, 50))]
@@ -295,9 +302,12 @@ def run(argv) -> None:
             np.savez_compressed(npz, **{kk: np.asarray(v) for kk, v in rec.items()},
                                 label78_all=np.asarray(robot.label78_all), info=json.dumps(info))  # fmt: skip
             v = record_verdict(npz, isc.TABLE_TOP_Z, isc.BOTTLE_R, isc.BOTTLE_H)
+            v_no_line = record_verdict(
+                npz, isc.TABLE_TOP_Z, isc.BOTTLE_R, isc.BOTTLE_H, far_attach_m=float("inf")
+            )
             row = {"trial": trial, "mode": args.mode, "xy_ref": [round(x, 4), round(y, 4)],
                    "yaw_deg": info["yaw_deg"], "source": srcs[k].name, "outcome": res["outcome"],
-                   "verdict": v["verdict"], "cause": cause_of(res["outcome"], v["verdict"]), "stop": res["stop"],
+                   "verdict": v["verdict"], "verdict_no_line": v_no_line["verdict"], "cause": cause_of(res["outcome"], v["verdict"]), "stop": res["stop"],
                    "corr_cm": res["corr_cm"], "ik_miss": res["ik_miss"], "hold_ticks": res["hold_ticks"],
                    "case_clear_min_cm": case_clear_min_cm(np.asarray(rec["palm"])[:, 1], case7, isc.CASE[:2],
                                                           isc.TABLE_TOP_Z), "verdict_detail": v}  # fmt: skip
