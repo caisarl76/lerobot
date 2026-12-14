@@ -24,9 +24,11 @@ from ws4_stance import (  # noqa: E402
     PELVIS_Z,
     REACH_STRIDE,
     TORSO_FRONT_M,
+    VIA_Z,
     YAW_MAX_DEG,
     bottle_pose_seen,
     candidates,
+    case_clear,
     case_rect_ref,
     choose,
     footprint_clear,
@@ -361,3 +363,53 @@ def test_start_pose_is_tucked_only_with_stances():
     from ws3_gen import start_pose
 
     assert np.allclose(start_pose(True), TUCK_Q29) and np.allclose(start_pose(False), DEFAULT_Q29)
+
+
+# ---- Task 3c: approach over the near edge
+def _toy_source():
+    t = 120
+    right = np.stack([_pose4(0.20 + 0.002 * k, -0.15, 0.80 + 0.002 * k) for k in range(t)])
+    left = np.stack([_pose4(0.20, 0.20 + 0.001 * k, 0.80) for k in range(t)])
+    return Source(name="demo_t", right=right, left=left, bottle=np.repeat(_pose4(0.40, -0.10, BOTTLE_Z)[None], t, 0),
+                  hands=np.zeros((t, 14)), term=100, pre=60, close=80, xy_ref=np.array([0.40, -0.10]),
+                  root=_pose4(*REF_ROOT[:2], PELVIS_Z, REF_ROOT[2]))  # fmt: skip
+
+
+def test_tucked_plan_lifts_then_reaches_the_pre_grasp():
+    from ws3_core import N_LIFT, N_REACH, build_plan_tucked
+
+    src = _toy_source()
+    cur_r, cur_l = _pose4(0.05, -0.15, 0.60), _pose4(0.05, 0.15, 0.60)
+    bottle = _pose4(0.45, -0.10, BOTTLE_Z, 0.2)
+    p = build_plan_tucked(src, bottle, cur_r, cur_l, FNS, root=src.root, via_z=VIA_Z)
+    assert p.pre == N_LIFT + N_REACH + 1
+    lift = p.right[: N_LIFT + 1]
+    assert np.allclose(lift[:, :2, 3], cur_r[:2, 3]) and lift[-1, 2, 3] == pytest.approx(VIA_Z)
+    assert np.all(np.diff(lift[:, 2, 3]) > 0)  # straight up, behind the near face
+    want = FNS.transform(src.right[: src.term + 1], src.bottle[0], bottle)[src.pre]
+    assert np.allclose(p.right[p.pre], want)
+    assert (p.close - p.pre, p.lift_end - p.pre) == (src.close - src.pre, src.term - src.pre)
+    assert np.allclose(p.left, cur_l) and len(p.right) == len(p.left) == len(p.hands)
+
+
+def _flat_plan(n=300, pre=150, lift_end=220):
+    return SimpleNamespace(right=np.zeros((n, 4, 4)), pre=pre, close=pre + 10, lift_end=lift_end)
+
+
+def test_case_clear_flags_a_hand_inside_the_case():
+    x0, x1, y0, y1 = case_rect_ref()
+    inside = np.array(
+        [[(x0 + x1) / 2 - REF_ROOT[0], (y0 + y1) / 2 - REF_ROOT[1], 0.0]]
+    )  # pelvis frame, z low
+    qs = {r: np.zeros(29) for r in (10, 100, 160)}
+    ok, row = case_clear(_flat_plan(), qs, lambda q: inside, tuple(REF_ROOT))
+    assert not ok and row == 10
+
+
+def test_case_clear_ignores_the_contact_window():
+    x0, x1, y0, y1 = case_rect_ref()
+    inside = np.array([[(x0 + x1) / 2 - REF_ROOT[0], (y0 + y1) / 2 - REF_ROOT[1], 0.0]])
+    behind = np.array([[0.0, 0.0, 0.0]])
+    qs = {10: np.zeros(29), 160: np.ones(29), 250: np.zeros(29)}
+    ok, row = case_clear(_flat_plan(), qs, lambda q: inside if q[0] == 1 else behind, tuple(REF_ROOT))
+    assert ok and row is None  # the only hit is at row 160, inside [pre, lift_end]

@@ -338,9 +338,18 @@ def run(argv) -> None:
             bottle = _mat(bottle7)
             k = args.source if args.mode == "source" else pick_source(srow, srcs, fns, bottle, rng)
             root7 = _pose7(sim, sim.robot)
-            plan = build_plan(
-                srcs[k], bottle, robot.wrist("right"), robot.wrist("left"), fns, root=planar(root7)
-            )
+            if (
+                args.stances
+            ):  # WS4: approach over the near edge from tucked arms (as the stance checker planned)
+                from ws3_core import build_plan_tucked
+                from ws4_stance import VIA_Z
+
+                plan = build_plan_tucked(srcs[k], bottle, robot.wrist("right"), robot.wrist("left"), fns,
+                                         root=planar(root7), via_z=VIA_Z)  # fmt: skip
+            else:
+                plan = build_plan(
+                    srcs[k], bottle, robot.wrist("right"), robot.wrist("left"), fns, root=planar(root7)
+                )
             res = execute(plan, robot, palm_off, q0=q_start)
             info = {"trial": trial, "mode": args.mode, "xy_ref": [x, y], "yaw_deg": round(float(np.degrees(yaw)), 3),
                     "source": srcs[k].name, "case_pose": case7, "bottle_pose": bottle7, "root_pose": root7,

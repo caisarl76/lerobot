@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 from handover_trials import GAP_M, REF_ROOT
-from ws3_core import CASE_TOP_REF, build_plan, planar, sample_placement
+from ws3_core import CASE_TOP_REF, build_plan_tucked, planar, sample_placement
 from ws3_exec import MAX_DQ
 
 GAP_MIN_M, GAP_MAX_M = 0.05, GAP_M  # torso front to the case's near edge
@@ -36,6 +36,8 @@ PELVIS_Z = 0.7674  # settled pelvis height at the placement (WS3 D1 logs)
 TABLE_TOP_Z, BOTTLE_H = 0.845, 0.155  # isaac_scene.TABLE_TOP_Z (CASE_TOP_Z default), BOTTLE_H
 BOTTLE_Z = TABLE_TOP_Z + BOTTLE_H / 2  # bottle centre (the pose WS3's plans transform against)
 N_IK, REACH_STRIDE = 8, 5
+VIA_Z = TABLE_TOP_Z + 0.15  # approach waypoint (wrist) above the case top; fingers hang below the wrist
+CASE_MARGIN_M = 0.03  # case_clear: frames below the top + this stay this far outside the footprint
 # the reference robot's pelvis (the frame the run solves in: WS3 fixes the placement pelvis)
 PELVIS_TF = planar(
     np.r_[REF_ROOT[0], REF_ROOT[1], PELVIS_Z, 0.0, 0.0, np.sin(REF_ROOT[2] / 2), np.cos(REF_ROOT[2] / 2)]
@@ -162,28 +164,58 @@ def start_wrists(ik) -> tuple[np.ndarray, np.ndarray]:
     return PELVIS_TF @ f["right"], PELVIS_TF @ f["left"]
 
 
-def reach_rows(plan, stride: int) -> list[int]:
-    """Plan rows 0..lift_end every `stride`, always with pre, close - 1, close and lift_end."""
-    rows = set(range(0, plan.lift_end + 1, stride)) | {plan.pre, plan.close - 1, plan.close, plan.lift_end}
-    return sorted(r for r in rows if 0 <= r <= plan.lift_end)
+def reach_rows(plan, stride: int, end: int | None = None) -> list[int]:
+    """Plan rows 0..end (default lift_end) every `stride`, always with pre, close - 1, close, lift_end and end."""
+    end = plan.lift_end if end is None else end
+    rows = set(range(0, end + 1, stride)) | {plan.pre, plan.close - 1, plan.close, plan.lift_end, end}
+    return sorted(r for r in rows if 0 <= r <= end)
 
 
-def reach(plan, ik, stride: int) -> tuple[bool, np.ndarray | None, int | None]:
+def reach(plan, ik, stride: int, end: int | None = None) -> tuple[bool, dict, int | None]:
     """Streamed IK from TUCK_Q29 (the executor's q0 in a --stances run) over reach_rows (both wrists, reference pelvis frame). Every solve must succeed
     (5 mm / 0.05 rad); at stride 1 a joint step above MAX_DQ also fails (the executor counts it as an IK miss).
-    Returns (ok, q at row pre, first failing row). Open loop: no palm or height corrections, no SONIC tracking."""
+    Returns (ok, {row: q29} of the solved rows, first failing row). Open loop: no palm or height corrections, no
+    SONIC tracking."""
     from g1_ik import TUCK_Q29
 
     inv = np.linalg.inv(PELVIS_TF)
-    q, q_pre = TUCK_Q29.copy(), None
-    for row in reach_rows(plan, stride):
+    q, qs = TUCK_Q29.copy(), {}
+    for row in reach_rows(plan, stride, end):
         new, _ = ik.solve({"right": inv @ plan.right[row], "left": inv @ plan.left[row]}, q, stream=True)
         if new is None or (stride == 1 and np.abs(new - q).max() > MAX_DQ):
-            return False, None, row
-        q = np.asarray(new, np.float64)
-        if row == plan.pre:
-            q_pre = q.copy()
-    return True, q_pre, None
+            return False, qs, row
+        q = qs[row] = np.asarray(new, np.float64)
+    return True, qs, None
+
+
+def arm_points(ik):
+    """q29 -> (N, 3) hand, wrist and elbow frame origins in the pelvis frame."""
+    ids = [i for i, f in enumerate(ik.model.frames) if any(k in f.name for k in ("hand", "wrist", "elbow"))]
+
+    def points(q29):
+        ik._pin.framesForwardKinematics(ik.model, ik.data, ik._red(q29))
+        return np.array([ik.data.oMf[i].translation for i in ids])
+
+    return points
+
+
+def case_clear(plan, qs, points_fn, stance) -> tuple[bool, int | None]:
+    """Every solved row outside the replayed contact window [pre, lift_end]: arm frames below the case top +
+    CASE_MARGIN_M stay CASE_MARGIN_M outside the case footprint (reference world, through the stance)."""
+    x0, x1, y0, y1 = case_rect_ref()
+    m = CASE_MARGIN_M
+    back = _tf(*stance) @ np.linalg.inv(_tf(*REF_ROOT))  # the reference robot's view -> reference world
+    for row in sorted(qs):
+        if plan.pre <= row <= plan.lift_end:
+            continue
+        pts = np.asarray(points_fn(qs[row]), np.float64)
+        p = (PELVIS_TF @ np.c_[pts, np.ones(len(pts))].T).T
+        low = p[:, 2] < TABLE_TOP_Z + m
+        xy = (back @ np.c_[p[:, :2], np.ones(len(p))].T).T[:, :2]
+        hit = low & (xy[:, 0] > x0 - m) & (xy[:, 0] < x1 + m) & (xy[:, 1] > y0 - m) & (xy[:, 1] < y1 + m)
+        if hit.any():
+            return False, row
+    return True, None
 
 
 def bottle_pose_seen(stance, bottle_xy, bottle_yaw) -> np.ndarray:
@@ -197,7 +229,8 @@ def bottle_pose_seen(stance, bottle_xy, bottle_yaw) -> np.ndarray:
 
 def choose(bottle_xy, bottle_yaw, srcs, fns, ik, rng) -> dict:
     """Candidates -> footprint -> rank -> for the first N_IK: source, plan, reach (stride REACH_STRIDE), camera FOV at
-    the pre-grasp solution, reach (stride 1). The first candidate passing all is the stance. A failed placement keeps
+    the pre-grasp solution, case clearance, reach (stride 1). The plan is build_plan_tucked (approach over the near
+    edge); IK runs to the plan's last row. The first candidate passing all is the stance. A failed placement keeps
     the reason of the best-ranked candidate; the search covered N_CAND candidates and N_IK reach tries."""
     cands = candidates(rng, bottle_xy)
     clear = cands[[footprint_clear(c) for c in cands]]
@@ -206,19 +239,24 @@ def choose(bottle_xy, bottle_yaw, srcs, fns, ik, rng) -> dict:
     if not len(clear):
         return out
     r0, l0 = start_wrists(ik)
+    pts = arm_points(ik)
     for n, i in enumerate(rank(clear, bottle_xy, srcs)[:N_IK]):
         st = clear[i]
         bottle = bottle_pose_seen(st, bottle_xy, bottle_yaw)
         k = fns.select(srcs, bottle, rng)
-        plan = build_plan(srcs[k], bottle, r0, l0, fns, root=PELVIS_TF)
-        ok, q_pre, row = reach(plan, ik, REACH_STRIDE)
+        plan = build_plan_tucked(srcs[k], bottle, r0, l0, fns, root=PELVIS_TF, via_z=VIA_Z)
+        last = len(plan.right) - 1
+        ok, qs, row = reach(plan, ik, REACH_STRIDE, end=last)
         reason = None if ok else "no_reach"
         if reason is None:
             top = bottle[:3, 3] + [0.0, 0.0, BOTTLE_H / 2]
-            if not in_fov(head_camera_pose(ik, q_pre, PELVIS_TF), [bottle[:3, 3], top]):
+            if not in_fov(head_camera_pose(ik, qs[plan.pre], PELVIS_TF), [bottle[:3, 3], top]):
                 reason = "not_in_fov"
         if reason is None:
-            ok, _, row = reach(plan, ik, 1)
+            ok, row = case_clear(plan, qs, pts, st)
+            reason = None if ok else "case_hit"
+        if reason is None:
+            ok, _, row = reach(plan, ik, 1, end=last)
             reason = None if ok else "no_reach_stride1"
         out["n_tried"] = n + 1
         if reason is None:

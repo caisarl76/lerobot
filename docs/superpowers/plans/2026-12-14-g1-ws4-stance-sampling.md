@@ -405,6 +405,34 @@ box, `test_reach_starts_from_the_tucked_pose`, `test_execute_starts_from_q0` (in
 replay. Expected: no spawn hit (first-tick joint speed < 1 rad/s, pelvis moves < 1 cm in the first second, no foot
 step > 2 cm during `hold_pre`); the bottle pose relative to the robot equals the checker's within 1 cm / 1 deg.
 
+### Task 3c: Approach over the near edge (smoke 2026-12-14, user decision "waypoint over the edge")
+
+Smoke after 3b: no spawn hit, but the replayed source approach (hand low in front of the body, then up over the table
+edge; moved with the bottle) scrapes the case edge at a close stance (trial 49: pelvis 12 cm, foot step 8 cm).
+
+**Interfaces:**
+- `ws3_core.build_plan_tucked(src, bottle, cur_right, cur_left, fns, root, via_z) -> Plan`: right arm =
+  `interp(cur, W1, N_LIFT)` (W1 = cur with z = via_z: straight up, behind the near face) + `interp(W1, rel[pre],
+  N_REACH)` + `rel[pre + 1:]` + carry as `build_plan` (robot-relative, `root @ inv(src.root)`). The source's rows
+  before `pre` are dropped (MoMaGen: free-space motion is planned, the contact segment is replayed). Left arm held at
+  `cur_left` for every row (the sources' left arm moves up to 18.5 cm in its low front pose). Hands: `src.hands[pre]`
+  over the approach rows. `pre = N_LIFT + N_REACH + 1`; `close`, `lift_end` shift with it. `N_LIFT = 50`,
+  `N_REACH = 100`.
+- `ws4_stance.VIA_Z = TABLE_TOP_Z + 0.15` (wrist; fingers hang below it). `CASE_MARGIN_M = 0.03`.
+- `ws4_stance.reach(plan, ik, stride, end=None) -> (ok, qs: dict[row, q29], fail_row)`; `end` defaults to
+  `lift_end`; `choose` solves to the plan's last row (carry rows included).
+- `ws4_stance.case_clear(plan, qs, ik, stance) -> (ok, row)`: for every solved row outside `[pre, lift_end]`, every
+  hand, wrist and elbow frame that is below `TABLE_TOP_Z + CASE_MARGIN_M` lies outside the case footprint grown by
+  CASE_MARGIN_M (checked in the reference world, through the stance). New reason `case_hit`.
+- `choose` and `ws3_gen run --stances` use `build_plan_tucked(..., via_z=VIA_Z)`; WS3 runs keep `build_plan`.
+
+**Tests (RED first):** `test_tucked_plan_lifts_then_reaches_the_pre_grasp` (rows 0..N_LIFT keep xy and end at via_z;
+`plan.right[plan.pre]` equals the transformed source row `pre`; left constant; close/lift_end offsets),
+`test_case_clear_flags_a_hand_inside_the_case`, `test_case_clear_ignores_the_contact_window`.
+
+**Run:** regenerate stances; smoke trials 49, 0, 39 and replay. Expected as Task 3b, now including no foot step
+> 2 cm during `hold_pre` and no palm within 2 cm of the case below its top outside the contact window.
+
 ### Task 4: Gate run, paired comparison and report
 
 **Files:**
