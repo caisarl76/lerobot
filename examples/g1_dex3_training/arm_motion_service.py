@@ -162,7 +162,7 @@ def handle(req, planner, encoder, allow_v_max: float, gate=None) -> dict:
             _arr(req["goal"], (14,), "goal"),
             table,
             takeover,
-            planner.Limits(**{**req["limits"], **planner.SIM_CAPS}),  # --sim-feet-tol: deploy sim only
+            planner.effective_limits(req["limits"]),  # --sim-feet-tol: deploy sim only
             held_token=_arr(req["held_token"], (64,), "held_token") if "held_token" in req else None,
             hold_token=_arr(req["hold_token"], (64,), "hold_token") if "hold_token" in req else None,
         )

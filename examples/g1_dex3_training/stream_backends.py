@@ -35,13 +35,31 @@ from pathlib import Path
 import numpy as np
 
 try:
-    from .arm_motion_planner import FIST_HANDS, PATH_FPS, Limits, RobotState, TableBox, Takeover, state_problems
+    from .arm_motion_planner import (
+        FIST_HANDS,
+        PATH_FPS,
+        Limits,
+        RobotState,
+        TableBox,
+        Takeover,
+        effective_limits,
+        state_problems,
+    )
     from .make_init_pose import load_init_pose
     from .sonic_targets import NOMINAL_BODY
     from .sonic_token_stream import ChunkResampler
     from .wbc_common import WAIST, pack_joint_message
 except ImportError:
-    from arm_motion_planner import FIST_HANDS, PATH_FPS, Limits, RobotState, TableBox, Takeover, state_problems
+    from arm_motion_planner import (
+        FIST_HANDS,
+        PATH_FPS,
+        Limits,
+        RobotState,
+        TableBox,
+        Takeover,
+        effective_limits,
+        state_problems,
+    )
     from make_init_pose import load_init_pose
     from sonic_targets import NOMINAL_BODY
     from sonic_token_stream import ChunkResampler
@@ -724,7 +742,7 @@ class SonicBackend:
             )
         except (KeyError, TypeError, ValueError) as e:
             return None, [f"bad state: {e!r}"]
-        return st, state_problems(st, Limits(), self.takeover)
+        return st, state_problems(st, effective_limits(), self.takeover)  # SIM_CAPS: deploy-sim harness only
 
     def _rpc(self, req: dict):
         """The plan RPC on a worker thread with its own client, while holding() streams the held command. Returns the

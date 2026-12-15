@@ -171,6 +171,11 @@ def table_problems(table: TableBox) -> list[str]:
 # ponytail: process-wide, set once by the service CLI; pass caps per call if two services ever share a process.
 SIM_CAPS: dict[str, float] = {}
 
+
+def effective_limits(raw: dict | None = None) -> Limits:
+    """The limits a check uses: the given (or default) values with SIM_CAPS on top (deploy sim only; empty for the robot)."""
+    return Limits(**{**(raw if raw is not None else dataclasses.asdict(Limits())), **SIM_CAPS})
+
 _POSITIVE = ("v_max", "a_max", "wall_s", "hold_s", "hand_path_s", "max_age_s", "hand_table_tol", "hand_floor")
 _AT_LEAST_DEFAULT = ("margin", "start_min", "body_min", "hold_s", "hand_path_s", "hand_floor")
 _AT_MOST_DEFAULT = (

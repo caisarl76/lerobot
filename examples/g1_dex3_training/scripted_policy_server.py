@@ -110,6 +110,13 @@ def stream(argv: list[str]) -> None:
     import stream_backends as sb
     from wbc_common import write_done
 
+    if "--sim-feet-tol" in argv:  # deploy sim: the streamer's own checks use the plan service's sim caps (user 12-14)
+        import arm_motion_planner as amp
+
+        i = argv.index("--sim-feet-tol")
+        m, deg, yaw = (float(x) for x in argv[i + 1].split(","))
+        amp.SIM_CAPS.update(feet_tol_m=m, feet_tol_deg=deg, takeover_yaw_deg=yaw)
+        argv = argv[:i] + argv[i + 2 :]
     gate = Path(argv[argv.index("--gate-dir") + 1])
     gate.mkdir(parents=True, exist_ok=True)
     out, lock, last = open(gate / "stream_log.jsonl", "a", buffering=1), threading.Lock(), [None]  # noqa: SIM115
