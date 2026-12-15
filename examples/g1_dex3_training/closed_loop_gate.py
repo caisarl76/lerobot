@@ -45,6 +45,12 @@ CORRECTIONS = 1  # correction passes per speed: pass 0 + pass 1 at full speed, t
 BACKSTOP_S = 37.0
 HALF_RETIME_S = 3.0  # s, predicted half_speed_result time (measured 1.5-1.7 s, a lift plan 2.5 s: 12-10)
 MISMATCH_M = 0.02  # m: an arm/hand geom this far from the measured pose at the warm-up end -> "sim mismatch"
+# Deploy sim only (arm_motion_service --sim-feet-tol, user 12-14): {"mismatch_m": m, "contacts": n}. After the NVIDIA
+# deploy in MuJoCo drifts (legs 0.11 rad off the take-over legs; the real G1 did not drift), the gate sim lifts a foot
+# corner from the measured pose (8 -> 6 contacts) and the arms drift 1.3-7.5 cm over the warm-up. With it, the start
+# may be that far off, and the judged ticks need min(8, max(n, contacts at the warm-up end)) contacts (a path may not
+# lose more). Empty for the robot.
+SIM_START: dict = {}
 DECODER_THREADS = 4
 
 
@@ -334,11 +340,16 @@ def gate_problems(r: Reached, limits) -> list[str]:
     per geom, the path's self floors (path_floors), 8 foot contacts, feet moved <= 1 cm, tilt < 5 deg, reached arm joint speed <= 1.5 rad/s
     over 0.1 s windows; and the warm-up end within MISMATCH_M of the measured pose. NaN fails."""
     out = []
-    if not r.mismatch[1] <= MISMATCH_M:
+    max_mismatch = SIM_START.get("mismatch_m", MISMATCH_M)
+    if not r.mismatch[1] <= max_mismatch:
         out.append(
             f"sim mismatch: {r.mismatch[0]} {r.mismatch[1] * 100:.1f} cm from the measured pose at the warm-up end "
-            f"(max {MISMATCH_M * 100:.0f} cm)"
+            f"(max {max_mismatch * 100:.0f} cm)"
         )
+    need = FOOT_CONTACTS
+    if "contacts" in SIM_START:
+        warm = r.floor_contacts[r.phase == "hold"]
+        need = min(FOOT_CONTACTS, max(SIM_START["contacts"], int(warm[-1]) if len(warm) else FOOT_CONTACTS))
     r = judged(r)
     if not len(r.t):
         return out + ["no ticks after the warm-up"]
@@ -357,9 +368,9 @@ def gate_problems(r: Reached, limits) -> list[str]:
         out.append(
             f"self-collision: {a} to {b} at {r.pairs[k, p] * 100:.2f} cm (floor {r.floors[p] * 100:.2f} cm) at {_when(r, k)}"
         )
-    if not r.floor_contacts.min() >= FOOT_CONTACTS:
+    if not r.floor_contacts.min() >= need:
         k = int(np.argmin(r.floor_contacts))
-        out.append(f"foot contacts: {r.floor_contacts[k]} at {_when(r, k)} (need {FOOT_CONTACTS})")
+        out.append(f"foot contacts: {r.floor_contacts[k]} at {_when(r, k)} (need {need})")
     if not r.feet_moved.max() <= FEET_MOVED_MAX:
         out.append(f"feet moved: {r.feet_moved.max() * 100:.2f} cm (max {FEET_MOVED_MAX * 100:.0f} cm)")
     if not r.tilt.max() < TILT_MAX_DEG:

@@ -4,6 +4,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import numpy as np
@@ -79,6 +80,22 @@ class GateProblemTests(unittest.TestCase):
             np.zeros(n), ["a", "b", "c"], [("x", "y"), ("u", "v")], np.array([0.01, 0.01]), {}, {},
         )  # fmt: skip
         return dataclasses.replace(r, **over)
+
+    def test_sim_start_loosens_only_the_start_check(self):
+        """User 12-14, deploy sim only: SIM_START allows a 6-contact, 8 cm-off start; a path may not lose more contacts."""
+        import closed_loop_gate as cg
+
+        phase = np.array(["hold"] * 10 + ["blend"] * 5 + ["segment"] * 5)
+        six = np.full(20, 6)
+        r = self.reached(phase=phase, floor_contacts=six, mismatch=("g", 0.05))
+        self.assertEqual(len(cg.gate_problems(r, Limits())), 2)  # mismatch and contacts, robot defaults
+        with mock.patch.object(cg, "SIM_START", {"mismatch_m": 0.08, "contacts": 6}):
+            self.assertEqual(cg.gate_problems(r, Limits()), [])
+            five = six.copy()
+            five[15] = 5
+            self.assertTrue(any("foot contacts: 5" in p for p in cg.gate_problems(self.reached(phase=phase, floor_contacts=five), Limits())))
+            eight_then_six = np.r_[np.full(10, 8), np.full(10, 6)]  # 8 at the start: the path keeps 8
+            self.assertTrue(cg.gate_problems(self.reached(phase=phase, floor_contacts=eight_then_six), Limits()))
 
     def test_nan_fails_closed(self):
         import closed_loop_gate as cg

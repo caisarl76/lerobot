@@ -230,7 +230,8 @@ if __name__ == "__main__":
         "--sim-feet-tol",
         metavar="M,DEG,YAW",
         help="NVIDIA deploy in MuJoCo only, never for the robot: feet_tol_m, feet_tol_deg and takeover_yaw_deg for every "
-        "request (the deploy sim turns the planted robot in place; the real G1 does not, user 12-14), e.g. 0.10,30,45",
+        "request (the deploy sim turns the planted robot in place; the real G1 does not, user 12-14), e.g. 0.10,30,45; "
+        "also the gate's start check: 8 cm mismatch and 6 foot contacts at the warm-up end (closed_loop_gate.SIM_START)",
     )
     a = ap.parse_args()
     if not 1.0 <= a.allow_v_max <= 2.0:
@@ -240,5 +241,8 @@ if __name__ == "__main__":
 
         m, deg, yaw = (float(x) for x in a.sim_feet_tol.split(","))
         planner.SIM_CAPS.update(feet_tol_m=m, feet_tol_deg=deg, takeover_yaw_deg=yaw)
-        print(f"DEPLOY SIM ONLY: feet and yaw limits {planner.SIM_CAPS}", flush=True)
+        import closed_loop_gate
+
+        closed_loop_gate.SIM_START.update(mismatch_m=0.08, contacts=6)  # user 12-14: the gate's start check
+        print(f"DEPLOY SIM ONLY: feet and yaw limits {planner.SIM_CAPS}, gate start {closed_loop_gate.SIM_START}", flush=True)
     serve(a.port, a.allow_v_max, gate=not a.no_gate)
