@@ -35,7 +35,7 @@ def nominal_request(kind, arms, hands, goal, table, held_token, limits=None):
     body = DEFAULT.copy()
     body[15:29] = arms
     state = RobotState(body, hands, hands, np.array([1.0, 0, 0, 0]), 0.0)
-    takeover = Takeover(state.body_q[:12].copy(), yaw_deg(state.base_quat))
+    takeover = Takeover(state.body_q[:12].copy(), yaw_deg(state.base_quat), np.asarray(hands, float))
     return PlanRequest(
         1, kind, state, np.asarray(goal, float), table, takeover, limits or Limits(), held_token=held_token
     )

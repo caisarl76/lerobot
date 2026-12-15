@@ -355,6 +355,7 @@ def test_cleanup_never_uses_unverified_moves(rig):
     assert np.allclose(client.calls[-1]["goal"], be.stance_arms)
     poses = [e for e in cleanup if e["token"] is not None]
     assert poses[-1]["phase"] == "handback blend" and np.allclose(poses[-1]["token"], PLANNER)
+    assert np.allclose(poses[-1]["hands"], be.stance[1] if be.stance is not None else 0)  # user 12-14: take-over hands
     assert cleanup[-1]["msg"] == sb.command_message(start=True, planner=True) and not be.pose
 
 

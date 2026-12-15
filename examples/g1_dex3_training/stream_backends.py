@@ -681,10 +681,13 @@ class SonicBackend:
             # hand back to the planner the way we took over: blend to the planner token recorded at the start, then
             # switch to planner mode and leave the deploy running (the operator stops it)
             held, held_h = self.last_sent, self.last_hands
+            # plan mode: the hands go back to the take-over hands (user 12-14: open hands at NVIDIA's stance put the
+            # thumbs into the hips); otherwise open, as before
+            home_h = self.stance[1] if self.init is not None and self.stance is not None else np.zeros_like(held_h)
             n = int(a.handoff_blend_s * 50)
             for i in ticks(n):
                 w = (i + 1) / n
-                self.send((1 - w) * held + w * self.planner, (1 - w) * held_h, "handback blend")
+                self.send((1 - w) * held + w * self.planner, held_h + w * (home_h - held_h), "handback blend")
             self.pub.send(command_message(start=True, planner=True))
             say("[streamer] command: PLANNER mode (deploy left running)")
         else:
@@ -763,7 +766,11 @@ class SonicBackend:
                     },
                     "goal": goal,
                     "table": dataclasses.asdict(self.a.table),
-                    "takeover": {"legs": self.takeover.legs, "yaw": self.takeover.yaw},
+                    "takeover": {  # the take-over hands: a descent ends with them (user 12-14)
+                        "legs": self.takeover.legs,
+                        "yaw": self.takeover.yaw,
+                        **({"hands": self.stance[1]} if self.stance is not None else {}),
+                    },
                     "limits": dataclasses.asdict(Limits()),
                     "held_token": self.last_sent,
                     **({"hold_token": self.init_hold} if kind in ("startup", "return") and self.init_hold is not None else {}),

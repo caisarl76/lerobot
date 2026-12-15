@@ -152,7 +152,9 @@ def handle(req, planner, encoder, allow_v_max: float, gate=None) -> dict:
                 f"table: need exactly the fields {[f.name for f in dataclasses.fields(planner.TableBox)]}"
             )
         table = planner.TableBox(**{k: _num(v, f"table.{k}") for k, v in t.items()})
-        takeover = planner.Takeover(_arr(tk["legs"], (12,), "legs"), _num(tk["yaw"], "yaw"))
+        takeover = planner.Takeover(
+            _arr(tk["legs"], (12,), "legs"), _num(tk["yaw"], "yaw"), _arr(tk["hands"], (14,), "hands") if "hands" in tk else None
+        )
         preq = planner.PlanRequest(
             rid,
             req["kind"],

@@ -106,7 +106,7 @@ def make_state(body_q=None, hands_cmd=None, hands_meas=None, quat=None, age_s=0.
 def nominal_takeover(yaw=0.0):
     from sonic_targets import NOMINAL_BODY
 
-    return Takeover(legs=NOMINAL_BODY[:12].copy(), yaw=yaw)
+    return Takeover(legs=NOMINAL_BODY[:12].copy(), yaw=yaw, hands=np.zeros(14))  # taken over with open hands
 
 
 class StateProblemTests(unittest.TestCase):
@@ -946,10 +946,13 @@ class SceneTests(unittest.TestCase):
 
     # --- lift path for startup and descent (user 12-10) ---
 
-    def lift_plan(self, kind, gap=0.20):
+    def lift_plan(self, kind, gap=0.20, takeover_hands=np.zeros(14)):
+        """takeover_hands: a descent ends with them (user 12-14); open hands at the straight-leg stance clear the hips."""
         table = TableBox.from_gap(gap)
         arms, goal, hands = (self.STANCE, INIT_LIFT_ARMS, None) if kind == "startup" else (INIT_LIFT_ARMS, self.STANCE, FIST_HANDS)
-        res = self.amp.plan(self.request(self.state(arms, hands), goal, table, kind))
+        req = self.request(self.state(arms, hands), goal, table, kind)
+        req = dataclasses.replace(req, takeover=dataclasses.replace(req.takeover, hands=takeover_hands))
+        res = self.amp.plan(req)
         self.assertTrue(res.ok, res.reason)
         return res, self.amp.Scene(table), table
 
@@ -1161,6 +1164,18 @@ class SceneTests(unittest.TestCase):
             Refused, r"^start self-collision: right_hand_thumb_1_link/0 to right_hip_roll_link/0 at -0\.60 cm \(floor -0\.50 cm\)"
         ):
             self.amp.validate(req, scene)
+
+    def test_descent_goal_may_touch_the_hips_like_the_start(self):
+        """User 12-14: a descent back to NVIDIA's stance ends with the take-over hands resting on the hips: a hand~hip
+        pair within 1 cm at the goal gets min(d_goal, 0) - 1 mm with goal_contact; without it the goal is refused."""
+        scene = self.amp.Scene(TableBox.from_gap(0.20))
+        i = scene.pair_names.index(THUMB_HIP)
+        req = self._deploy_pitched(scene, i, 0.0005)
+        q_touch = self.amp.request_ends(req, scene)[0]
+        q_high = q_touch.copy()
+        q_high[scene.arm_qadr] = INIT_LIFT_ARMS
+        self.assertGreater(self.amp.path_floors(scene, req.limits, q_high, q_touch)[i], 0.0)
+        self.assertAlmostEqual(self.amp.path_floors(scene, req.limits, q_high, q_touch, goal_contact=True)[i], -0.001, places=6)
 
 
 @unittest.skipUnless(HAS_SCENE, "GEAR_ROOT has no scene_43dof.xml")

@@ -63,6 +63,7 @@ class TableBox:
 class Takeover:
     legs: np.ndarray  # 12 leg joints at the POSE switch
     yaw: float  # base yaw at the POSE switch, in degrees (same unit as yaw_deg)
+    hands: np.ndarray | None = None  # 14, the hands held at the take-over: a descent ends with them (user 12-14)
 
     @classmethod
     def from_msg(cls, msg: dict) -> Takeover:
@@ -261,6 +262,8 @@ def state_problems(
     )
     if any(np.shape(a) != shape for a, shape in shapes):
         return ["shape: expected body_q 29, hands 14 and 14, base_quat 4, take-over legs 12"]
+    if takeover.hands is not None and not (np.shape(takeover.hands) == (14,) and np.isfinite(takeover.hands).all()):
+        return ["take-over hands: expected 14 finite values"]
     if not (all(np.isfinite(a).all() for a, _ in shapes) and np.isfinite(state.age_s + takeover.yaw)):
         return ["finite"]
     if not abs(np.linalg.norm(state.base_quat) - 1) < 0.05:
@@ -479,7 +482,9 @@ HIP_CONTACT_MIN = -0.005  # m, user 12-11: a hand~hip pair touching at the path 
 HIP_NEAR = 0.01  # m: hand~hip pairs this close at a path's start may touch (path_floors, user 12-14)
 
 
-def path_floors(scene: Scene, limits: Limits, q_start: np.ndarray, q_goal: np.ndarray) -> np.ndarray:
+def path_floors(
+    scene: Scene, limits: Limits, q_start: np.ndarray, q_goal: np.ndarray, goal_contact: bool = False
+) -> np.ndarray:
     """User 12-11: the per-pair self floors of one path. A pair at or above its R14 floor (pair_floors) at both ends
     keeps it; else min(d_start, d_goal) - SELF_SLACK, never under 0: a pair under SELF_SLACK at an end gets SELF_SLACK,
     so that end is refused (no penetration). NaN gets SELF_SLACK (refused).
@@ -487,26 +492,33 @@ def path_floors(scene: Scene, limits: Limits, q_start: np.ndarray, q_goal: np.nd
     within HIP_NEAR of the hip at the start gets min(d_start, 0) - SELF_SLACK (never under HIP_CONTACT_MIN, never above
     the rule above): it may touch, at most 1 mm in (or 1 mm deeper than it starts), and a goal deeper is refused. Pairs
     within HIP_NEAR, not only touching ones (user 12-14, deploy sim c8: a thumb 0.7 cm from the hip touched it at
-    -0.01 cm in the first second of the lift as the arm sagged)."""
+    -0.01 cm in the first second of the lift as the arm sagged). goal_contact (a descent only, user 12-14): the same
+    for hand~hip pairs within HIP_NEAR at the goal, the take-over stance the robot returns to (min(d_goal, 0) - 1 mm)."""
     r14 = scene.pair_floors(limits)
     cap = r14.max() + 0.01  # a capped distance is above every floor: such a pair keeps R14
-    d0 = scene.pair_distances(q_start, cap)
-    m = np.minimum(d0, scene.pair_distances(q_goal, cap))
+    d0, dg = scene.pair_distances(q_start, cap), scene.pair_distances(q_goal, cap)
+    m = np.minimum(d0, dg)
     f = np.where(m >= r14, r14, np.where(m >= SELF_SLACK, m - SELF_SLACK, SELF_SLACK))
-    near = scene.hand_hip & (d0 < HIP_NEAR) & np.isfinite(m)
-    return np.where(near, np.minimum(f, np.maximum(np.minimum(d0, 0) - SELF_SLACK, HIP_CONTACT_MIN)), f)
+    for d, on in ((d0, True), (dg, goal_contact)):
+        near = on & scene.hand_hip & (d < HIP_NEAR) & np.isfinite(m)
+        f = np.where(near, np.minimum(f, np.maximum(np.minimum(d, 0) - SELF_SLACK, HIP_CONTACT_MIN)), f)
+    return f
+
+
+def descent_hands(req: PlanRequest) -> np.ndarray:
+    """The hands a descent ends with: the take-over hands (user 12-14), else the fist."""
+    return FIST_HANDS if req.takeover.hands is None else np.asarray(req.takeover.hands, float)
 
 
 def request_ends(req: PlanRequest, scene: Scene) -> tuple[np.ndarray, np.ndarray]:
     """(q_start, q_goal) of a request, full qpos, as validate judges them: the measured state (hands = hands_cmd), and
-    the goal arms (hands for "hands"); a startup ends with FIST_HANDS, a descent with open hands."""
+    the goal arms (hands for "hands"); a startup ends with FIST_HANDS, a descent with the take-over hands (the fist
+    without them; user 12-14: open hands at NVIDIA's stance put the thumbs 2.2 cm into the hips, deploy sim c12)."""
     q_start = scene.set_state(req.state, req.takeover)
     q_goal = q_start.copy()
     q_goal[scene.hand_qadr if req.kind == "hands" else scene.arm_qadr] = req.goal
-    if req.kind == "startup":  # the lift path ends with the fist, the descent with open hands
-        q_goal[scene.hand_qadr] = FIST_HANDS
-    elif req.kind == "descent":
-        q_goal[scene.hand_qadr] = 0.0
+    if req.kind in ("startup", "descent"):
+        q_goal[scene.hand_qadr] = descent_hands(req) if req.kind == "descent" else FIST_HANDS
     return q_start, q_goal
 
 
@@ -567,7 +579,7 @@ def validate(req: PlanRequest, scene: Scene, allow_v_max: float = Limits.v_max) 
         raise Refused(
             f"goal clearance: {d_goal.min() * 100:.2f} cm to the table (need {lim.margin * 100:.1f} cm)"
         )
-    floors = path_floors(scene, lim, q_start, q_goal)
+    floors = path_floors(scene, lim, q_start, q_goal, goal_contact=req.kind == "descent")
     for name, q in (("start", q_start), ("goal", q_goal)):
         if why := scene.self_collision(q, lim, floors=floors):
             raise Refused(f"{name} self-collision: {why}")
@@ -1116,7 +1128,14 @@ def hand_rule(lim: Limits) -> tuple[float, float, float, float]:
 
 
 def verify(
-    scene: Scene, q0: np.ndarray, arms_t, hands_t, limits: Limits, fps: float = PATH_FPS, hand: bool = False
+    scene: Scene,
+    q0: np.ndarray,
+    arms_t,
+    hands_t,
+    limits: Limits,
+    fps: float = PATH_FPS,
+    hand: bool = False,
+    goal_contact: bool = False,
 ) -> dict:
     """THE final check of a timed path: exactly the arms and hands that will be sent, on the full-state model q0.
     Start at the measured state, joint limits (the measured start may sit outside, as validated), speed and
@@ -1184,7 +1203,7 @@ def verify(
     # distances capped just above every threshold: the table rule and the floors give the same verdicts as uncapped
     table_cap = limits.margin + VERIFY_CAP_PAD
     pair_cap = scene.pair_floors(limits).max() + VERIFY_CAP_PAD
-    floors = path_floors(scene, limits, q0, configs(np.array([n - 1.0]))[0])  # user 12-11
+    floors = path_floors(scene, limits, q0, configs(np.array([n - 1.0]))[0], goal_contact)  # user 12-11, 12-14
     table = np.empty((len(qs), len(scene.table_geoms)))
     pairs = np.empty((len(qs), len(scene.self_pairs)))
     for k, q in enumerate(qs):
@@ -1262,11 +1281,12 @@ def encode_path(arms, hands, encoder=None, lower=None):
         return np.concatenate(list(parts)), report
 
 
-def _lift_plan(scene: Scene, q0, goal, kind: str, limits: Limits, deadline: float, stats: dict):
+def _lift_plan(scene: Scene, q0, goal, kind: str, limits: Limits, deadline: float, stats: dict, end_hands=None):
     """arms and hands rows of a startup or descent (user 12-10): [arm segment, hands-only segment with the arms held, arm
     segment], the segments retimed separately (the arms stop at the switch). Startup: open hands (as held) -> FIST_HANDS.
-    Descent: the lift path built from the goal (low, open) up to the start (fist, as held), reversed, then the exact start
-    prepended like solve_path's backward branch; fist -> open (zeros). A descent whose start has a table geom under
+    Descent: the lift path built from the goal (low, fist) up to the start (fist, as held), reversed, then the exact start
+    prepended like solve_path's backward branch; fist -> end_hands (the take-over hands, user 12-14: open hands at
+    NVIDIA's stance put the thumbs into the hips). A descent whose start has a table geom under
     margin + SOLVER_PAD (a trial-end cleanup) first retreats straight up (_retreat, as solve_path does) and the lift path
     runs from the retreat end; the two are joined and verified as one path. stats["lift"]: the phase marks (name, row,
     residual; rows of the path as built, a descent upward from the goal), "switch_path_row" (the same, in the played
@@ -1279,12 +1299,13 @@ def _lift_plan(scene: Scene, q0, goal, kind: str, limits: Limits, deadline: floa
         if not (scene.table_distances(q0) >= limits.margin + SOLVER_PAD).all():
             pre = _retreat(scene, q0, limits, deadline)
         q_start = pre[-1]
-        q_low[scene.arm_qadr], q_low[scene.hand_qadr] = goal, 0.0
+        h_end = hands0 if end_hands is None else np.asarray(end_hands, float)
+        q_low[scene.arm_qadr], q_low[scene.hand_qadr] = goal, h_end
         up, switch = lift_path(
             scene, q_low, np.clip(q_start[scene.arm_qadr], *scene.arm_range.T), hands0, limits, deadline, marks
         )
         path = np.vstack([pre, up[::-1]])
-        k, h1, h2 = len(pre) + len(up) - 1 - switch, hands0, np.zeros(14)
+        k, h1, h2 = len(pre) + len(up) - 1 - switch, hands0, h_end
     else:
         path, switch = lift_path(scene, q_low, goal, FIST_HANDS, limits, deadline, marks)
         k, h1, h2 = switch, hands0, FIST_HANDS
@@ -1325,7 +1346,7 @@ def plan(req: PlanRequest, encoder=None, allow_v_max: float = Limits.v_max, gate
         elif req.kind in ("startup", "descent"):
             goal = np.clip(np.asarray(req.goal, float), *scene.arm_range.T)  # R9
             t = time.monotonic()
-            arms, hands = _lift_plan(scene, q0, goal, req.kind, lim, t_start + lim.wall_s, stats)
+            arms, hands = _lift_plan(scene, q0, goal, req.kind, lim, t_start + lim.wall_s, stats, descent_hands(req))
             stats["solve_s"] = time.monotonic() - t
         else:
             goal = np.clip(np.asarray(req.goal, float), *scene.arm_range.T)  # R9
@@ -1345,7 +1366,7 @@ def plan(req: PlanRequest, encoder=None, allow_v_max: float = Limits.v_max, gate
         if req.kind == "hands":
             stats.update(verify(scene, q0, arms, hands, lim, PATH_FPS, hand=True))
         elif req.kind in ("startup", "descent"):
-            stats.update(verify(scene, q0, arms, hands, lim, PATH_FPS))
+            stats.update(verify(scene, q0, arms, hands, lim, PATH_FPS, goal_contact=req.kind == "descent"))
         else:
             try:
                 arms, hands = timed(path)

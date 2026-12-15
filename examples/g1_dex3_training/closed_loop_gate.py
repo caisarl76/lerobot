@@ -114,7 +114,7 @@ class Sim:
         rob = scene.robot
         # user 12-11: the plan's per-pair path floors (from the request's start and goal), not the plain R14 floors;
         # before the placement below (set_state writes the model's data)
-        self.floors = path_floors(scene, req.limits, *request_ends(req, scene))
+        self.floors = path_floors(scene, req.limits, *request_ends(req, scene), goal_contact=req.kind == "descent")
         self.pair_cap = float(scene.pair_floors(req.limits).max()) + 0.01
         q0 = scene.set_state(req.state, req.takeover)  # measured pose, pelvis on the floor
         q0[scene.hand_qadr] = (
@@ -295,7 +295,7 @@ def settle_request(req):
 
     st = start(req, np.asarray(req.held_token, np.float32)).state()
     state = RobotState(st["body_q"], st["hands"], req.state.hands_cmd, st["base_quat"], 0.0)
-    takeover = Takeover(st["body_q"][:12].copy(), yaw_deg(st["base_quat"]))
+    takeover = Takeover(st["body_q"][:12].copy(), yaw_deg(st["base_quat"]), req.takeover.hands)
     return dataclasses.replace(req, state=state, takeover=takeover)
 
 
@@ -308,7 +308,7 @@ def request_from_reached(reached: Reached, prev, kind: str, goal, held_token, ta
 
     end = reached.end_state
     if takeover is None:
-        takeover = Takeover(reached.path_start["legs"].copy(), reached.path_start["yaw"])
+        takeover = Takeover(reached.path_start["legs"].copy(), reached.path_start["yaw"], prev.takeover.hands)
     state = RobotState(end["body_q"], end["hands"], prev.state.hands_cmd, end["base_quat"], 0.0)
     return PlanRequest(
         prev.request_id + 1, kind, state, np.asarray(goal, float), prev.table, takeover, limits or prev.limits,
@@ -414,10 +414,14 @@ def retime_lift(x, hands, limits, fps, hand_rows=None):
     )
 
 
-def lift_switch_row(arms, hands) -> int:
-    """First row of the hands-only segment of a lift path's played rows (the row after the arms stop)."""
+def lift_switch_row(arms, hands) -> int | None:
+    """First row of the hands-only segment of a lift path's played rows (the row after the arms stop); None when the
+    hands do not change (a descent to take-over hands equal to the fist)."""
     arm_moves = np.flatnonzero(np.abs(np.diff(arms, axis=0)).max(1) > 0)
-    first_hand = int(np.flatnonzero(np.abs(np.diff(hands, axis=0)).max(1) > 0)[0])
+    hand_moves = np.flatnonzero(np.abs(np.diff(hands, axis=0)).max(1) > 0)
+    if not len(hand_moves):
+        return None
+    first_hand = int(hand_moves[0])
     return int(arm_moves[arm_moves < first_hand][-1]) + 2
 
 
@@ -525,7 +529,9 @@ def half_speed_result(req, result, lim, encoder):
             x = amp.retime(np.c_[result.arms, result.hands], lim.v_max, lim.a_max, lim.hold_s, result.fps, min_s)
             arms, hands = x[:, :14], x[:, 14:]
         stats = dict(result.stats)
-        stats.update(amp.verify(scene, q0, arms, hands, lim, result.fps, hand=req.kind == "hands"))
+        stats.update(
+            amp.verify(scene, q0, arms, hands, lim, result.fps, hand=req.kind == "hands", goal_contact=req.kind == "descent")
+        )
         if "lift" in stats:
             stats["lift"] = {**stats["lift"], "switch_row": lift_switch_row(arms, hands)}
         tokens = np.zeros((0, 64), np.float32)
@@ -647,7 +653,7 @@ def close_loop(
         ):  # the returned planned path is re-timed: re-verify it and describe it (same geometry)
             scene = amp.Scene(req.table)
             q0 = scene.set_state(req.state, req.takeover)
-            stats.update(amp.verify(scene, q0, win.planned, win.hands, win.lim, win.res.fps))
+            stats.update(amp.verify(scene, q0, win.planned, win.hands, win.lim, win.res.fps, goal_contact=req.kind == "descent"))
             if "lift" in stats:
                 stats["lift"] = {**stats["lift"], "switch_row": lift_switch_row(win.planned, win.hands)}
             stats.update(

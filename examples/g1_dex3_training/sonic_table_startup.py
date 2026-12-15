@@ -199,7 +199,7 @@ def plan(a):
     body[15:29] = STANCE_ARMS
     nominal = amp.RobotState(body, zero, zero, np.array([1.0, 0, 0, 0]), 0.0)
     req0 = cg.settle_request(
-        amp.PlanRequest(0, "startup", nominal, init_arms, table, amp.Takeover(body[:12].copy(), 0.0), amp.Limits(),
+        amp.PlanRequest(0, "startup", nominal, init_arms, table, amp.Takeover(body[:12].copy(), 0.0, zero), amp.Limits(),
                         held_token=cg.pose_token(STANCE_ARMS, enc))
     )  # fmt: skip
     start = run(req0)
