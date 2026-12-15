@@ -11,12 +11,15 @@ init pose at the start ("startup"), back to the init pose between trials ("retur
 end ("descent"). A workstation service plans each move with mink (IK with collision limits), checks it in a
 closed-loop MuJoCo sim of SONIC (the "gate"), and sends SONIC tokens. The streamer plays only plans that passed.
 
-## State (2026-12-14)
+## State (2026-12-15)
 
 - Offline whole sessions (SONIC decoder in closed loop, real streamer backend): see "Offline session results".
-- NVIDIA deploy in MuJoCo (Task 8): at 25 cm the startup, the hand close and trial 1 play (c9); no session completes,
-  because the whole robot turns on its feet while it holds a token (open, next: measure on the real G1). See
-  "Deploy-sim results".
+- NVIDIA deploy in MuJoCo (Task 8): **complete sessions at 25 cm (c17) and 30 cm (c18)**: startup, hand close,
+  3 trials with returns, descent with the take-over hands, hand-back to PLANNER. They need the deploy-sim-only flag
+  `--sim-feet-tol` (plan service and sim streamer), because the deploy sim turns the planted robot in place while it
+  holds a token; the **real G1 does not** (`g1_hold_turn_probe.py`, 12-14: +0.005 and +0.02°/s over 30 s). Many sim
+  runs still stop early on deploy-sim variation (hands still moving at the take-over, init pose under 8 cm, the gate
+  sim losing a foot contact). See "Deploy-sim results".
 - Real-robot exit policy (what the deploy does when the stream stops): **open**. It is decided from the send-cut table.
   No robot run before that decision. Plan mode is sim-only: `--plan-server` needs `--gate-dir`.
 
@@ -110,6 +113,9 @@ What the deploy sim showed (all at 25 cm unless named):
 | c8_gap25 | same | first plan (4 tries) | gate: a thumb 0.7 cm from the hip at the start touched it (−0.01 cm) as the arm sagged |
 | c9_gap25 (12-14) | + hand–hip pairs within 1 cm may touch, 1 mm in | **startup (1st try), hands, trial 1** | the whole stance turned on its feet: translation 4.0 cm > 4 |
 | c10_gap25 | + token capture in PLANNER mode (VR 3-point, 6 s) after the startup | startup, capture | during the capture the deploy planner pivoted the feet 20° apart (tilt 5.6°, 7 contacts) |
+| c11–c13 (12-14) | capture reverted (c9 code); `--sim-feet-tol 0.10,30,45` in the plan service | c12_gap25: startup, hands, **3 trials** | c12: the descent's open hands (thumb −2.2 cm in the hip); c11/c13: the gate sim lost foot contacts from the drifted start |
+| c14–c17 (12-15) | descent ends with the take-over hands (goal may touch the hips like a start); gate start check loosened in the sim | **c17_gap25 complete** | others: hands still moving at the take-over (4 runs), init pose 7.6 cm (more lean), streamer-local yaw 15.7/18.8° > 15 |
+| c18/c19 | + the sim streamer uses the same sim caps | **c18_gap30 complete** (one return retried) | c19: hands at the take-over; c18_gap25: returns refused (the path lost foot contacts in the gate), the cleanup descent played |
 
 Findings:
 - **NVIDIA's planner stance** has the waist pitched 0.14–0.155 rad, a leg up to 0.53 rad off nominal, and the closed
@@ -134,8 +140,16 @@ Findings:
   not the floor. Encoder checkpoint ruled out (md5 `fea12919` on both sides; Tips session 12-11). **Open.**
 - Send cuts (12-10, gap 20, before the lift-path fixes): after `holding:kill` or `holding:drop` the deploy holds the last
   token in POSE mode for 10 s, arms move ≤ 0.03 rad; in the drop run the feet slid 2.8 cm. `exit` was not measured.
-- The cleanup at the stance now returns the hands to the take-over hands instead of opening them (12-14; opening was
-  refused at −1.9 cm). The planned descent still ends with open hands (not reached in the deploy sim yet).
+- **Real G1 hold probe** (12-14, `g1_hold_turn_probe.py`, standing, no table, 30 s POSE hold): NVIDIA's planner token
+  +0.005°/s (+0.14°), our init-pose token with nominal legs +0.02°/s (+0.5°). So the continuous turn is a deploy-sim
+  artifact. The nominal-leg token did turn the body once by −6.8° during its 5 s blend in: the stance's right hip yaw
+  is −0.20 rad and the token straightens it. The planned and trial tokens hold the take-over legs, which avoids this.
+- The cleanup and the descent end with the take-over hands (12-14/15): opening at NVIDIA's stance put a thumb 2.2 cm
+  into the hip. A descent's goal may touch the hips like a path start (pairs within 1 cm, 1 mm in, never under
+  −0.5 cm); the hand-back blend goes to the take-over hands.
+- Deploy-sim-only relaxations (never for the robot): `arm_motion_service --sim-feet-tol 0.10,30,45` (feet 10 cm, 30°,
+  turn 45°; the gate's start check allows 8 cm mismatch and min(8, max(6, start contacts)) foot contacts) and the same
+  caps for the sim streamer (`scripted_policy_server.py stream ... --sim-feet-tol`).
 
 ## Runbook (sim only)
 
@@ -161,17 +175,20 @@ Rules for the operator:
   (forced exit); what the deploy does next is the open exit-policy question.
 
 Sim deploy check: `.superpowers/` runbook in the Task 8 report; scripts `sonic_official_sim_host.py` (`NO_OBJECTS=1
-TRIALS=n`) and `scripted_policy_server.py serve|stream|analyze`.
+TRIALS=n`) and `scripted_policy_server.py serve|stream|analyze`; h100_174 launcher `task8/run.sh RUN GAP TRIALS
+--sim-feet-tol 0.10,30,45`, plan container started with the same `--sim-feet-tol`.
+
+Real-robot hold probe (PC2, the streamer's venv, deploy running, robot standing, no table):
+`python g1_hold_turn_probe.py --hold-s 30 [--target TOKEN.npy --blend-s 5] [--no-start] --log hold.npz`.
 
 ## Open
 
 - Real-robot exit policy and recovery from lasting refusals (from the send-cut table).
 - Ctrl-C during a played arm path holds a mid-path token.
-- In-place turn while holding a token (deploy sim −0.2 to −0.7°/s; see "Deploy-sim results"). **Next: measure it on the
-  real G1** (user present, standing, no table): take over from PLANNER, hold our init-pose token 30 s in POSE mode,
-  log pelvis yaw and foot contacts. Tried in the sim and not enough: take-over legs in the tokens, a measured-waist
-  hold token, a token captured in PLANNER mode (offline and in the session).
-- The planned descent ends with open hands (refused at NVIDIA's stance, thumbs into the hips).
+- Plan mode on the real robot: still sim-only (`--plan-server` needs `--gate-dir`); first the exit policy, then a
+  startup alone with no table.
+- Deploy-sim variation: hands still moving 3 s after the take-over (5 of the last 14 runs), the gate sim losing a foot
+  contact from drifted starts.
 - 20 and 15 cm: the init pose is 7.97 / 7.73 cm from the table at NVIDIA's stance (waist +0.15 rad), under 8 cm.
 - 5th self pair (right thumb_1–hip_roll) near its floor at the 25 cm descent goal.
 - Path time: startup and descent take about 27 s.
